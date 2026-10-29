@@ -1,0 +1,737 @@
+// Candid interface of a payment processor canister. Kept in sync with
+// src/main.mo by hand (the PocketIC suite holds the two to each other). The
+// processor API (status … manage) is the contract every processor implements,
+// docs/ai/backend/slim-payments.md §4: change it only through the lead
+// session. The rest operates this canister.
+//
+// A payment processor owns the money. It prices cycles at OpenCloud's rate
+// (the engine canister's `rate`, cycles pegged at 10^12 an XDR) plus its fee,
+// takes payments on Stripe's hosted pages, runs automatic top-ups, keeps the
+// payment methods and invoices, and sends cycles to the engine's billing
+// account. The console calls it as the signed-in user; the processor asks the
+// engine canister where an engine's cycles go and the caller's role on it
+// (getEngineFunding), and sends cycles only after confirming the
+// payment with its own replicated read of Stripe, only to that account, under
+// memo sha256(reference). The one other way out is `withdraw`, to the account
+// a controller nominated; no method sends cycles to an account its caller
+// chooses, and none sends what a funding is owed.
+
+type EngineId = text;
+// The engine canister's subscription id.
+type SubscriptionId = nat;
+// Nanoseconds since the unix epoch.
+type Timestamp = int64;
+type Cycles = nat;
+// Minor units of USD.
+type Cents = nat;
+// A funding's id: `order-<uuid v4>`. The transfer's memo is sha256 of its
+// UTF-8 bytes.
+type OrderId = text;
+// An opaque id the processor mints for one saved payment method of one payer
+// (`card-<n>`); never a Stripe id.
+type CardHandle = text;
+
+type LedgerAccount = record {
+	owner : principal;
+	subaccount : opt blob;
+};
+
+// --- the processor API ---
+
+// An amount in a currency's smallest unit: USD cents (decimals 2), or cycles
+// (currency "cycles", decimals 0).
+type Money = record { currency : text; amount : nat; decimals : nat8 };
+
+type Charge = record {
+	// The cycles at the processor's rate.
+	subtotal : Money;
+	// "Card fee (2.9% + 30¢)"; none when the processor charges no fee.
+	fees : vec record { label : text; amount : Money };
+	// What is charged: subtotal and fees, less a code's discount where one
+	// applies. A code on the page only lowers it.
+	total : Money;
+};
+
+// A record of flags, not a variant: a new feature is a new field that older
+// readers ignore.
+type Features = record {
+	// The processor decides and charges each engine's automatic top-up
+	// itself (its top-ups are live): the console sets them here (setTopup).
+	automatic_topup : bool;
+	methods : vec variant { card; sepa_debit; crypto; cycles };
+	currencies : vec text;
+	min_charge : opt Money;
+	// The most one charge may come to, the fee in, before a discount ($10,000):
+	// a quote, a funding or a top-up past it is invalid "over the maximum per
+	// charge".
+	max_charge : opt Money;
+	// Invoices on its manage page and in payments.
+	invoices : bool;
+	// Answers payments().
+	payment_history : bool;
+	// Emails the payer about failed payments.
+	emails : bool;
+};
+
+type Status = record {
+	name : text;
+	accepting : bool;
+	features : Features;
+	// What quote adds to the cycles' price: basis points of it, and a fixed
+	// part (none when it has none).
+	fee : record { percent_bps : nat; fixed : opt Money };
+	// Cycles a dollar buys at the engine canister's rate as the processor
+	// last fetched it, and when the engine canister read it, as
+	// processorStatus says them; none before the first fetch. A rate fetched
+	// or read more than three hours ago (a rate an admin set does not age) is
+	// not priced with: accepting is false then.
+	cycles_per_usd : opt nat;
+	rate_read_at : opt Timestamp;
+};
+
+type Refusal = variant {
+	// The caller is not a running engine's Owner or an Admin.
+	not_owner;
+	// No such engine, or it ended (or is being deleted).
+	not_found;
+	// Paused, not configured, or out of cycles to deliver.
+	not_accepting;
+	// A feature it does not have.
+	unsupported : text;
+	// Bad arguments. setTopup answers "no_payment_method" when enabling with
+	// nothing saved.
+	invalid : text;
+	// Stripe, the rate or the engine canister failed; retry.
+	unavailable : text;
+};
+
+type Quote = record {
+	charge : Charge;
+	// The code exists and was applied.
+	code_applied : bool;
+	// The code allows nano nodes (its coupon's metadata.allow_nano).
+	allows_nano : bool;
+};
+
+type FundArgs = record {
+	engine_id : EngineId;
+	cycles : nat;
+	// A discount code, applied on the page.
+	code : opt text;
+	// Keep the payment method for automatic top-up.
+	save_method : bool;
+	// A reserved engine's reservation end; the page closes 5 minutes before.
+	expires_at : opt Timestamp;
+	return_url : text;
+	// The engine's automatic top-up, set as setTopup would once the payment
+	// is delivered, owned by the payer; the method is kept whatever
+	// save_method says.
+	topup : opt TopupSettings;
+	// Charge the payer's saved method through its invoice, as an automatic
+	// top-up is charged, rather than open a page: funds for a running engine, with no
+	// code. The card is read off Stripe for the charge. With none saved, or a
+	// bank that wants the cardholder, it answers awaiting_owner with a page
+	// for the same amount, which saves the card it takes.
+	use_saved_method : opt bool;
+};
+
+type FailureCode = variant {
+	declined;
+	authentication_failed;
+	expired;
+	canceled;
+	not_delivered;
+	expired_method;
+	no_payment_method;
+	other;
+};
+
+type Funding = record {
+	// The processor's own id; memo = sha256(reference).
+	reference : text;
+	automatic : bool;
+	started_at : Timestamp;
+	charge : opt Charge;
+	state : variant {
+		// Pay or confirm on this page.
+		awaiting_owner : record { url : text };
+		// Paid and cycles on their way, or a slow method clearing.
+		pending;
+		// Cycles on the billing account.
+		done : record { block : nat };
+		failed : record { code : FailureCode; message : text; refunded : bool };
+	};
+};
+
+type TopupSettings = record {
+	enabled : bool;
+	// Top up when the runway falls to this (1 to 365, as the backend allows).
+	trigger_days : nat;
+	// Add this many days of the current daily cost (1 to 365).
+	amount_days : nat;
+	// In the processor's currency.
+	monthly_cap : opt Money;
+};
+
+type Problem = record {
+	code : variant { declined; expired_method; no_payment_method; cap_reached; needs_confirmation; other };
+	message : text;
+	since : Timestamp;
+	// Where the owner fixes it, where there is such a page: for a top-up
+	// whose attempt failed (declined, expired_method, no_payment_method,
+	// needs_confirmation), its invoice's Stripe hosted page, open until it is
+	// paid there, paid again on the owner's default the next UTC day, or
+	// voided once the engine no longer needs it. Any card or wallet pays it
+	// there, and a bank's challenge runs there.
+	url : opt text;
+};
+
+type Topup = record {
+	settings : TopupSettings;
+	owner : principal;
+	// "Visa •• 4242".
+	method : opt record { label : text };
+	spent_this_month : Money;
+	last : opt record { at : Timestamp; charge : Charge; block : nat };
+	problem : opt Problem;
+	updated_at : Timestamp;
+	// UTC days in a row whose attempt failed (one attempt a day); 0 once a
+	// funding of the engine pays, a top-up or funds added, or the failed
+	// attempt's open invoice is voided. Funds added leave it while that
+	// invoice is open.
+	failed_days : nat;
+	// When the latest attempt was made.
+	last_attempt_at : opt Timestamp;
+	// The next UTC day's pass, while the last attempt failed and the engine
+	// is still due; null otherwise.
+	next_attempt_at : opt Timestamp;
+};
+
+// What a payment paid for: an engine's purchase, funds added by hand, an
+// automatic top-up, and, imported from before the processor, a proxy's
+// deploy or top-up and a legacy subscription's invoice.
+type PaymentKind = variant { purchase; deposit; auto_topup; proxy_deploy; proxy_topup; subscription };
+
+type Payment = record {
+	engine_id : EngineId;
+	at : Timestamp;
+	charge : Charge;
+	block : opt nat;
+	automatic : bool;
+	method : opt text;
+	invoice_url : opt text;
+	receipt_url : opt text;
+	refunded : opt Money;
+	kind : opt PaymentKind;
+	// The cycles it bought, when known.
+	cycles : opt nat;
+};
+
+// A payment the backend's own Stripe path took before the processor, as an
+// admin imports it: read-only history that payments answers. source_id is
+// the backend's id for it, so an import run again replaces it.
+type ImportedPayment = record {
+	source_id : text;
+	payer : principal;
+	engine_id : EngineId;
+	at : Timestamp;
+	kind : PaymentKind;
+	charge : Charge;
+	cycles : opt nat;
+	block : opt nat;
+	method : opt text;
+	invoice_url : opt text;
+	receipt_url : opt text;
+	refunded : opt Money;
+};
+
+// --- roles and settings ---
+
+// Controller-set role lists. A value replaces the whole list, which is how a
+// principal is revoked; null keeps what is stored.
+type RolesArgs = record {
+	// The OpenCloud backend: reads fundingStatus and getTopup of any engine.
+	// Since v0.19.1 the backend's balance watchdog reads getTopup through
+	// this role and halts only the engines whose top-up is on, so the backend
+	// must hold it: without it every engine reads as having none.
+	backends : opt vec principal;
+	// importPayers, forgetPayerEmail, reviewOrder, runWorker, withdraw (which
+	// can only send to the nominated withdraw_account), setTopupMode,
+	// runTopup, importTopups.
+	admins : opt vec principal;
+	// Read-only access to the records, which carry Stripe ids.
+	auditors : opt vec principal;
+};
+
+// Every field opt: null keeps what is stored.
+type SettingsArgs = record {
+	// The processor's name as the console shows it ("DFINITY Foundation").
+	name : opt text;
+	// The processor's id as the backend's config names it ("dfinity"): 1 to 64
+	// of [a-z0-9_-]. Stamped as metadata.processor on every Stripe object the
+	// processor makes, so processors sharing one Stripe account (and the
+	// backend on it) each act on their own objects only. Set once.
+	processor_id : opt text;
+	cycles_ledger : opt principal;
+	// Who may manage an engine, where its cycles go, the funding positions
+	// the top-ups read, and the rate the processor prices at.
+	engine_canister : opt principal;
+	// The one account `withdraw` may send cycles back to, nominated by a
+	// controller. With none named, withdraw is NotConfigured.
+	withdraw_account : opt LedgerAccount;
+	stripe_api_base : opt text;
+	stripe_version : opt text;
+	// The processor's fee on top of the cycles' price: basis points of it plus
+	// a fixed amount, both 0 for no fee.
+	fee_bps : opt nat;
+	fee_fixed_cents : opt Cents;
+	// The origins a return URL may point at. A value replaces the whole list;
+	// empty refuses every page.
+	return_origins : opt vec text;
+	// How long a page for funds added stays open (30 min to 24 h).
+	checkout_expiry_seconds : opt nat;
+	webhook_tolerance_seconds : opt nat;
+	// Whether Stripe emails this account's payers (receipts, failed
+	// payments): what status().features.emails says.
+	emails : opt bool;
+};
+
+type Settings = record {
+	name : text;
+	processor_id : opt text;
+	cycles_ledger : opt principal;
+	engine_canister : opt principal;
+	withdraw_account : opt LedgerAccount;
+	stripe_api_base : text;
+	stripe_version : text;
+	fee_bps : nat;
+	fee_fixed_cents : Cents;
+	return_origins : vec text;
+	checkout_expiry_seconds : nat;
+	webhook_tolerance_seconds : nat;
+	emails : bool;
+};
+
+// Sent on install and on every upgrade. Roles replace their lists, settings
+// keep what is null. A canister is installed unpaused.
+type InitArgs = record {
+	roles : opt RolesArgs;
+	settings : opt SettingsArgs;
+};
+
+type StripeSecretsArgs = record {
+	// sk_… or rk_…; null keeps the stored key.
+	api_key : opt text;
+	// Every whsec_… a delivery may be signed with; a value replaces the list.
+	webhook_secrets : opt vec text;
+};
+
+// What the operating calls answer with.
+type Error = variant {
+	Unauthorized;
+	// The named setting or secret was never supplied.
+	NotConfigured : text;
+	Paused;
+	BadRequest : text;
+	NotFound : text;
+	AlreadyExists : text;
+	// The processor's balance less what is already committed cannot cover it.
+	InsufficientFunds : record { needed : Cycles; available : Cycles };
+	AlreadyToppedUp : record { day : text };
+	CardUnusable : text;
+	// Another write on the same record is in flight; retry.
+	Busy;
+	Stripe : text;
+	Ledger : text;
+	Internal : text;
+};
+
+// --- operator calls (DFINITY's processor; the protocol dashboard reads them) ---
+
+// off decides nothing; shadow records every decision and charges nothing;
+// live charges.
+type TopupMode = variant { off; shadow; live };
+
+type TopupRow = record { engine_id : EngineId; topup : Topup };
+
+type PayerRow = record { payer : principal; email : opt text };
+
+type ForecastItem = record {
+	engine_id : EngineId;
+	// When the runway reaches trigger_days.
+	due_at : Timestamp;
+	cycles : nat;
+	// At today's rate, before the payer's coupon: what the invoice's line
+	// says.
+	charge : opt Charge;
+	// The processor's free cycles cover it, after the ones before it.
+	covered : bool;
+	// "no customer", "cap reached", "over the maximum per charge".
+	blocked : opt text;
+	// What the payer's coupon (their Stripe customer's discount, as the
+	// processor last read it) takes off charge's total: the payer pays the
+	// total less cents, never below $0. coupon is the coupon's id, as an
+	// order's coupon names it. None with no coupon known, or one that no
+	// longer applies when it is due (ended, a once coupon an invoice used
+	// up, or taken by an earlier top-up of the same payer here), or an item
+	// blocked or not covered: not invoiced, it takes no coupon.
+	discount : opt record { coupon : text; cents : nat };
+};
+
+type Forecast = record {
+	horizon_days : nat;
+	// Soonest first.
+	items : vec ForecastItem;
+	// When free cycles stop covering the next one.
+	runs_short_at : opt Timestamp;
+	positions_read_at : opt Timestamp;
+	// What the covered flags were counted against: the balance less what is
+	// journaled and promised (each with the ledger fee its transfer costs,
+	// as is each item).
+	free_cycles : nat;
+};
+
+type TopupDecision = record {
+	at : Timestamp;
+	engine_id : EngineId;
+	mode : variant { shadow; live };
+	// A charge made (live) or that would have been (shadow); or, for an
+	// engine that was due, why nothing was charged — a reason repeated pass
+	// after pass is recorded once.
+	action : variant { charge : record { cycles : nat; charge : Charge }; skip : text };
+};
+
+// One engine's top-up settings as the backend kept them, for the migration:
+// owner is the payer whose card the backend charged, customer that payer's
+// Stripe customer (cus_…) on the account the backend shares with this
+// processor, which becomes the owner's customer here.
+type ImportedTopup = record {
+	engine_id : EngineId;
+	owner : principal;
+	settings : TopupSettings;
+	customer : text;
+};
+
+// --- the migration from the backend's Stripe account ---
+
+// One payer's customer and saved methods, from the backend's Stripe account
+// when it is the processor's own (DFINITY's).
+type ImportedPayer = record {
+	payer : principal;
+	customer : text;
+	// The customer's email, for the processor's own records; null keeps what
+	// is stored.
+	email : opt text;
+	payment_methods : vec text;
+};
+
+// The handle the processor minted for an imported method.
+type ImportedCard = record {
+	payer : principal;
+	payment_method : text;
+	handle : CardHandle;
+};
+
+// --- records (auditors) ---
+
+type OrderKind = variant {
+	// A reserved engine's first funding (metadata.kind = purchase).
+	purchase;
+	// Funds added by hand (metadata.kind = deposit).
+	addFunds;
+	// An automatic top-up (metadata.kind = auto_topup).
+	topup;
+};
+
+type Target = record {
+	engine_id : EngineId;
+	subscription_id : SubscriptionId;
+};
+
+type OrderState = variant {
+	// A page waiting for its payment, or a charge Stripe has not settled.
+	open;
+	// A charge through an invoice, before one-call charges, waiting on the
+	// cardholder at the invoice's page. A charge now ends declined instead.
+	requiresAction;
+	declined;
+	// Confirmed by the processor's own read; the transfer is journaled.
+	paid;
+	// The transfer landed, at funded_block.
+	funded;
+	// The page expired unpaid.
+	expired;
+	cancelled;
+	// Paid, and the engine could no longer take the cycles. A refund follows.
+	undeliverable;
+	refunded;
+	// Something did not add up; nothing moves until an admin decides.
+	needsReview;
+};
+
+type NextStep = variant { retryLater; updateCard; confirmPayment };
+
+type Decline = record {
+	// Stripe's decline_code, else its error code, else requires_action.
+	code : text;
+	next_step : NextStep;
+};
+
+type OrderStatus = record {
+	order_id : OrderId;
+	kind : OrderKind;
+	target : Target;
+	payer : principal;
+	state : OrderState;
+	price_cents : Cents;
+	fee_cents : Cents;
+	discount_cents : Cents;
+	total_cents : Cents;
+	cycles : Cycles;
+	cycles_per_usd : nat;
+	coupon : opt text;
+	url : opt text;
+	card : opt CardHandle;
+	card_saved : bool;
+	decline : opt Decline;
+	receipt_url : opt text;
+	invoice_url : opt text;
+	funded_block : opt nat;
+	funded_at : opt Timestamp;
+	refunded_cents : Cents;
+	disputed : bool;
+	opened_at : Timestamp;
+	updated_at : Timestamp;
+};
+
+type StripeRefs = record {
+	customer : opt text;
+	session : opt text;
+	invoice : opt text;
+	payment_intent : opt text;
+	payment_method : opt text;
+};
+
+type Refund = record { id : text; amount_cents : Cents; at : Timestamp };
+type Dispute = record { id : text; amount_cents : Cents; at : Timestamp };
+
+// A funding as an auditor reads it: what the processor reconciles its own
+// books with. Captured when the payment is confirmed; payer_email is cleared
+// by forgetPayerEmail. These records are replicated across the subnet's nodes
+// and kept in snapshots.
+type Order = record {
+	status : OrderStatus;
+	stripe : StripeRefs;
+	memo : blob;
+	// Who paid: the Checkout session's customer_details.email, else the
+	// invoice's customer_email.
+	payer_email : opt text;
+	// The card the payment was taken on, from the charge's
+	// payment_method_details.card. Nothing where Stripe does not say.
+	card_brand : opt text;
+	card_last4 : opt text;
+	card_country : opt text;
+	refunds : vec Refund;
+	dispute : opt Dispute;
+	review_reason : opt text;
+};
+
+type ReviewDecision = variant { fund; cancel };
+
+type OrdersArgs = record {
+	start : opt OrderId;
+	limit : opt nat;
+	// Only orders with a refund or dispute, in review or undeliverable.
+	flagged_only : bool;
+};
+
+type OrdersPage = record {
+	orders : vec Order;
+	next : opt OrderId;
+};
+
+type ProcessorStatus = record {
+	paused : bool;
+	account : LedgerAccount;
+	balance : opt Cycles;
+	balance_read_at : opt Timestamp;
+	// Journaled transfers not yet settled, and open fundings' cycles, each
+	// with the ledger fee its transfer will cost.
+	pending : Cycles;
+	committed : Cycles;
+	stripe_api_key_set : bool;
+	// rk_live, sk_test, …: the key's family, never the key.
+	stripe_api_key_prefix : opt text;
+	webhook_secrets : nat;
+	payers : nat;
+	// Payments imported from before the processor (importPayments).
+	imported_payments : nat;
+	// Charges funded whose invoice is not made yet, as a record: a draft
+	// marked paid out of band after the charge (slim payments §12).
+	record_invoices_due : nat;
+	settings : Settings;
+	topup_mode : TopupMode;
+	// Cycles a dollar buys at the engine canister's rate as the processor
+	// last fetched it, and when the engine canister read it.
+	cycles_per_usd : opt nat;
+	rate_read_at : opt Timestamp;
+};
+
+// --- HTTP ---
+
+type HttpHeader = record { text; text };
+
+type HttpRequest = record {
+	url : text;
+	method : text;
+	headers : vec HttpHeader;
+	body : blob;
+	certificate_version : opt nat16;
+};
+
+type HttpUpdateRequest = record {
+	url : text;
+	method : text;
+	headers : vec HttpHeader;
+	body : blob;
+};
+
+type HttpResponse = record {
+	status_code : nat16;
+	headers : vec HttpHeader;
+	body : blob;
+	upgrade : opt bool;
+};
+
+type HttpUpdateResponse = record {
+	status_code : nat16;
+	headers : vec HttpHeader;
+	body : blob;
+};
+
+type OutcallHeader = record { name : text; value : text };
+
+type OutcallResponse = record {
+	status : nat;
+	headers : vec OutcallHeader;
+	body : blob;
+};
+
+type TransformArgs = record {
+	response : OutcallResponse;
+	context : blob;
+};
+
+// --- results ---
+
+type UnitResult = variant { ok; err : Error };
+type NatResult = variant { ok : nat; err : Error };
+type ImportResult = variant { ok : vec ImportedCard; err : Error };
+type OrderResult = variant { ok : Order; err : Error };
+type OrdersPageResult = variant { ok : OrdersPage; err : Error };
+type ProcessorStatusResult = variant { ok : ProcessorStatus; err : Error };
+
+service : (opt InitArgs) -> {
+	// --- the processor API (docs/ai/backend/slim-payments.md §4) ---
+	// Anyone: the agent-facing API guide as markdown (service-discoverability
+	// layer 3).
+	getApiDoc : () -> (text) query;
+	// Anyone.
+	status : () -> (Status) query;
+	// Anyone. The cycles at the processor's rate, its fee, and a code's
+	// discount and nano verdict, off the codes the processor last read (it
+	// re-reads them every 15 minutes); not_accepting when it cannot deliver
+	// the cycles now.
+	quote : (record { cycles : nat; code : opt text }) -> (variant { ok : Quote; err : Refusal }) query;
+	// The engine's manager (its Owner or an Admin) for a running engine;
+	// anyone for a reservation, whose buyer owns it. One funding in progress
+	// per engine: an unpaid page is replaced, a pending one is answered as is.
+	fund : (FundArgs) -> (variant { ok : Funding; err : Refusal });
+	// The engine's latest funding: for the principal it is the funding of, and
+	// for the backends role; null for anyone else.
+	fundingStatus : (EngineId) -> (opt Funding) query;
+	// The engine's manager; enabling needs a saved payment method (invalid
+	// "no_payment_method" without one). The processor charges it itself, once
+	// its top-ups are live (status().features.automatic_topup): every five
+	// minutes, an active engine whose runway fell to trigger_days, at most once
+	// a UTC day under the reference topup-<engine_id>-<YYYY-MM-DD>.
+	setTopup : (record { engine_id : EngineId; settings : TopupSettings }) -> (variant { ok : Topup; err : Refusal });
+	// The settings' owner and the backends role; null for anyone else.
+	getTopup : (EngineId) -> (opt Topup) query;
+	// The caller's own card, as last read, for display: every charge reads it
+	// again. A payer whose card nothing has read yet (an import) is answered
+	// a stand-in label, so add funds tries the card.
+	savedMethod : () -> (opt record { label : text }) query;
+	// The caller's own default method, read off Stripe now: savedMethod
+	// answers the last read. A signed-in caller, at most once a minute each
+	// (unavailable sooner); null for a principal with nothing here.
+	refreshSavedMethod : () -> (variant { ok : opt record { label : text }; err : Refusal });
+	payments : () -> (vec Payment) query;
+	// A short-lived link to Stripe's customer portal for the caller's own
+	// payment methods and invoices.
+	manage : (record { return_url : text }) -> (variant { ok : record { url : text }; err : Refusal });
+
+	// --- controllers ---
+	setPaused : (bool) -> (UnitResult);
+	setRoles : (RolesArgs) -> (UnitResult);
+	setSettings : (SettingsArgs) -> (UnitResult);
+	setStripeSecrets : (StripeSecretsArgs) -> (UnitResult);
+
+	// --- operators (admins and auditors read, admins write) ---
+	// Every engine's top-up, by engine id; next is where the page after starts.
+	listTopups : (record { after : opt EngineId; limit : nat }) -> (variant { ok : record { rows : vec TopupRow; next : opt EngineId }; err : Refusal }) query;
+	// Every payer the processor keeps, by principal, with the email it stores
+	// for them (from the handover's importPayers, or Stripe Checkout). An
+	// auditor's read: emails are personal data.
+	listPayers : (record { after : opt principal; limit : nat }) -> (variant { ok : record { rows : vec PayerRow; next : opt principal }; err : Refusal }) query;
+	// The top-ups due within horizon_days, off the settings and the funding
+	// positions the last top-up pass read (every 5 minutes, while the mode is
+	// shadow or live).
+	forecast : () -> (variant { ok : Forecast; err : Refusal }) query;
+	// What the top-up passes decided, oldest first.
+	listTopupDecisions : (record { after : opt nat; limit : nat }) -> (variant { ok : record { decisions : vec TopupDecision; next : opt nat }; err : Refusal }) query;
+	// off (the default: the pass does nothing), shadow (each decision
+	// recorded, nothing charged) or live.
+	setTopupMode : (TopupMode) -> (variant { ok; err : Refusal });
+	// One engine's top-up decided now, as the pass would in live, whatever
+	// the mode, under the same once-a-day reference. Answers the engine's
+	// funding of the day when there is one; null when nothing was due or
+	// something stood in the way (listTopupDecisions says what).
+	runTopup : (EngineId) -> (variant { ok : opt Funding; err : Refusal });
+	// The backend's top-up settings, each engine's set as given (the last of
+	// an engine wins) and its owner's customer recorded: no card is needed, so
+	// a platform-paid engine (its customer's coupon takes it all) is set this
+	// way. Answers how many.
+	importTopups : (vec ImportedTopup) -> (variant { ok : nat; err : Refusal });
+	// The payments the backend's own path took before the processor, at most
+	// 2,000 a call, kept by source_id (a run again replaces). Admins. Answers
+	// how many are held in all.
+	importPayments : (vec ImportedPayment) -> (variant { ok : nat; err : Refusal });
+	// --- admins ---
+	// The backend's customers and cards, when the processor's Stripe account is
+	// the one the backend used (DFINITY's).
+	importPayers : (vec ImportedPayer) -> (ImportResult);
+	// Clear a payer's stored email: theirs, and the payer_email of every order
+	// of theirs. It clears the live state, not snapshots taken before it.
+	forgetPayerEmail : (principal) -> (UnitResult);
+	reviewOrder : (OrderId, ReviewDecision) -> (OrderResult);
+	// The confirmation pass, the job worker and the saved methods to read, now.
+	runWorker : () -> (NatResult);
+	// Send cycles back to the nominated withdraw_account — the only
+	// destination. null is everything it may send; cycles promised to a
+	// funding are never withdrawn.
+	withdraw : (opt Cycles) -> (NatResult);
+
+	// --- auditors (admins and controllers too) ---
+	refreshBalance : () -> (NatResult);
+	getOrder : (OrderId) -> (OrderResult) query;
+	listOrders : (OrdersArgs) -> (OrdersPageResult) query;
+	processorStatus : () -> (ProcessorStatusResult) query;
+
+	// --- public ---
+	transformStripe : (TransformArgs) -> (OutcallResponse) query;
+	// GET /metrics and GET /logs answered by the query itself; POST
+	// /stripe/webhook and GET /status, through http_request_update.
+	http_request : (HttpRequest) -> (HttpResponse) query;
+	http_request_update : (HttpUpdateRequest) -> (HttpUpdateResponse);
+};
