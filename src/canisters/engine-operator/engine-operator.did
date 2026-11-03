@@ -1,0 +1,838 @@
+// Candid interface for engine-operator. Kept in sync with src/main.mo by hand.
+
+// A member's role. Each principal has exactly one. There is always
+// exactly one PlatformAdmin and one EngineOwner; EngineAdmin and
+// EngineDeveloper are unconstrained.
+type Role = variant {
+	PlatformAdmin;
+	EngineOwner;
+	EngineAdmin;
+	EngineDeveloper;
+};
+
+// A principal paired with its role.
+type Member = record {
+	principal_id : principal;
+	role : Role;
+};
+
+// Operational permissions a role may be granted (one role -> many
+// permissions). CreateCanister is granted to EngineOwner / EngineAdmin
+// (see main.mo). Wire-only: permissions are derived from a static
+// role->permission table and are NOT persisted, so this variant can grow
+// without a stable-memory incompatibility.
+type OpsPermission = variant {
+	ManageEngine;
+	ManageMembers;
+	Deploy;
+	ViewEngine;
+	CreateCanister;
+	ManageProtectedCanisters;
+	DeleteCanisters;
+	RefreshSubnetNodes;
+};
+
+type Error = variant {
+	Unauthorized;
+	NotFound;
+	BadRequest : text;
+	// A downstream call failed (e.g. a management-canister reject during
+	// fleet inspection). Carries the reject message.
+	Internal : text;
+};
+
+type UnitResult = variant { ok; err : Error };
+
+// Install / upgrade arguments. The initial engine owner and platform
+// admin are set on install only. `opt` so more fields can be added
+// later without breaking callers. Sent on both install and upgrade.
+type InitArgs = record {
+	engine_owner : opt principal;
+	platform_admin : opt principal;
+	// The engine-canister (engine management canister). NOT an ACL member:
+	// trusted for one read, getHttpGatewayConfig, so it can serve the base
+	// domains + DNS API key to the DNS load balancer. Re-applied on every
+	// install; a null leaves whatever is stored.
+	engine_canister : opt principal;
+	// The engine this operator serves, as the engine canister names it: what
+	// the operator reports its members under (reportMembers). Re-applied on
+	// every install; a null leaves whatever is stored, and an operator with
+	// none asks the engine canister by its subnet (getEngineBySubnet).
+	engine_id : opt text;
+};
+
+// --- Public-API argument / result wrappers ---
+// EVERY public method with a non-empty argument or result takes / returns
+// a dedicated record whose fields are all `opt`. This keeps the candid
+// interface non-breaking: a future change can add, remove, or replace a
+// field without altering the method's type (candid treats an absent `opt`
+// field as null). Bare scalars/variants are never exposed on the wire.
+// Exceptions: create_canister stays byte-compatible with cycles-ledger and
+// proxy with the proxy canister; neither is wrapped.
+
+type GreetResult = record { greeting : opt text };
+
+type GetRoleArgs = record { principal_id : opt principal };
+type RoleResult = record { role : opt Role };
+
+// --- User management ---
+
+// A null principal_id or role is a bad request.
+type AddMemberArgs = record {
+	principal_id : opt principal;
+	role : opt Role;
+};
+
+// A null principal_id is a bad request.
+type RemoveMemberArgs = record { principal_id : opt principal };
+
+// The principal -> role map (every member with its single role).
+type ListMembersResult = record { members : opt vec Member };
+
+// listMembers is restricted to engine members; a non-member gets err = Unauthorized.
+type ListMembersResponse = variant { ok : ListMembersResult; err : Error };
+
+type GetEngineOwnerResult = record { engine_owner : opt principal };
+type GetPlatformAdminResult = record { platform_admin : opt principal };
+
+type GetPermissionsArgs = record { role : opt Role };
+type GetPermissionsResult = record { permissions : opt vec OpsPermission };
+
+type HasPermissionArgs = record { permission : opt OpsPermission };
+type HasPermissionResult = record { has_permission : opt bool };
+
+type SetCaffeineEnabledArgs = record { enabled : opt bool };
+
+// addDomain / removeDomain argument. A null domain is a bad request.
+type DomainArgs = record { domain : opt text };
+
+// listDomains result — the engine's claimed custom-domain FQDNs.
+type ListDomainsResult = record { domains : opt vec text };
+
+// --- All-in-one node config ---
+// What an all-in-one node needs to run its ic-gateway and terminate TLS for
+// the engine: the base domains it serves, a DNS provider API (used for the
+// ACME dns-01 challenge), and an ACME account.
+//
+// Base domains are the zones the engine SERVES — distinct from the custom
+// domains above, which are FQDNs a tenant points AT the engine and which are
+// served at /.well-known/ic-domains.
+//
+// Reads are split by field: any ACL member (and the engine's own nodes) may
+// see the base domains, the DNS API URLs and the ACME id + directory. The API
+// key and key_pkcs8 are reachable only via the two getHttpGateway* endpoints —
+// the ACME one is node-only, and the config one also admits the recorded
+// engine-canister, which proxies the domains + key to the DNS load balancer.
+
+// addBaseDomain / removeBaseDomain argument. A null domain is a bad request.
+type BaseDomainArgs = record { domain : opt text };
+
+// listBaseDomains result — the zones the engine serves.
+type ListBaseDomainsResult = record { base_domains : opt vec text };
+type ListBaseDomainsResponse = variant { ok : ListBaseDomainsResult; err : Error };
+
+// setDnsApi argument. One key, many endpoints: the credential authenticates
+// against the DNS service rather than a single host, so an engine holds one
+// secret and a list of addresses that accept it.
+//
+// urls is required, must be non-empty, and REPLACES the stored list. Omitting
+// key KEEPS the existing one, generating a fresh one (20 random characters
+// from raw_rand) only when there is none yet — so editing the endpoint list
+// never rotates the secret out from under a node mid-renewal. Pass an explicit
+// key to adopt a credential issued elsewhere or to rotate on purpose; an
+// explicitly empty key is a bad request. A generated key is never returned:
+// only the engine's own nodes may read it.
+type SetDnsApiArgs = record {
+	urls : opt vec text;
+	key : opt text;
+};
+
+// getDnsApiUrls result — the endpoints only, no credential.
+type GetDnsApiUrlsResult = record { urls : opt vec text };
+type GetDnsApiUrlsResponse = variant { ok : GetDnsApiUrlsResult; err : Error };
+
+// setAcmeAccount argument — the fields of instant_acme::AccountCredentials.
+// key_pkcs8 is the account private key as PKCS#8 DER, base64url, unpadded.
+// All three are required: we do not model instant_acme's alternative `urls`,
+// so an account without `directory` would be unusable.
+type SetAcmeAccountArgs = record {
+	id : opt text;
+	key_pkcs8 : opt text;
+	directory : opt text;
+};
+
+// getAcmeAccountInfo result — the non-secret half of the ACME account.
+// Deliberately carries no key material.
+type GetAcmeAccountInfoResult = record {
+	id : opt text;
+	directory : opt text;
+};
+type GetAcmeAccountInfoResponse = variant { ok : GetAcmeAccountInfoResult; err : Error };
+
+// setEngineCanister argument — the platform-admin backfill for operators
+// installed before InitArgs.engine_canister existed.
+type SetEngineCanisterArgs = record { engine_canister : opt principal };
+
+// getEngineCanister result: the engine-canister principal, the engine the
+// members are reported under (null until known), and the last member report:
+// when the engine canister last accepted one (ns since epoch; null since the
+// last upgrade until one is), and why the last attempt failed (null once one
+// succeeds).
+type GetEngineCanisterResult = record {
+	engine_canister : opt principal;
+	engine_id : opt text;
+	members_reported_at : opt int;
+	members_report_error : opt text;
+};
+type GetEngineCanisterResponse = variant { ok : GetEngineCanisterResult; err : Error };
+
+// getHttpGatewayConfig result — everything a node needs to serve the engine's
+// DNS in one call, API key included. Readable by the engine's own nodes and by
+// the recorded engine-canister; never by an ACL member.
+type GetHttpGatewayConfigResult = record {
+	base_domains : opt vec text;
+	dns_api_urls : opt vec text;
+	dns_api_key : opt text;
+};
+type GetHttpGatewayConfigResponse = variant { ok : GetHttpGatewayConfigResult; err : Error };
+
+// getHttpGatewayAcmeCredentials result — NODE ONLY. The full ACME account,
+// key_pkcs8 included, so a node can build an AccountCredentials from it.
+type GetHttpGatewayAcmeCredentialsResult = record {
+	id : opt text;
+	key_pkcs8 : opt text;
+	directory : opt text;
+};
+type GetHttpGatewayAcmeCredentialsResponse = variant {
+	ok : GetHttpGatewayAcmeCredentialsResult;
+	err : Error;
+};
+
+// --- Fleet inspection ---
+// Read-only views of the engine's subnet for any engine member. UPDATE
+// calls (the management canister is only reachable on the update path).
+
+// An inclusive canister-id range [start, end] on the engine's subnet.
+type CanisterIdRange = record {
+	start : principal;
+	end : principal;
+};
+
+type ListCanistersResult = record { ranges : opt vec CanisterIdRange };
+
+type ListCanistersResponse = variant { ok : ListCanistersResult; err : Error };
+
+// getNodes / refreshSubnetNodes result — the engine's own subnet, its node
+// ids (tracked from the NNS registry), plus freshness metadata. subnet_id is
+// null until the first refresh resolves it; node_ids is [] until the first
+// successful refetch; last_success_at is the ns-since-epoch of the last
+// SUCCESSFUL refetch; last_error is the message of the most recent FAILED
+// refetch (null when the last refetch succeeded).
+type GetNodesResult = record {
+	subnet_id : opt principal;
+	node_ids : opt vec principal;
+	last_success_at : opt int;
+	last_error : opt text;
+};
+
+type GetNodesResponse = variant { ok : GetNodesResult; err : Error };
+
+// canisterStatus argument. A null canister_id is a bad request.
+type CanisterStatusArgs = record { canister_id : opt principal };
+
+type CanisterStatus = variant { running; stopping; stopped };
+
+type EnvironmentVariable = record { name : text; value : text };
+
+type MemoryMetrics = record {
+	wasm_memory_size : opt nat;
+	stable_memory_size : opt nat;
+	global_memory_size : opt nat;
+	wasm_binary_size : opt nat;
+	custom_sections_size : opt nat;
+	canister_history_size : opt nat;
+	wasm_chunk_store_size : opt nat;
+	snapshots_size : opt nat;
+};
+
+type QueryStats = record {
+	num_calls_total : opt nat;
+	num_instructions_total : opt nat;
+	request_payload_bytes_total : opt nat;
+	response_payload_bytes_total : opt nat;
+};
+
+// canisterStatus result — the fields the frontend renders, drawn from the
+// management canister's canister_status.
+type CanisterStatusResult = record {
+	status : opt CanisterStatus;
+	cycles : opt nat;
+	memory_size : opt nat;
+	module_hash : opt blob;
+	idle_cycles_burned_per_day : opt nat;
+	controllers : opt vec principal;
+	freezing_threshold : opt nat;
+	reserved_cycles_limit : opt nat;
+	wasm_memory_limit : opt nat;
+	compute_allocation : opt nat;
+	memory_allocation : opt nat;
+	environment_variables : opt vec EnvironmentVariable;
+	memory_metrics : opt MemoryMetrics;
+	query_stats : opt QueryStats;
+};
+
+type CanisterStatusResponse = variant {
+	ok : CanisterStatusResult;
+	err : Error;
+};
+
+// canisterMetrics argument. A null canister_id is a bad request.
+type CanisterMetricsArgs = record { canister_id : opt principal };
+
+// Cycles consumed per category (mirrors the management canister's
+// cycles_consumed).
+type CyclesConsumed = record {
+	memory : opt nat;
+	compute_allocation : opt nat;
+	ingress_induction : opt nat;
+	instructions : opt nat;
+	request_and_response_transmission : opt nat;
+	uninstall : opt nat;
+	canister_creation : opt nat;
+	http_outcalls : opt nat;
+	burned_cycles : opt nat;
+};
+
+type CanisterMetricsResult = record { cycles_consumed : opt CyclesConsumed };
+
+type CanisterMetricsResponse = variant {
+	ok : CanisterMetricsResult;
+	err : Error;
+};
+
+type GetCaffeineSettingsResult = record { settings : opt CaffeineSettings };
+
+// --- Caffeine integration ---
+// Drop-in replacement for the cycles-ledger `create_canister` on a
+// Free-schedule CloudEngine subnet. Mirrors caffeine-integration-canister
+// (adapted from cycles-ledger.did); shapes are kept byte-compatible.
+
+// Persistent Caffeine configuration. Every field is optional so the
+// record can grow without breaking the stable layout; a null field
+// means "unset / use the default".
+type CaffeineSettings = record {
+	enabled : opt bool;
+};
+
+type BlockIndex = nat;
+
+type CanisterSettings = record {
+	controllers : opt vec principal;
+	compute_allocation : opt nat;
+	memory_allocation : opt nat;
+	freezing_threshold : opt nat;
+	reserved_cycles_limit : opt nat;
+};
+
+type SubnetFilter = record {
+	subnet_type : opt text;
+};
+
+type SubnetSelection = variant {
+	Subnet : record { subnet : principal };
+	Filter : SubnetFilter;
+};
+
+type CmcCreateCanisterArgs = record {
+	settings : opt CanisterSettings;
+	subnet_selection : opt SubnetSelection;
+};
+
+type CreateCanisterArgs = record {
+	from_subaccount : opt vec nat8;
+	created_at_time : opt nat64;
+	amount : nat;
+	creation_args : opt CmcCreateCanisterArgs;
+};
+
+type CreateCanisterSuccess = record {
+	block_id : BlockIndex;
+	canister_id : principal;
+};
+
+type CreateCanisterError = variant {
+	InsufficientFunds : record { balance : nat };
+	TooOld;
+	CreatedInFuture : record { ledger_time : nat64 };
+	TemporarilyUnavailable;
+	Duplicate : record {
+		duplicate_of : nat;
+		canister_id : opt principal;
+	};
+	FailedToCreate : record {
+		fee_block : opt BlockIndex;
+		refund_block : opt BlockIndex;
+		error : text;
+	};
+	GenericError : record { message : text; error_code : nat };
+};
+
+// --- Management-canister proxy ---
+// Lets an agent on ICP MCP, which may not call the management canister
+// directly, call it through the operator. Byte-compatible with
+// src/canisters/proxy-canister/proxy-canister.did, so icp-cli's `--proxy`
+// works too. `canister_id` must be the management canister; `args` and
+// `result` are its candid-encoded argument and reply.
+
+type ProxyArgs = record {
+	canister_id : principal;
+	method : text;
+	args : blob;
+	// Ignored: a Free-schedule engine charges nothing.
+	cycles : nat;
+};
+
+type ProxyResult = variant {
+	Ok : record { result : blob };
+	Err : variant {
+		// Never returned; kept for icp-cli's decoder.
+		InsufficientCycles : record { available : nat; required : nat };
+		// The call was refused (method not relayed, a target the caller does
+		// not control, the operator itself, a protected canister) or the
+		// management canister rejected it.
+		CallFailed : record { reason : text };
+		// The caller lacks the CreateCanister permission.
+		UnauthorizedUser;
+	};
+};
+
+// --- Protected canisters ---
+// A protected canister is one whose SOLE controller is this operator (see
+// src/Protected.mo). Managing the set needs the ManageProtectedCanisters
+// permission; listProtectedCanisters is any engine member.
+
+// protectCanisters / unprotectCanisters argument. A null / empty
+// canister_ids is a bad request.
+type ProtectCanistersArgs = record { canister_ids : opt vec principal };
+
+// A canister that failed the sole-controller precheck, with the
+// controllers to remove (the current set minus the operator).
+type ProtectFailure = record {
+	canister_id : principal;
+	controllers_to_remove : vec principal;
+};
+
+type ProtectCanistersResult = record { protected : opt vec principal };
+
+// protectCanisters response: ok (all protected), failed (per-canister
+// controller-removal report; nothing protected), or err.
+type ProtectCanistersResponse = variant {
+	ok : ProtectCanistersResult;
+	failed : record { failures : opt vec ProtectFailure };
+	err : Error;
+};
+
+// The ids unprotected in this call; ids that were not protected are skipped.
+type UnprotectCanistersResult = record { unprotected : opt vec principal };
+type UnprotectCanistersResponse = variant {
+	ok : UnprotectCanistersResult;
+	err : Error;
+};
+
+type ListProtectedCanistersResult = record { canister_ids : opt vec principal };
+type ListProtectedCanistersResponse = variant {
+	ok : ListProtectedCanistersResult;
+	err : Error;
+};
+
+// --- Canister snapshots ---
+// Snapshots let a protected canister be rolled back. listCanisterSnapshots is
+// any engine member; takeCanisterSnapshot is a direct call (owner / platform
+// admin / admin, protected canisters only); restoring is proposal-only (see
+// RestoreCanisterSnapshot in ProposalAction).
+
+// A canister snapshot's metadata (mirrors the management canister's snapshot).
+type SnapshotView = record {
+	id : opt blob;
+	taken_at_timestamp : opt nat64;
+	total_size : opt nat64;
+};
+
+// listCanisterSnapshots / takeCanisterSnapshot argument. A null canister_id is
+// a bad request.
+type SnapshotCanisterArgs = record { canister_id : opt principal };
+
+type ListCanisterSnapshotsResult = record { snapshots : opt vec SnapshotView };
+type ListCanisterSnapshotsResponse = variant {
+	ok : ListCanisterSnapshotsResult;
+	err : Error;
+};
+
+type TakeCanisterSnapshotResult = record { snapshot : opt SnapshotView };
+type TakeCanisterSnapshotResponse = variant {
+	ok : TakeCanisterSnapshotResult;
+	err : Error;
+};
+
+// RestoreCanisterSnapshot payload — restore a single PROTECTED canister to
+// snapshot_id. A null field is a bad request.
+type RestoreCanisterSnapshotArgs = record {
+	canister_id : opt principal;
+	snapshot_id : opt blob;
+};
+
+// --- Governance ---
+// A proposal + voting layer over the operator's privileged mutations (see
+// src/Governance.mo / src/Actions.mo and the design spec). Sensitive
+// "meta actions" submitted by engine admins enter a proposal queue,
+// collect votes from the engine's admin body, and execute only once the
+// action's frozen approval policy is satisfied. Super users (EngineOwner /
+// PlatformAdmin) bypass governance entirely.
+//
+// ProposalAction / Policy / Ballot / ProposalStatus are WIRE-ONLY variants:
+// extensible (candid may add tags freely), never persisted as bare
+// variants. Only a frozen stored form crosses the upgrade boundary, so the
+// action / policy / status sets can grow without a stable-memory
+// incompatibility. `action` is returned inside `opt` so an old client that
+// doesn't know a new tag decodes it as null instead of failing.
+
+// DeleteCanisters payload — the batch to stop + delete. All-opt per the
+// wrapper convention so the shape can evolve without breaking stored blobs.
+type DeleteCanistersArgs = record { canister_ids : opt vec principal };
+
+// UpgradeCanister install mode. No install: the target is always an existing
+// protected canister.
+type CanisterInstallMode = variant { reinstall; upgrade };
+
+// The upgrade memory option. keep is required for an enhanced-orthogonal-
+// persistence (Motoko-default) canister; replace is the classic stable-only.
+type WasmMemoryPersistence = variant { keep; replace };
+
+// UpgradeCanister payload — reinstall / upgrade the code of a SINGLE protected
+// canister (the only path to change a protected canister's code). The gzip
+// wasm_module / arg are kept only while the proposal is open, nulled once it
+// settles, and NEVER returned by the read views; wasm_sha256 / arg_sha256 are
+// retained for audit and verified against the bytes at submission.
+// take_snapshot (default false): snapshot before upgrading so a bad upgrade
+// can be rolled back. skip_pre_upgrade (default false): forwarded to
+// install_code.
+type UpgradeCanisterArgs = record {
+	canister_id : opt principal;
+	mode : opt CanisterInstallMode;
+	wasm_module : opt blob;
+	arg : opt blob;
+	wasm_sha256 : opt blob;
+	arg_sha256 : opt blob;
+	skip_pre_upgrade : opt bool;
+	wasm_memory_persistence : opt WasmMemoryPersistence;
+	take_snapshot : opt bool;
+};
+
+// A single governed action. Reuses AddMemberArgs / RemoveMemberArgs /
+// ProtectCanistersArgs. DeleteCanisters may delete any canisters (protected
+// or not) and defaults to 1 approval — governance is what authorizes
+// deleting protected ones; deleting NON-protected canisters can also use the
+// direct deleteCanisters endpoint. ProtectCanisters defaults to the None
+// policy (its proposal auto-executes); UnprotectCanisters defaults to 1
+// approval and hands control back to the proposer. UpgradeCanister replaces
+// the code of a single PROTECTED canister and defaults to 1 approval; it has
+// no direct endpoint (the operator is the canister's sole controller).
+type ProposalAction = variant {
+	AddMember : AddMemberArgs;
+	RemoveMember : RemoveMemberArgs;
+	DeleteCanisters : DeleteCanistersArgs;
+	ProtectCanisters : ProtectCanistersArgs;
+	UnprotectCanisters : ProtectCanistersArgs;
+	UpgradeCanister : UpgradeCanisterArgs;
+	RestoreCanisterSnapshot : RestoreCanisterSnapshotArgs;
+};
+
+// The adoption rule attached to an action kind (one policy per kind).
+//   None      — execute immediately, recorded on chain.
+//   Approvals — count approvals from non-proposer admins.
+//   Majority  — strictly > percent % of eligible voters.
+//   Unanimous — every eligible voter approves.
+// Every rule but None needs at least one approval, and counts only the
+// ballots of the current admins.
+type Policy = variant {
+	None;
+	Approvals : record { count : opt nat };
+	Majority : record { percent : opt nat };
+	Unanimous;
+};
+
+type Ballot = variant { approve; reject };
+
+// A cast ballot paired with the principal that cast it — the per-voter
+// record surfaced by the getters so the UI can show who voted what.
+type BallotView = record { voter : principal; ballot : Ballot };
+
+type ProposalStatus = variant {
+	open;
+	adopted;
+	executed;
+	failed;
+	rejected;
+	expired;
+	cancelled;
+};
+
+// The public read view of a proposal. kind / summary are always present
+// (so even a stale client can render an unknown action); action is opt
+// inside the record so an old client decodes an unknown tag as null.
+// approvals / rejects count the ballots of the current admins other than
+// the proposer; ballots is the per-voter breakdown, a removed admin ballot
+// included.
+// decided_at_ns is set once the proposal leaves `open`.
+type ProposalView = record {
+	id : opt nat;
+	proposer : opt principal;
+	kind : opt text;
+	summary : opt text;
+	action : opt ProposalAction;
+	policy : opt Policy;
+	status : opt ProposalStatus;
+	created_at_ns : opt int;
+	deadline_ns : opt int;
+	decided_at_ns : opt int;
+	approvals : opt nat;
+	rejects : opt nat;
+	ballots : opt vec BallotView;
+	my_ballot : opt Ballot;
+	failure_reason : opt text;
+};
+
+type SubmitProposalArgs = record { action : opt ProposalAction; summary : opt text };
+type SubmitProposalResult = record { proposal_id : opt nat; status : opt ProposalStatus };
+type SubmitProposalResponse = variant { ok : SubmitProposalResult; err : Error };
+
+type VoteArgs = record { proposal_id : opt nat; ballot : opt Ballot };
+type CancelProposalArgs = record { proposal_id : opt nat };
+
+type NudgeProposalArgs = record { proposal_id : opt nat };
+type NudgeProposalResult = record { status : opt ProposalStatus };
+type NudgeProposalResponse = variant { ok : NudgeProposalResult; err : Error };
+
+type GetProposalArgs = record { proposal_id : opt nat };
+type GetProposalResult = record { proposal : opt ProposalView };
+type GetProposalResponse = variant { ok : GetProposalResult; err : Error };
+
+// Open queue — the common actionable view; <= MAX_OPEN_PROPOSALS entries.
+type ListOpenProposalsResult = record { proposals : opt vec ProposalView };
+type ListOpenProposalsResponse = variant { ok : ListOpenProposalsResult; err : Error };
+
+// Full history — settled + open, descending by id, cursor-paginated,
+// optional status filter.
+type ListProposalsArgs = record {
+	status : opt ProposalStatus;
+	before_id : opt nat;
+	limit : opt nat;
+};
+type ListProposalsResult = record { proposals : opt vec ProposalView };
+type ListProposalsResponse = variant { ok : ListProposalsResult; err : Error };
+
+type ActionPolicyView = record {
+	kind : opt text;
+	default_policy : opt Policy;
+	override_policy : opt Policy;
+	effective_policy : opt Policy;
+};
+type GetGovernanceSettingsResult = record {
+	policies : opt vec ActionPolicyView;
+	voting_period_ns : opt nat;
+	max_open_proposals : opt nat;
+	max_open_per_proposer : opt nat;
+	max_open_upgrade_proposals : opt nat;
+	max_proposal_history : opt nat;
+};
+type GetGovernanceSettingsResponse = variant {
+	ok : GetGovernanceSettingsResult;
+	err : Error;
+};
+
+type SetActionPolicyArgs = record { kind : opt text; policy : opt Policy };
+
+// --- HTTP interface ---
+// The IC HTTP gateway calls `http_request` (a query) to serve pages. The
+// operator serves the engine's custom-domain list at
+// `/.well-known/ic-domains`, certified so it validates on the non-raw
+// domain. Shapes match `mo:http-types` (the IC gateway interface).
+type HeaderField = record { text; text };
+
+type HttpRequest = record {
+	url : text;
+	method : text;
+	body : blob;
+	headers : vec HeaderField;
+	certificate_version : opt nat16;
+};
+
+type HttpResponse = record {
+	status_code : nat16;
+	headers : vec HeaderField;
+	body : blob;
+	upgrade : opt bool;
+	streaming_strategy : opt StreamingStrategy;
+};
+
+type StreamingToken = blob;
+
+type StreamingCallbackResponse = record {
+	body : blob;
+	token : opt StreamingToken;
+};
+
+type StreamingStrategy = variant {
+	Callback : record {
+		token : StreamingToken;
+		callback : func (StreamingToken) -> (opt StreamingCallbackResponse) query;
+	};
+};
+
+// Only getters for now — ACL mutations are deferred until the update
+// semantics (upholding the single-owner / single-admin invariants) are
+// designed.
+service : (opt InitArgs) -> {
+	// Public (unauthenticated): the agent-facing API guide as markdown
+	// (service-discoverability layer 3).
+	getApiDoc : () -> (text) query;
+
+	// Greet the caller by their principal.
+	greet : () -> (GreetResult) query;
+
+	// Role reads
+	getRole : (GetRoleArgs) -> (RoleResult) query;
+	myRole : () -> (RoleResult) query;
+	getEngineOwner : () -> (GetEngineOwnerResult) query;
+	getPlatformAdmin : () -> (GetPlatformAdminResult) query;
+
+	// User management: authorized by the role hierarchy; per-role caps.
+	// listMembers is restricted to engine members (any role); a non-member
+	// gets err = Unauthorized.
+	listMembers : () -> (ListMembersResponse) query;
+	addMember : (AddMemberArgs) -> (UnitResult);
+	removeMember : (RemoveMemberArgs) -> (UnitResult);
+
+	// Permission reads (role -> many permissions)
+	getPermissions : (GetPermissionsArgs) -> (GetPermissionsResult) query;
+	hasPermission : (HasPermissionArgs) -> (HasPermissionResult) query;
+
+	// Caffeine integration: cycles-ledger-compatible create_canister.
+	// Authorized for either Caffeine's hard-coded allow-list (while the
+	// integration is enabled on this engine) OR an engine member whose
+	// role grants CreateCanister (EngineOwner / EngineAdmin).
+	// setCaffeineEnabled is platform admin / engine owner only.
+	// create_canister is intentionally NOT wrapped — it stays
+	// byte-compatible with cycles-ledger.
+	getCaffeineSettings : () -> (GetCaffeineSettingsResult) query;
+	setCaffeineEnabled : (SetCaffeineEnabledArgs) -> (UnitResult);
+	create_canister : (CreateCanisterArgs) -> (variant { Ok : CreateCanisterSuccess; Err : CreateCanisterError });
+
+	// Management-canister proxy, e.g. to create a canister and install a
+	// wasm; needs the CreateCanister permission (Caffeine's allow-list does
+	// not apply).
+	// Relays create_canister (adding the caller as a controller; the
+	// operator only if listed), canister_status, update_settings, install_code,
+	// upload_chunk, clear_chunk_store, install_chunked_code, start_canister
+	// and stop_canister. All but create_canister act only on canisters the
+	// caller controls, never on the operator itself or a protected canister.
+	proxy : (ProxyArgs) -> (ProxyResult);
+
+	// Custom domains: the engine's claimed custom-domain FQDNs, served at
+	// `/.well-known/ic-domains` via http_request. addDomain / removeDomain
+	// are platform admin / engine owner only and idempotent.
+	addDomain : (DomainArgs) -> (UnitResult);
+	removeDomain : (DomainArgs) -> (UnitResult);
+	listDomains : () -> (ListDomainsResult) query;
+
+	// All-in-one node config: what a node needs to run its ic-gateway and
+	// terminate TLS. None of this touches the certified
+	// `/.well-known/ic-domains` asset, which serves the custom domains above.
+	//
+	// Writes: platform admin / engine owner. Reads split by field — any
+	// member (and the engine's own nodes) get the base domains, the DNS API
+	// URLs and the ACME id + directory; only the nodes themselves get the API
+	// key and key_pkcs8, via the two getHttpGateway* endpoints below.
+	addBaseDomain : (BaseDomainArgs) -> (UnitResult);
+	removeBaseDomain : (BaseDomainArgs) -> (UnitResult);
+	listBaseDomains : () -> (ListBaseDomainsResponse) query;
+	setDnsApi : (SetDnsApiArgs) -> (UnitResult);
+	getDnsApiUrls : () -> (GetDnsApiUrlsResponse) query;
+	setAcmeAccount : (SetAcmeAccountArgs) -> (UnitResult);
+	getAcmeAccountInfo : () -> (GetAcmeAccountInfoResponse) query;
+	// getHttpGatewayConfig is readable by the engine's own subnet nodes (see
+	// Nodes.mo `isNode`) AND by the recorded engine-canister, which proxies
+	// the base domains + key to the DNS load balancer.
+	// getHttpGatewayAcmeCredentials stays NODE ONLY — the ACME key is never
+	// proxied off this subnet.
+	getHttpGatewayConfig : () -> (GetHttpGatewayConfigResponse) query;
+	getHttpGatewayAcmeCredentials : () -> (GetHttpGatewayAcmeCredentialsResponse) query;
+	// Platform-admin backfill of the engine-canister principal, for operators
+	// installed before InitArgs.engine_canister existed.
+	setEngineCanister : (SetEngineCanisterArgs) -> (UnitResult);
+	// Any engine member. Also says how the member reports go: the operator
+	// sends its whole member list to the engine canister's reportMembers
+	// after every roster change, after every install or upgrade, and hourly.
+	getEngineCanister : () -> (GetEngineCanisterResponse) query;
+
+	// Public and unauthenticated — subnet membership is public registry
+	// data. Serves the timer-maintained cache; never errors (freshness is in
+	// last_success_at / last_error).
+	getNodes : () -> (GetNodesResult) query;
+
+	// Refresh the subnet node set on demand and return the cached state.
+	// Requires the RefreshSubnetNodes permission (engine owner / platform
+	// admin / engine admin); a caller without it gets err = Unauthorized.
+	refreshSubnetNodes : () -> (GetNodesResponse);
+
+	// Read-only fleet inspection. composite_query calls: they forward to the
+	// management canister's query methods (reachable from a composite query),
+	// so no update round-trip is needed.
+	// Any engine member; a non-member gets err = Unauthorized.
+	list_canisters : () -> (ListCanistersResponse) composite_query;
+	// Any engine member; a non-member gets err = Unauthorized, a null
+	// canister_id gets err = BadRequest.
+	canisterStatus : (CanisterStatusArgs) -> (CanisterStatusResponse) composite_query;
+	// Any engine member; a non-member gets err = Unauthorized, a null
+	// canister_id gets err = BadRequest.
+	canisterMetrics : (CanisterMetricsArgs) -> (CanisterMetricsResponse) composite_query;
+
+	// Protected canisters: mark / unmark canisters whose sole controller is
+	// this operator. Both are governed actions — an EngineAdmin caller must
+	// use submitProposal (protect defaults to the None policy, unprotect to
+	// 1 approval); super users keep the direct bypass and need the
+	// ManageProtectedCanisters permission. listProtectedCanisters is any
+	// engine member. UPDATE calls (they fan out to the management canister).
+	protectCanisters : (ProtectCanistersArgs) -> (ProtectCanistersResponse);
+	unprotectCanisters : (ProtectCanistersArgs) -> (UnprotectCanistersResponse);
+	listProtectedCanisters : () -> (ListProtectedCanistersResponse) query;
+	// Delete NON-protected canisters directly (no proposal), for callers with
+	// the DeleteCanisters permission (owner / platform admin / admin).
+	// Rejected if any target is protected — protected canisters are deleted
+	// via the DeleteCanisters governed proposal action. UPDATE call.
+	deleteCanisters : (ProtectCanistersArgs) -> (UnitResult);
+
+	// Canister snapshots. listCanisterSnapshots is any engine member.
+	// takeCanisterSnapshot is a direct call (owner / platform admin / admin,
+	// via the ManageProtectedCanisters permission) on a PROTECTED canister.
+	// Restoring is proposal-only (RestoreCanisterSnapshot). UPDATE calls.
+	listCanisterSnapshots : (SnapshotCanisterArgs) -> (ListCanisterSnapshotsResponse);
+	takeCanisterSnapshot : (SnapshotCanisterArgs) -> (TakeCanisterSnapshotResponse);
+
+	// Governance: a proposal + voting layer over privileged mutations.
+	// submitProposal / vote / cancelProposal / nudgeProposal are updates;
+	// the reads are restricted to engine members (any role). setActionPolicy
+	// is super-user only. See src/Governance.mo / src/Actions.mo.
+	submitProposal : (SubmitProposalArgs) -> (SubmitProposalResponse);
+	vote : (VoteArgs) -> (UnitResult);
+	cancelProposal : (CancelProposalArgs) -> (UnitResult);
+	nudgeProposal : (NudgeProposalArgs) -> (NudgeProposalResponse);
+	getProposal : (GetProposalArgs) -> (GetProposalResponse) query;
+	listOpenProposals : () -> (ListOpenProposalsResponse) query;
+	listProposals : (ListProposalsArgs) -> (ListProposalsResponse) query;
+	getGovernanceSettings : () -> (GetGovernanceSettingsResponse) query;
+	setActionPolicy : (SetActionPolicyArgs) -> (UnitResult);
+
+	// HTTP gateway entry point — serves /.well-known/ic-domains (certified).
+	http_request : (HttpRequest) -> (HttpResponse) query;
+};

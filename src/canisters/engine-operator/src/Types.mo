@@ -1,0 +1,668 @@
+/// engine-operator — shared type definitions.
+
+module {
+	/// A member's role. Each principal has exactly one role (see the
+	/// `Members` map in `Acl.mo`).
+	///   * `#PlatformAdmin`   — the platform administrator (exactly one).
+	///   * `#EngineOwner`     — the engine owner (exactly one).
+	///   * `#EngineAdmin`     — engine administrator (any number).
+	///   * `#EngineDeveloper` — engine developer (any number).
+	public type Role = {
+		#PlatformAdmin;
+		#EngineOwner;
+		#EngineAdmin;
+		#EngineDeveloper;
+	};
+
+	/// A principal paired with its role — the shared (candid) shape
+	/// returned by `listUsers`.
+	public type Member = {
+		principal_id : Principal;
+		role : Role;
+	};
+
+	/// Operational permissions a role may be granted. A role maps to many
+	/// permissions (see `Acl.mo`). Extend as new capabilities appear.
+	///   * `#CreateCanister` — create a canister via `create_canister`
+	///     (granted to `#EngineOwner` / `#EngineAdmin`).
+	///
+	/// This is a **wire-only** type: it is used in the candid interface
+	/// (`getPermissions` / `hasPermission`) and to drive the static
+	/// role→permission table in `Acl.mo`, but is deliberately NOT stored
+	/// in stable memory. The role→permission mapping is derived from the
+	/// static table in `Acl.defaultPermissionsFor`, so extending this
+	/// variant is a pure wire change and never a stable-memory
+	/// incompatibility.
+	public type OpsPermission = {
+		#ManageEngine;
+		#ManageMembers;
+		#Deploy;
+		#ViewEngine;
+		#CreateCanister;
+		#ManageProtectedCanisters;
+		#DeleteCanisters;
+		#RefreshSubnetNodes;
+	};
+
+	/// Install / upgrade arguments. The initial engine owner and
+	/// platform admin are set on install only (see `main.mo`); the
+	/// record is `opt` so more optional fields can be added later
+	/// without breaking callers.
+	public type InitArgs = {
+		engine_owner : ?Principal;
+		platform_admin : ?Principal;
+		/// The engine-canister (engine management canister). NOT an ACL
+		/// member — it is trusted for exactly one thing: reading this
+		/// engine's `getHttpGatewayConfig` so it can serve the base domains
+		/// and DNS API key to the DNS load balancer, which knows the engine
+		/// only by its subnet id.
+		///
+		/// Unlike the two singleton roles this is re-applied on every
+		/// install, so a redeploy can correct it; a `null` leaves whatever
+		/// is stored, making an upgrade that omits it a no-op rather than a
+		/// wipe.
+		engine_canister : ?Principal;
+		/// The engine this operator serves, as the engine canister names it:
+		/// what the operator reports its members under. Re-applied on every
+		/// install like `engine_canister`, and a `null` likewise leaves what
+		/// is stored; an operator that has none asks the engine canister by
+		/// its subnet.
+		engine_id : ?Text;
+	};
+
+	/// `setEngineCanister` argument — the platform-admin backfill for
+	/// operators installed before `InitArgs.engine_canister` existed.
+	public type SetEngineCanisterArgs = { engine_canister : ?Principal };
+
+	/// `getEngineCanister` result: the engine-canister principal, the engine
+	/// the operator reports its members under (`null` until it knows), and
+	/// how the last member report went (see `MemberReports.mo`).
+	///   * `members_reported_at`  — nanoseconds since epoch of the last report
+	///     the engine canister accepted (`null` since the last upgrade until
+	///     one is accepted).
+	///   * `members_report_error` — why the last attempt failed; `null` once
+	///     one succeeds.
+	public type GetEngineCanisterResult = {
+		engine_canister : ?Principal;
+		engine_id : ?Text;
+		members_reported_at : ?Int;
+		members_report_error : ?Text;
+	};
+
+	public type Error = {
+		#Unauthorized;
+		#NotFound;
+		#BadRequest : Text;
+		// A downstream call failed (e.g. a management-canister reject when
+		// fanning out for fleet inspection). Carries the reject message so
+		// the failure surfaces through `Result` instead of trapping.
+		#Internal : Text;
+	};
+
+	public type Result<T> = { #ok : T; #err : Error };
+
+	// --- Public-API argument / result wrappers ---------------------------
+	//
+	// Convention: a public method's non-empty argument and its non-empty
+	// success payload are carried in a dedicated `record` whose fields are
+	// all `opt`. Wrapping bare scalars/collections in a per-method record
+	// with optional fields is what keeps the candid interface
+	// non-breaking: a future change can add, remove, or replace a field
+	// without altering the method's argument/return type (candid treats an
+	// absent `opt` field as `null`). So: no bare scalar or `vec` on the
+	// wire — wrap it.
+	//
+	// This is about SCALAR/COLLECTION payloads, not variants. A `Result`
+	// variant (`UnitResult`) is itself an extensible tag and is fine as a
+	// return type; the wrapper convention applies to the `#ok` payload it
+	// carries (which is why `#ok` is `()` here rather than a bare value).
+	//
+	// Exceptions: `create_canister` is intentionally left byte-compatible
+	// with the cycles-ledger interface (see `Caffeine.mo`), and `proxy` with
+	// the proxy canister's (see `Proxy.mo`) — their shapes are fixed by
+	// those external interfaces and are NOT wrapped.
+
+	/// `greet` result.
+	public type GreetResult = { greeting : ?Text };
+
+	/// `getRole` argument.
+	public type GetRoleArgs = { principal_id : ?Principal };
+	/// `getRole` / `myRole` result.
+	public type RoleResult = { role : ?Role };
+
+	// --- user management ---
+
+	/// `addMember` argument. A `null` `principal_id`/`role` is a bad request.
+	public type AddMemberArgs = {
+		principal_id : ?Principal;
+		role : ?Role;
+	};
+
+	/// `removeMember` argument. A `null` `principal_id` is a bad request.
+	public type RemoveMemberArgs = { principal_id : ?Principal };
+
+	/// `listMembers` result — the `principal -> role` map.
+	public type ListMembersResult = { members : ?[Member] };
+
+	/// `getEngineOwner` result.
+	public type GetEngineOwnerResult = { engine_owner : ?Principal };
+	/// `getPlatformAdmin` result.
+	public type GetPlatformAdminResult = { platform_admin : ?Principal };
+
+	/// `getPermissions` argument.
+	public type GetPermissionsArgs = { role : ?Role };
+	/// `getPermissions` result.
+	public type GetPermissionsResult = { permissions : ?[OpsPermission] };
+
+	/// `hasPermission` argument.
+	public type HasPermissionArgs = { permission : ?OpsPermission };
+	/// `hasPermission` result.
+	public type HasPermissionResult = { has_permission : ?Bool };
+
+	/// `setCaffeineEnabled` argument.
+	public type SetCaffeineEnabledArgs = { enabled : ?Bool };
+
+	/// `addDomain` / `removeDomain` argument. A `null` `domain` is a bad
+	/// request.
+	public type DomainArgs = { domain : ?Text };
+
+	/// `listDomains` result — the engine's claimed custom-domain FQDNs.
+	public type ListDomainsResult = { domains : ?[Text] };
+
+	// --- all-in-one node config ------------------------------------------
+	//
+	// What an all-in-one engine node needs to run its `ic-gateway` and
+	// terminate TLS for the engine: the base domains it serves, a DNS
+	// provider API (for the ACME dns-01 challenge), and an ACME account.
+	//
+	// Base domains are the zones the engine SERVES — distinct from the
+	// custom domains above, which are FQDNs a tenant points AT the engine
+	// and which are served certified at `/.well-known/ic-domains`.
+	//
+	// Read access is split by field, not just by method: an ACL member may
+	// see the DNS API URL and the ACME `id`/`directory`, but only the
+	// engine's own nodes may see the API key and `key_pkcs8`. Hence the
+	// separate node-only endpoints rather than one redacted payload — a
+	// caller can always tell "unset" from "not yours to see".
+
+	/// `addBaseDomain` / `removeBaseDomain` argument. A `null` `domain` is a
+	/// bad request.
+	public type BaseDomainArgs = { domain : ?Text };
+
+	/// `listBaseDomains` result — the zones the engine serves. Readable by
+	/// any ACL member and by the engine's own nodes.
+	public type ListBaseDomainsResult = { base_domains : ?[Text] };
+
+	/// `setDnsApi` argument. One key, many endpoints: the credential
+	/// authenticates against the DNS service rather than a single host.
+	///
+	/// `urls` is required and must be non-empty — it REPLACES the stored
+	/// list. Omitting `key` **keeps the existing one**, or generates one (20
+	/// random characters — see `DnsApi.keyFromEntropy`) when there is none
+	/// yet; that is the expected path when the DNS API is ours. So editing
+	/// the endpoint list never rotates the secret out from under a node
+	/// mid-renewal. Pass an explicit `key` to adopt a credential issued
+	/// elsewhere, or to rotate deliberately. An explicitly empty `key` is a
+	/// bad request: that is a mistake, not a request to generate.
+	public type SetDnsApiArgs = {
+		urls : ?[Text];
+		key : ?Text;
+	};
+
+	/// `getDnsApiUrls` result — the endpoints only, no credential. Readable
+	/// by any ACL member and by the engine's own nodes. `null` until
+	/// `setDnsApi` has run.
+	public type GetDnsApiUrlsResult = { urls : ?[Text] };
+
+	/// `setAcmeAccount` argument — the fields of
+	/// `instant_acme::AccountCredentials`. All three are required (see
+	/// `Acme.mo` for why `directory` is not optional here).
+	public type SetAcmeAccountArgs = {
+		id : ?Text;
+		key_pkcs8 : ?Text;
+		directory : ?Text;
+	};
+
+	/// `getAcmeAccountInfo` result — the non-secret half of the ACME
+	/// account. Readable by any ACL member and by the engine's own nodes;
+	/// deliberately carries NO key material. `null` fields until
+	/// `setAcmeAccount` has run.
+	public type GetAcmeAccountInfoResult = {
+		id : ?Text;
+		directory : ?Text;
+	};
+
+	/// `getHttpGatewayConfig` result — the first of the two node-only
+	/// endpoints: everything the node's `ic-gateway` needs to serve the
+	/// engine's DNS, in one call. Carries the API key, so it is readable
+	/// ONLY by the engine's own nodes.
+	public type GetHttpGatewayConfigResult = {
+		base_domains : ?[Text];
+		dns_api_urls : ?[Text];
+		dns_api_key : ?Text;
+	};
+
+	/// `getHttpGatewayAcmeCredentials` result — the second node-only
+	/// endpoint: the full ACME account, `key_pkcs8` included, so the node's
+	/// `ic-gateway` can build an `instant_acme::AccountCredentials` from it.
+	/// Readable ONLY by the engine's own nodes.
+	public type GetHttpGatewayAcmeCredentialsResult = {
+		id : ?Text;
+		key_pkcs8 : ?Text;
+		directory : ?Text;
+	};
+
+	// --- fleet inspection ------------------------------------------------
+
+	/// An inclusive canister-id range `[start, end]` on the engine's subnet.
+	public type CanisterIdRange = {
+		start : Principal;
+		end : Principal;
+	};
+
+	/// `list_canisters` result — the canister-id ranges on the engine's
+	/// subnet.
+	public type ListCanistersResult = { ranges : ?[CanisterIdRange] };
+
+	// --- subnet nodes ----------------------------------------------------
+	//
+	// The node ids that make up the engine's own subnet, tracked on a timer
+	// from the NNS registry (see `Nodes.mo` / `Registry.mo`). Publicly
+	// readable; the freshness metadata lets a caller tell a stale / failing
+	// refetch apart from a healthy one.
+
+	/// `getNodes` / `refreshSubnetNodes` result — the tracked subnet
+	/// membership plus freshness metadata. Every field is `opt` per the
+	/// wrapper convention.
+	///   * `subnet_id`       — the engine's subnet, resolved from
+	///     `ic0.subnet_self` (`null` until the first refresh runs).
+	///   * `node_ids`        — the node ids in the engine's subnet, sorted.
+	///   * `last_success_at` — nanoseconds since epoch of the last
+	///     SUCCESSFUL refetch (`null` before the first one completes).
+	///   * `last_error`      — the message of the most recent FAILED refetch
+	///     (`null` when the last refetch succeeded).
+	public type GetNodesResult = {
+		subnet_id : ?Principal;
+		node_ids : ?[Principal];
+		last_success_at : ?Int;
+		last_error : ?Text;
+	};
+
+	/// `canisterStatus` argument — the canister to report on.
+	public type CanisterStatusArgs = { canister_id : ?Principal };
+
+	/// A canister's run state.
+	public type CanisterStatus = { #running; #stopping; #stopped };
+
+	/// A canister environment variable.
+	public type EnvironmentVariable = { name : Text; value : Text };
+
+	/// Per-store memory breakdown (mirrors the management canister's
+	/// `memory_metrics`).
+	public type MemoryMetrics = {
+		wasm_memory_size : ?Nat;
+		stable_memory_size : ?Nat;
+		global_memory_size : ?Nat;
+		wasm_binary_size : ?Nat;
+		custom_sections_size : ?Nat;
+		canister_history_size : ?Nat;
+		wasm_chunk_store_size : ?Nat;
+		snapshots_size : ?Nat;
+	};
+
+	/// Cumulative query-call stats (mirrors the management canister's
+	/// `query_stats`).
+	public type QueryStats = {
+		num_calls_total : ?Nat;
+		num_instructions_total : ?Nat;
+		request_payload_bytes_total : ?Nat;
+		response_payload_bytes_total : ?Nat;
+	};
+
+	/// `canisterStatus` result — the fields the frontend renders, drawn from
+	/// the management canister's `canister_status`. Every field is `opt` per
+	/// the wrapper convention; the operator populates them all.
+	public type CanisterStatusResult = {
+		status : ?CanisterStatus;
+		cycles : ?Nat;
+		memory_size : ?Nat;
+		module_hash : ?Blob;
+		idle_cycles_burned_per_day : ?Nat;
+		controllers : ?[Principal];
+		freezing_threshold : ?Nat;
+		reserved_cycles_limit : ?Nat;
+		wasm_memory_limit : ?Nat;
+		compute_allocation : ?Nat;
+		memory_allocation : ?Nat;
+		environment_variables : ?[EnvironmentVariable];
+		memory_metrics : ?MemoryMetrics;
+		query_stats : ?QueryStats;
+	};
+
+	/// `canisterMetrics` argument — the canister to report on.
+	public type CanisterMetricsArgs = { canister_id : ?Principal };
+
+	/// Cycles consumed per category (mirrors the management canister's
+	/// `cycles_consumed`).
+	public type CyclesConsumed = {
+		memory : ?Nat;
+		compute_allocation : ?Nat;
+		ingress_induction : ?Nat;
+		instructions : ?Nat;
+		request_and_response_transmission : ?Nat;
+		uninstall : ?Nat;
+		canister_creation : ?Nat;
+		http_outcalls : ?Nat;
+		burned_cycles : ?Nat;
+	};
+
+	/// `canisterMetrics` result — the cycles-consumed breakdown from the
+	/// management canister's `canister_metrics`. Every field is `opt` per
+	/// the wrapper convention; the operator populates them all.
+	public type CanisterMetricsResult = { cycles_consumed : ?CyclesConsumed };
+
+	// --- protected canisters ---------------------------------------------
+	//
+	// A protected canister is one whose SOLE controller is this operator.
+	// See `Protected.mo` / `main.mo` for the protect / unprotect semantics.
+
+	/// `protectCanisters` / `unprotectCanisters` argument. A `null` / empty
+	/// `canister_ids` is a bad request.
+	public type ProtectCanistersArgs = { canister_ids : ?[Principal] };
+
+	/// A canister that failed the sole-controller precheck, with the
+	/// controllers to remove (the current set minus the operator).
+	public type ProtectFailure = {
+		canister_id : Principal;
+		controllers_to_remove : [Principal];
+	};
+
+	/// `protectCanisters` success payload — the protected ids.
+	public type ProtectCanistersResult = { protected : ?[Principal] };
+
+	/// `protectCanisters` response: `#ok` (all protected), `#failed` (the
+	/// per-canister controller-removal report; nothing protected), or `#err`.
+	public type ProtectCanistersResponse = {
+		#ok : ProtectCanistersResult;
+		#failed : { failures : ?[ProtectFailure] };
+		#err : Error;
+	};
+
+	/// `unprotectCanisters` success payload — the ids unprotected in this
+	/// call. Ids that were not protected are skipped and omitted.
+	public type UnprotectCanistersResult = { unprotected : ?[Principal] };
+
+	/// `listProtectedCanisters` result — the engine's protected canister ids.
+	public type ListProtectedCanistersResult = { canister_ids : ?[Principal] };
+
+	// --- canister snapshots ----------------------------------------------
+	//
+	// Snapshots let a protected canister be rolled back. Listing is open to
+	// any engine member; taking is a direct call (owner / platform admin /
+	// admin); restoring is proposal-only (see `#RestoreCanisterSnapshot`).
+
+	/// A canister snapshot's metadata, mirroring the management canister's
+	/// `snapshot` record. All fields `opt` per the wrapper convention.
+	public type SnapshotView = {
+		id : ?Blob;
+		taken_at_timestamp : ?Nat64;
+		total_size : ?Nat64;
+	};
+
+	/// `listCanisterSnapshots` / `takeCanisterSnapshot` argument. A `null`
+	/// `canister_id` is a bad request.
+	public type SnapshotCanisterArgs = { canister_id : ?Principal };
+
+	/// `listCanisterSnapshots` result — the canister's snapshots.
+	public type ListCanisterSnapshotsResult = { snapshots : ?[SnapshotView] };
+
+	/// `takeCanisterSnapshot` success payload — the snapshot just taken.
+	public type TakeCanisterSnapshotResult = { snapshot : ?SnapshotView };
+
+	/// `#RestoreCanisterSnapshot` payload — restore a single PROTECTED
+	/// canister to `snapshot_id`. A `null` field is a bad request.
+	public type RestoreCanisterSnapshotArgs = {
+		canister_id : ?Principal;
+		snapshot_id : ?Blob;
+	};
+
+	// --- governance ------------------------------------------------------
+	//
+	// Wire types for the proposal/voting layer (see `Governance.mo` /
+	// `Actions.mo`). The variants below are wire-and-heap only; only a
+	// frozen stored form is persisted (see `Governance.mo`), so they can
+	// grow without an M0170 stable-memory incompatibility.
+
+	/// A single governed action, a normal extensible candid variant.
+	///   * `#AddMember`          — grant a member a role.
+	///   * `#RemoveMember`       — revoke a member's role.
+	///   * `#DeleteCanisters`    — stop + delete a batch of canisters (protected
+	///     or not) + unmark any that were protected. Going through governance
+	///     is what authorizes deleting protected canisters; deleting
+	///     NON-protected ones can also use the direct `deleteCanisters`
+	///     endpoint (no proposal).
+	///   * `#ProtectCanisters`   — mark a batch protected (operator-sole-controlled).
+	///   * `#UnprotectCanisters` — hand a batch back to the proposer + unmark.
+	///   * `#UpgradeCanister`    — install/reinstall/upgrade the code of a
+	///     single PROTECTED canister. The only path to change a protected
+	///     canister's code (the operator is its sole controller); the target
+	///     must be in the protected set and may never be the operator itself.
+	///   * `#RestoreCanisterSnapshot` — restore a single PROTECTED canister to
+	///     one of its snapshots. Same protected-only / not-self rules as
+	///     `#UpgradeCanister`.
+	public type ProposalAction = {
+		#AddMember : AddMemberArgs;
+		#RemoveMember : RemoveMemberArgs;
+		#DeleteCanisters : DeleteCanistersArgs;
+		#ProtectCanisters : ProtectCanistersArgs;
+		#UnprotectCanisters : ProtectCanistersArgs;
+		#UpgradeCanister : UpgradeCanisterArgs;
+		#RestoreCanisterSnapshot : RestoreCanisterSnapshotArgs;
+	};
+
+	/// `#DeleteCanisters` payload — the batch of canisters to stop + delete.
+	/// All-`opt` per the wrapper convention so the shape can evolve without
+	/// breaking previously stored payload blobs.
+	public type DeleteCanistersArgs = { canister_ids : ?[Principal] };
+
+	// --- upgrade canister ------------------------------------------------
+	//
+	// The `#UpgradeCanister` governed action installs, reinstalls, or
+	// upgrades the code of a single protected canister via the management
+	// canister's `install_code`. It exists ONLY as a governed action —
+	// there is no direct endpoint — because a protected canister's sole
+	// controller is the operator, so this is the only way to change its code.
+
+	/// The install mode passed to `install_code`. Only `#reinstall`
+	/// (wipe + install fresh) and `#upgrade` (preserve stable memory) —
+	/// `#install` is omitted since the target is always an existing protected
+	/// canister, never an empty one.
+	public type CanisterInstallMode = {
+		#reinstall;
+		#upgrade;
+	};
+
+	/// The wasm-memory-persistence option for an `#upgrade`. `#keep` (preserve
+	/// main memory) is REQUIRED to upgrade an enhanced-orthogonal-persistence
+	/// (Motoko-default) canister; `#replace` discards it.
+	public type WasmMemoryPersistence = {
+		#keep;
+		#replace;
+	};
+
+	/// `#UpgradeCanister` payload.
+	///
+	/// The proposer supplies the gzip `wasm_module`, an optional `arg`, and
+	/// the SHA-256 of each; the operator recomputes and rejects a mismatch at
+	/// submission. `wasm_module` / `arg` are kept only while the proposal is
+	/// open and nulled once it settles (see `Governance.redact`);
+	/// `wasm_sha256` / `arg_sha256` are retained for audit.
+	public type UpgradeCanisterArgs = {
+		canister_id : ?Principal;
+		mode : ?CanisterInstallMode;
+		wasm_module : ?Blob;
+		arg : ?Blob;
+		wasm_sha256 : ?Blob;
+		arg_sha256 : ?Blob;
+		/// Skip the canister's `pre_upgrade` hook. Defaults to `false`.
+		skip_pre_upgrade : ?Bool;
+		/// The `#upgrade` memory option (use `#keep` for an
+		/// orthogonally-persistent canister); `null` forwards nothing.
+		wasm_memory_persistence : ?WasmMemoryPersistence;
+		/// Snapshot the canister before upgrading so a bad upgrade can be
+		/// rolled back; a snapshot failure aborts. Defaults to `false`.
+		take_snapshot : ?Bool;
+	};
+
+	/// The adoption rule attached to an action kind. One policy value per
+	/// kind (not per role, not per payload). Wire/runtime variant; the
+	/// persisted form is the frozen `StoredPolicy` record (see
+	/// `Governance.mo`), so this variant stays freely extensible.
+	///   * `#None`      — no approvals; execute immediately, recorded on chain.
+	///   * `#Approvals` — `count` approvals from non-proposer admins.
+	///   * `#Majority`  — strictly more than `percent` % of eligible voters.
+	///   * `#Unanimous` — every eligible voter approves.
+	/// Every rule but `#None` needs at least one approval, and counts only
+	/// the ballots of the current admins.
+	public type Policy = {
+		#None;
+		#Approvals : { count : ?Nat };
+		#Majority : { percent : ?Nat };
+		#Unanimous;
+	};
+
+	/// A single voter's ballot on a proposal.
+	public type Ballot = { #approve; #reject };
+
+	/// A cast ballot paired with the principal that cast it — the per-voter
+	/// record surfaced by the proposal getters so the UI can show who voted
+	/// what.
+	public type BallotView = {
+		voter : Principal;
+		ballot : Ballot;
+	};
+
+	/// A proposal's lifecycle status.
+	///   * `#open`      — accepting votes.
+	///   * `#adopted`   — threshold met, execution not yet finished.
+	///   * `#executed`  — action ran successfully.
+	///   * `#failed`    — adopted but execution returned/trapped with an error.
+	///   * `#rejected`  — explicitly defeated (adoption became impossible).
+	///   * `#expired`   — deadline passed without a decision.
+	///   * `#cancelled` — withdrawn by the proposer or vetoed by a super user.
+	public type ProposalStatus = {
+		#open;
+		#adopted;
+		#executed;
+		#failed;
+		#rejected;
+		#expired;
+		#cancelled;
+	};
+
+	/// The public read view of a proposal. `kind` and `summary` are always
+	/// present (so even a stale client can render an unknown action);
+	/// `action` is `opt` inside the record so an old client that doesn't
+	/// know a new tag decodes it as `null` instead of failing. `approvals` /
+	/// `rejects` count the ballots that count: those of the current admins
+	/// other than the proposer. `ballots` is the per-voter breakdown (who
+	/// voted what), a since-removed admin ballot included. `decided_at_ns` is set once the
+	/// proposal leaves `#open` (adopted / rejected / expired / cancelled).
+	public type ProposalView = {
+		id : ?Nat;
+		proposer : ?Principal;
+		kind : ?Text;
+		summary : ?Text;
+		action : ?ProposalAction;
+		policy : ?Policy;
+		status : ?ProposalStatus;
+		created_at_ns : ?Int;
+		deadline_ns : ?Int;
+		decided_at_ns : ?Int;
+		approvals : ?Nat;
+		rejects : ?Nat;
+		ballots : ?[BallotView];
+		my_ballot : ?Ballot;
+		failure_reason : ?Text;
+	};
+
+	/// `submitProposal` argument.
+	public type SubmitProposalArgs = {
+		action : ?ProposalAction;
+		summary : ?Text;
+	};
+
+	/// `submitProposal` success payload — the created proposal's id and its
+	/// (possibly already terminal, for super-user / `#None` auto-execute)
+	/// status.
+	public type SubmitProposalResult = {
+		proposal_id : ?Nat;
+		status : ?ProposalStatus;
+	};
+
+	/// `vote` argument.
+	public type VoteArgs = {
+		proposal_id : ?Nat;
+		ballot : ?Ballot;
+	};
+
+	/// `cancelProposal` argument.
+	public type CancelProposalArgs = { proposal_id : ?Nat };
+
+	/// `nudgeProposal` argument.
+	public type NudgeProposalArgs = { proposal_id : ?Nat };
+
+	/// `nudgeProposal` success payload — the proposal's status after
+	/// re-evaluation.
+	public type NudgeProposalResult = { status : ?ProposalStatus };
+
+	/// `getProposal` argument.
+	public type GetProposalArgs = { proposal_id : ?Nat };
+
+	/// `getProposal` result.
+	public type GetProposalResult = { proposal : ?ProposalView };
+
+	/// `listOpenProposals` result — the actionable open queue (bounded by
+	/// `MAX_OPEN_PROPOSALS`, unpaginated).
+	public type ListOpenProposalsResult = { proposals : ?[ProposalView] };
+
+	/// `listProposals` argument — full history, cursor-paginated
+	/// (descending by id), with an optional status filter.
+	public type ListProposalsArgs = {
+		status : ?ProposalStatus;
+		before_id : ?Nat;
+		limit : ?Nat;
+	};
+
+	/// `listProposals` result.
+	public type ListProposalsResult = { proposals : ?[ProposalView] };
+
+	/// Per-action policy view returned by `getGovernanceSettings`: the code
+	/// default, the stored override (if any), and the resulting effective
+	/// policy.
+	public type ActionPolicyView = {
+		kind : ?Text;
+		default_policy : ?Policy;
+		override_policy : ?Policy;
+		effective_policy : ?Policy;
+	};
+
+	/// `getGovernanceSettings` result — per-kind policies plus the code
+	/// constants the frontend renders ("needs N approvals", voting period,
+	/// caps).
+	public type GetGovernanceSettingsResult = {
+		policies : ?[ActionPolicyView];
+		voting_period_ns : ?Nat;
+		max_open_proposals : ?Nat;
+		max_open_per_proposer : ?Nat;
+		max_open_upgrade_proposals : ?Nat;
+		max_proposal_history : ?Nat;
+	};
+
+	/// `setActionPolicy` argument — set (or, with a `null` `policy`, clear)
+	/// the per-engine override for an action kind. Super users only.
+	public type SetActionPolicyArgs = {
+		kind : ?Text;
+		policy : ?Policy;
+	};
+};

@@ -1,0 +1,33 @@
+[dependencies]
+core = "2.6.0"
+sha2 = "0.2.5"
+http-types = "1.0.1"
+ic-certification = "1.1.0"
+base64 = "1.0.1"
+
+# `icp.yaml`'s Motoko recipe runs `$(mops toolchain bin moc)`, so this pin is the
+# compiler every build uses.
+[toolchain]
+moc = "1.11.0"
+
+# For `mops check`; the release wasm comes from `icp build` (see `icp.yaml`).
+[canisters.engine-canister]
+main = "src/canisters/engine-canister/src/main.mo"
+args = ["--default-persistent-actors"]
+
+[canisters.engine-canister.migrations]
+chain = "src/canisters/engine-canister/src/migrations"
+
+[canisters.engine-operator]
+main = "src/canisters/engine-operator/src/main.mo"
+args = ["--default-persistent-actors"]
+
+[canisters.engine-operator.migrations]
+chain = "src/canisters/engine-operator/src/migrations"
+
+[canisters.payment-processor]
+main = "src/canisters/payment-processor/src/main.mo"
+args = ["--default-persistent-actors"]
+
+[canisters.payment-processor.migrations]
+chain = "src/canisters/payment-processor/src/migrations"

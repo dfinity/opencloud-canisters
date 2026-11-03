@@ -1,0 +1,42 @@
+name: Verify
+
+# Rebuilds the canisters from this commit and checks them against the release
+# hashes in release.json, then reports whether mainnet runs them.
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+
+      - name: Set up Node.js
+        uses: actions/setup-node@395ad3262231945c25e8478fd5baf05154b1d79f # v6.1.0
+        with:
+          node-version: 24
+
+      - name: Install the build tools
+        run: |
+          scripts/install-tools.sh "$HOME/.local/bin"
+          echo "$HOME/.local/bin" >>"$GITHUB_PATH"
+
+      - name: Rebuild and compare with the release
+        run: scripts/verify.sh
+
+      - name: Run the Motoko unit tests
+        run: scripts/test.sh
+
+      - name: Compare with mainnet
+        env:
+          DO_NOT_TRACK: '1'
+        run: scripts/check-mainnet.sh | tee -a "$GITHUB_STEP_SUMMARY"

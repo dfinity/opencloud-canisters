@@ -85,8 +85,8 @@ shared actor class PaymentProcessor(initArgs : ?Types.InitArgs) = self {
 	// Stable state — minted by the `Init` migration, never initialized here.
 	var paused : Bool;
 	var settings : Types.Settings;
-	/// The `backends` role (`Types.RolesArgs`): two reads, `getTopup` of
-	/// which the backend's balance watchdog needs.
+	/// The `backends` role (`Types.RolesArgs`): two reads, `fundingStatus`
+	/// and `getTopup`, which tell the backend which processor an engine is at.
 	var backends : Map.Map<Principal, ()>;
 	var admins : Map.Map<Principal, ()>;
 	var auditors : Map.Map<Principal, ()>;
@@ -1343,17 +1343,18 @@ shared actor class PaymentProcessor(initArgs : ?Types.InitArgs) = self {
 	/// The engine as the engine canister answers for it, with `caller`'s role
 	/// on it: what every update here that acts for an engine asks first
 	/// (§3.3). A running engine takes only its `Owner` or an `Admin`. With
-	/// `purchase`, a reservation takes anyone: its id is a random one only its
-	/// buyer's console knows, and a top-up its funding asks for is checked
-	/// again before every charge. An engine being deleted, or ended, is not
-	/// found.
+	/// `purchase`, a reservation takes only its `Owner`, the buyer the engine
+	/// canister recorded: funding it ends the page left unpaid on it, which
+	/// is the buyer's to replace and nobody else's. An engine being deleted,
+	/// or ended, is not found.
 	func managedEngine(engineId : Types.EngineId, caller : Principal, purchase : Bool) : async* Api.Result<EngineCanister.EngineFunding> {
 		let f = switch (await* engineFunding(engineId, ?caller)) {
 			case (#gone) return #err(#not_found);
 			case (#unavailable reason) return #err(#unavailable(reason));
 			case (#ok f) f;
 		};
-		if (f.role == null and not (purchase and EngineCanister.reserved(f.state))) return #err(#not_owner);
+		let allowed = if (purchase and EngineCanister.reserved(f.state)) f.role == ?#Owner else f.role != null;
+		if (not allowed) return #err(#not_owner);
 		if (EngineCanister.ending(f.state)) return #err(#not_found);
 		#ok(f);
 	};

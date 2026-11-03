@@ -1,0 +1,558 @@
+# engine-operator (Motoko)
+
+Per-engine operator canister. Lives on every engine alongside the
+engine's other canisters and hosts operator-facing functionality.
+
+> Scope of this first PR: **skeleton only.** The canister exposes a
+> single `greet` method that greets its caller. It exists so the
+> operator surface can grow additively behind a stable, extensible
+> interface. Structure (migration chain, extensible init args,
+> lint/build wiring) mirrors the sibling `engine-canister`.
+
+## In-scope operations
+
+The operator has grown past the original skeleton. Today it hosts:
+
+1. **Access control** (`Acl.mo`) — a `principal -> role` members map with
+   role reads (`greet`, `getRole`, `myRole`, `listMembers`,
+   `getEngineOwner`, `getPlatformAdmin`) and permission reads
+   (`getPermissions`, `hasPermission`). Seeded install-only; mutations are
+   still deferred.
+2. **Caffeine integration** (`Caffeine.mo`) — a cycles-ledger-compatible
+   `create_canister` plus `getCaffeineSettings` / `setCaffeineEnabled`.
+3. **Custom domains** (`Domains.mo` / `Http.mo`) — `addDomain`,
+   `removeDomain`, `listDomains`, served certified at
+   `/.well-known/ic-domains` via `http_request`.
+4. **Fleet inspection** (`Management.mo`) — read-only methods that surface
+   the engine's subnet to its members (`list_canisters`, and — as the stack
+   grows — canister status and metrics). See "Fleet inspection" below.
+5. **Governance** (`Governance.mo` / `Actions.mo`) — a proposal + voting
+   layer over the operator's privileged mutations. See "Governance" below.
+6. **Protected canisters** (`Protected.mo`) — a set of canister ids whose
+   sole controller is this operator. See "Protected canisters" below.
+7. **All-in-one node config** (`DnsApi.mo` / `Acme.mo`, base domains in
+   `Domains.mo`) — what a node needs to run its `ic-gateway` and terminate
+   TLS for the engine. See "All-in-one node config" below.
+8. **Management-canister proxy** (`Proxy.mo`) — lets an agent on ICP MCP
+   create canisters on the engine and install wasm into them; compatible
+   with `icp deploy --proxy <operator>` too. See "Management-canister
+   proxy" below.
+9. **Member reports** (`MemberReports.mo` / `EngineCanister.mo`) — the
+   whole member list, sent to the engine canister so it can list the engine
+   for every member. See "Member reports" below.
+
+Everything else is future work: add methods to `main.mo` and mirror
+them in `engine-operator.did` as needs appear.
+
+## All-in-one node config
+
+An all-in-one engine node runs an `ic-gateway` and terminates TLS for its own
+engine. Three things it cannot get from backend config live here:
+
+- **Base domains** — the zones the engine serves (`addBaseDomain` /
+  `removeBaseDomain` / `listBaseDomains`). A second `Domains.Domains` set,
+  deliberately separate from the custom domains: base domains are **not** part
+  of the certified `/.well-known/ic-domains` asset, and none of these methods
+  re-certify it.
+- **DNS provider API** — a list of URLs plus **one** API key (`setDnsApi`,
+  `getDnsApiUrls`). Its purpose is the ACME **dns-01** challenge: renewing a
+  certificate means writing an `_acme-challenge` TXT record into the zone,
+  which needs a provider credential.
+
+  **One key, many URLs.** The credential authenticates against the DNS
+  _service_, not one host, so an engine holds a single secret and a list of
+  endpoints that accept it. `urls` is required, must be non-empty, and
+  **replaces** the stored list.
+
+  **Omit `key` and the canister keeps the existing one**, generating a fresh
+  one — 20 characters drawn from `raw_rand` via the base64url alphabet (120
+  bits) — only when there is none yet. That split is what makes the endpoint
+  list editable: re-pointing an engine at new addresses must not rotate the
+  secret out from under a node midway through a renewal. First write mints,
+  later writes carry it forward. Pass an explicit `key` to adopt a credential
+  issued elsewhere or to rotate on purpose; an explicitly _empty_ key is a bad
+  request, since that is a mistake rather than a request to generate.
+
+  A generated key is deliberately **not** returned. The caller is an admin or
+  owner, and neither may read the key — only the engine's own nodes may. So
+  generating is write-only by design: the point is that no human ever sees it.
+  The alphabet has 64 symbols because 256 is an exact multiple of 64, so
+  `byte % 64` stays uniform; a 62-symbol alphanumeric alphabet would skew its
+  first 8 symbols and need rejection sampling.
+
+- **ACME account** — `setAcmeAccount` / `getAcmeAccountInfo`, plus the
+  node-only read below. The fields are exactly `instant_acme::AccountCredentials`
+  (`id`, `key_pkcs8`, `directory`), so a node builds one directly from a read.
+  `directory` is required even though `instant_acme` treats it as optional: we
+  do not model its alternative `urls`, so an account without it is unusable.
+
+Access is split by **field**, not just by method:
+
+| Reader                                 | May read                                                    |
+| -------------------------------------- | ----------------------------------------------------------- |
+| any ACL member, and the engine's nodes | base domains, the DNS API URLs, the ACME `id` + `directory` |
+| the recorded engine-canister           | + `getHttpGatewayConfig`, i.e. the DNS API key              |
+| the engine's own nodes only            | + the ACME account (`key_pkcs8`)                            |
+
+All writes are platform-admin-or-engine-owner. So a member — **including the
+engine owner** — can see which provider and account are configured but never
+the credentials; those are written blind and read only by the machines that use
+them.
+
+That is why there are two node-only endpoints rather than one bundle that
+redacts for members: with separate methods a caller can always tell "absent
+because unset" from "absent because not yours to see".
+
+- **`getHttpGatewayConfig`** — base domains + DNS API URLs + API key, in one
+  call. Named for its consumer: the `ic-gateway` running on the node.
+- **`getHttpGatewayAcmeCredentials`** — the full ACME account, `key_pkcs8`
+  included.
+
+`getHttpGatewayAcmeCredentials` is gated on `Nodes.isNode` alone — the ACME
+key never leaves this subnet. `getHttpGatewayConfig` additionally admits the
+recorded **engine-canister**, which proxies the base domains + DNS API key to
+the DNS load balancer (the LB knows an engine only by its subnet id). That
+principal is recorded via `InitArgs.engine_canister` on install, or
+`setEngineCanister` — platform admin only, deliberately not the engine owner,
+who could otherwise point it at a principal of their choosing and hand over
+their own key.
+
+All reads here are queries, so a node pays nothing for them. The
+engine-canister reaches the same `query` over an inter-canister call, which
+Motoko supports by also emitting an update entry point — that call simply
+executes replicated.
+
+> **The transient-cache window.** `isNode` tests the **transient** subnet-node
+> cache (see `Nodes.mo`), which is empty between an install or upgrade and the
+> first successful registry refetch. During that window every node read
+> returns `#Unauthorized`; the node retries and succeeds once the post-upgrade
+> one-shot timer has run. That is the deliberate cost of not persisting a set
+> the registry already owns.
+
+> **This is not a vault.** Canister state is replicated, so the DNS API key
+> and `key_pkcs8` are readable by every replica of this engine's subnet. Those
+> replicas _are_ the engine's nodes — the intended readers — so that is not a
+> leak here, but the access checks guard callers **outside** the subnet and
+> nothing more. These are the first secrets stored in a canister in this repo.
+
+## Member reports
+
+The engine canister keeps, per principal, the engines it is a member of, so the
+console can list an engine for its admins and developers without asking every
+operator (`listMyEngines` there; design in
+[`team-roles-on-canisters.md`](../../../docs/ai/backend/team-roles-on-canisters.md)).
+The operator feeds it: it sends its whole member list, roles left out, to the
+engine canister's `reportMembers`, which replaces the engine's previous list.
+Roles stay here and are always read live.
+
+- **When:** after every roster change that goes through (`addMember`,
+  `removeMember`, an executed `AddMember` / `RemoveMember` proposal), after
+  `setEngineCanister`, once after every install or upgrade, and every hour.
+  The hourly report is also the retry: a report replaces the whole list, so
+  the next one repairs any that failed.
+- **Never in the way:** a report runs in a timer of its own, never inside the
+  call that changed the roster, so a failed report can neither undo nor trap
+  the change. Changes made before an armed report starts ride on it, since it
+  reads the roster when it runs.
+- **Bounded-wait, no cycles:** the engine canister is off this CloudEngine
+  subnet (see "Off-subnet calls must be bounded-wait").
+- **Which engine:** `reportMembers` takes the engine id, which an operator did
+  not use to know. `InitArgs.engine_id` sets it, re-applied on every install
+  like `engine_canister` (the engine canister passes it to every operator it
+  installs, and the fleet upgrade passes each operator's). An
+  operator with none asks the engine canister `getEngineBySubnet` for the
+  engine on its own subnet and keeps the id only if that engine records it as
+  its operator. The engine canister answers that to its engine's subnet
+  admins, which an operator it installed is. The id is stable state (the
+  `AddEngineId` migration), so it is asked once.
+- **No engine canister recorded:** nothing is sent until `setEngineCanister`.
+- **Status:** `getEngineCanister` (any member) also returns the `engine_id`,
+  when the engine canister last accepted a report (`members_reported_at`) and
+  why the last attempt failed (`members_report_error`). The last two reset on
+  upgrade, which reports at once. Failures are also printed to the canister
+  log.
+
+## Management-canister proxy
+
+`proxy` is how an agent on ICP MCP creates a canister and installs a wasm.
+ICP MCP is forbidden to call the management canister directly, so the agent
+calls `proxy`, which calls `create_canister`, `install_code` and the like on
+the management canister for it (`ApiDoc.mo`, "Creating a canister and
+installing a wasm", walks through it).
+
+`proxy` speaks the interface of `src/canisters/proxy-canister`, so icp-cli's
+`--proxy` flag works against it too (`icp deploy --proxy <operator>`). Keep
+it byte-compatible: icp-cli decodes the result as a closed enum.
+
+The management canister sees the operator as the caller, so the operator
+does the access check the management canister would have done for the
+member:
+
+- The caller needs `#CreateCanister`. Caffeine's allow-list does not apply.
+- Only management-canister calls are relayed, and only `create_canister`,
+  `canister_status`, `update_settings`, `install_code`, `upload_chunk`,
+  `clear_chunk_store`, `install_chunked_code`, `start_canister` and
+  `stop_canister`. Deleting and snapshots keep their own endpoints and rules.
+- `create_canister` adds the caller to the requested controllers, never the
+  operator: it becomes one only when the caller lists it. Without it, `proxy`
+  can relay nothing more for that canister. With it, the canister is also
+  open to `deleteCanisters` (owner, platform admin, engine admins) and
+  `canisterStatus` (any member), which do not check who controls it.
+- Every other method acts only on canisters that list the caller as a
+  controller (for `install_chunked_code`, the chunk store too). The operator
+  reads the controllers with `canister_status`, then checks the permission and
+  the protected set again, since both can change during that call.
+- A relayed call holds its canisters from that check until the management
+  canister answers (`Proxy.Locks`). `update_settings` can change the
+  controllers, so it holds its canister alone; a call that finds a canister
+  held gets `CallFailed` and retries. Without that, two calls in flight could
+  both pass the check, and a controller removed by one could still act through
+  the other. Only `proxy` calls are serialized: a controller change made
+  straight on the management canister still races a relayed call in flight.
+- The operator itself and protected canisters are always refused.
+- `cycles` is ignored: a Free-schedule engine charges nothing.
+
+`create_canister` is decoded and re-encoded to add the caller, so
+`Proxy.CanisterSettings` must list every field of the management canister's
+`canister_settings`; a field it lacks is silently dropped. That includes
+`minimum_incoming_canister_call_cycles`, which the replica has but
+`ic-management-canister-types` does not.
+
+## Protected canisters
+
+A _protected_ canister is one whose **sole controller is this operator**.
+Managing the set needs the `#ManageProtectedCanisters` permission (engine
+owner / platform admin / engine admin); the read is open to any member.
+
+Both mutations are **governed actions** (see "Governance"), so an
+`#EngineAdmin` caller goes through `submitProposal` while super users keep
+the direct bypass. Default policies: `protect_canisters` is `#None` (its
+proposal auto-executes and is recorded — protecting only strengthens
+control), `unprotect_canisters` is `1 approval` (handing control back
+weakens it). Both are per-engine-overridable via `setActionPolicy`.
+
+- **`protectCanisters`** — all-or-nothing and effect-free on controllers:
+  the operator must _already_ be the sole controller of every listed
+  canister. If any still has a non-operator controller, **nothing** is
+  protected and the call returns `#failed` with a per-canister list of the
+  `controllers_to_remove` (the current controllers minus the operator), so
+  the frontend can render a "remove these, then retry" command. Via a
+  proposal the executor reports only ok/err, so that report collapses to a
+  `#failed` proposal whose `failure_reason` lists the same canisters.
+- **`unprotectCanisters`** — for each currently-protected id, adds a
+  controller (keeping the operator too) and drops the id from the set. The
+  new controller is the **caller** on the direct path and the **proposer**
+  when executed from a proposal. Unknown ids are skipped. A management
+  reject fails the whole call; canisters already handed back are not rolled
+  back.
+- **`listProtectedCanisters`** — the current protected id set.
+
+Deleting canisters has two paths. The direct `deleteCanisters` endpoint
+(the `#DeleteCanisters` permission — owner / platform admin / admin) deletes
+**non-protected** canisters with no proposal, and rejects the whole batch if
+any target is protected. Protected canisters are deleted via the
+`delete_canisters` governed action, which may mix protected and
+non-protected targets — going through governance is what authorizes removing
+a protected one. Either way a deleted canister is dropped from the protected
+set (only the ids actually deleted are pruned, so a partially-failed batch
+prunes only its successes).
+
+The set is a plain stable `Set<Principal>` (see `Protected.mo`), minted
+empty by the `AddProtectedCanisters` migration — no frozen-stored-form
+dance (unlike governance), since there are no variants to keep upgrade-safe.
+
+### Upgrading a protected canister
+
+The operator is a protected canister's **sole controller**, so its code can
+only be changed via the `upgrade_canister` **governed action**
+(`#UpgradeCanister`) — there is **no direct endpoint** (default policy
+`1 approval`, per-engine overridable). Modelled on the NNS/SNS `install_code`
+/ `UpgradeSnsControlledCanister` proposals.
+
+- **Payload** (`UpgradeCanisterArgs`): the target `canister_id`, the `mode`
+  (`#reinstall` / `#upgrade` — no `#install`, the target always exists), the
+  **gzip** `wasm_module`, an optional `arg`, the `wasm_sha256` / `arg_sha256`
+  of each, and the upgrade options `skip_pre_upgrade`,
+  `wasm_memory_persistence` (`#keep` for orthogonally-persistent — i.e.
+  Motoko-default — canisters), and `take_snapshot`.
+- **Submission checks** (`Actions.validate`): the wasm must be present,
+  non-empty, and **gzip** (magic `1f 8b 08`); the `wasm_sha256` / `arg_sha256`
+  are recomputed and must match the bytes (an absent arg hashes the empty
+  blob), so the retained hash describes what ran; the target may never be the
+  operator itself.
+- **Execution checks** (`doUpgrade` in `main.mo`): the target must be
+  **currently protected** and, defence-in-depth, never the operator. When
+  `take_snapshot` is set the canister is snapshotted first; a snapshot failure
+  aborts the upgrade.
+- **Storage:** the wasm / arg are kept only **while the proposal is open**,
+  then **nulled** from both the heap action and the frozen envelope once it
+  settles (`Governance.redact`), while the hashes are retained for audit. The
+  read views (`getProposal` / `listProposals` / `listOpenProposals`) **never**
+  return the wasm / arg — always `null` on the wire, even for an open proposal
+  (`Governance.view`) — so the bytes never leave the canister.
+
+### Snapshots
+
+A protected canister can be snapshotted and rolled back. Three surfaces:
+
+- **`listCanisterSnapshots`** — any engine member; returns a **protected**
+  canister's snapshot metadata (a non-protected target is a `#BadRequest`,
+  since only the operator's sole-controlled canisters have operator-managed
+  snapshots).
+- **`takeCanisterSnapshot`** — a **direct** call (no proposal) for the
+  `#ManageProtectedCanisters` permission (owner / platform admin / admin).
+  Only a **protected** canister may be snapshotted, never the operator itself.
+  (The `upgrade_canister` action can also take a snapshot inline via
+  `take_snapshot`.)
+- **`#RestoreCanisterSnapshot`** — a **proposal-only** governed action
+  (default `1 approval`), restoring a protected canister to one of its
+  snapshots via the management canister's `load_canister_snapshot`. Same
+  world-state rules as `#UpgradeCanister`: the target must be protected and
+  may never be the operator (`doRestore` in `main.mo`; structural preflight in
+  `Actions.validate`). Restoring is destructive to current state, hence the
+  proposal gate.
+
+## Governance
+
+Sensitive "meta actions" submitted by engine admins do not execute
+immediately: they enter a proposal queue (`submitProposal`), collect votes
+from the engine's `#EngineAdmin` body (`vote`), and execute only once the
+action's frozen approval policy is satisfied. Super users (`#EngineOwner` /
+`#PlatformAdmin`) bypass governance entirely — their direct endpoints and
+super-user-submitted proposals auto-adopt and execute in the same call
+(still recorded for the audit trail).
+
+Key points for maintainers:
+
+- **The proposer never votes.** With `1 approval`, one _other_ admin must
+  approve; a proposal is never self-executing (unless its policy is
+  `#None`, an explicit opt-out that still records on chain). Every other
+  policy needs at least one approval: `unanimous` with no other admin is
+  rejected at its next evaluation rather than adopted, and `0 approvals`
+  waits for one approval like `1 approval`.
+- **Only current admins count.** The voter set is the current admins
+  minus the proposer, read on every vote, nudge and sweep, and so are the
+  ballots counted: a removed admin ballot stays in the breakdown and no
+  longer counts, so removing admins, which lowers the threshold, cannot
+  carry a proposal on their votes.
+- **Per-action policies** (`none` / `N approvals` / `majority` /
+  `unanimous`): a default table lives in `Actions.mo`; per-engine overrides
+  are stored and settable by super users (`setActionPolicy`).
+- **Governed direct endpoints are gated:** for a registered action kind,
+  `addMember` / `removeMember` reject `#EngineAdmin` callers with a
+  "use submitProposal" `#BadRequest`. Super users keep the direct bypass.
+- **Upgrade safety is the load-bearing design decision.** Runtime proposals
+  live on the heap in rich Motoko types (`transient`); only a _frozen,
+  never-changing stored form_ (`Text` / `Nat` / `Int` / `Blob` /
+  `Principal` / `?T` / arrays / records — no variants, no `Map`s) crosses
+  the upgrade boundary. `Governance.toStored*` serializes in a
+  `system func preupgrade`; the actor body rebuilds the heap via
+  `Governance.fromStored` and re-arms the sweep timer. The action / policy /
+  status _variants_ are wire-and-heap-only, so they can grow without an
+  M0170 stable-memory incompatibility — the same philosophy as the wire-only
+  `OpsPermission`.
+- **Adding an action** = a new `Text` kind + wire tag in
+  `Types.ProposalAction` + args record + a case in `Actions.mo`'s
+  encode/decode/validate/summary/defaultPolicy and the `runAction` dispatch
+  in `main.mo`. No stored-type change, no migration. Retiring one = deleting
+  its code; still-stored proposals of that kind become
+  `#failed("unsupported action")` on execution.
+- **Large payload blobs are redacted.** An action may carry a large blob
+  (today: the `upgrade_canister` wasm / arg). Such fields are dropped from
+  storage once the proposal settles (`Governance.redact` at every terminal
+  transition) and are never returned by the read views (`Governance.view`
+  applies `Actions.redactWire`, so even an open proposal's wasm is elided on
+  the wire). `Actions.redactWire` / `redactEnvelope` own which fields are
+  strippable per kind; hashes are always retained for audit. Because the
+  redaction operates on the existing `?Blob` fields and the frozen envelope
+  payload, it needs no stored-type change or migration.
+- **Re-evaluation** keeps the dynamic-threshold queue moving: a transient
+  recurring timer (re-armed on every install/upgrade) plus a manual
+  `nudgeProposal` and a one-shot post-upgrade sweep.
+
+## Fleet inspection
+
+`list_canisters`, `canisterStatus`, and `canisterMetrics` let engine
+members inspect their subnet by fanning out to the IC management canister.
+Authorization: **any** engine member via `Acl.isMember`; a non-member gets
+`#err(#Unauthorized)`. The management calls are authorized by the operator
+being a subnet admin of its engine's subnet (see
+`engine_operator_worker.rs`).
+
+These are `composite query` methods. The management canister now exports
+`list_canisters`, `canister_status`, and `canister_metrics` as query
+methods reachable from a composite query (the replica routes such calls
+through `handle_ic00_request`), so the operator forwards them from its own
+`composite query` methods. The trade-off is a fast, non-replicated read
+(no consensus, no cycle cost) instead of the previous update round-trip;
+the reply is not certified. A composite query can only inspect canisters
+hosted on the operator's own subnet, which is exactly the fleet these
+methods target.
+
+## Subnet nodes
+
+The operator tracks the node ids that make up **its own subnet** and exposes
+them publicly. This is the groundwork for a node-side ACL (nodes calling the
+operator), on top of the existing member ACL.
+
+- **Discovery** (`Registry.mo`) — the operator resolves its own subnet id via
+  `Prim.canisterSubnet()` (`ic0.subnet_self`), then reads that subnet's
+  `membership` from the NNS registry's candid `get_subnet` query. Only the
+  `membership` field of the registry's `SubnetRecord` is declared; candid
+  decodes a record by field name, so the record's other fields are tolerated
+  and dropped.
+- **Storage** (`Nodes.mo`) — the node set is **transient** (a plain cache of
+  registry state, refetched after every upgrade — nothing to persist), plus
+  the resolved `subnet_id` and two bits of freshness metadata:
+  `last_success_at` (time of the last successful refetch) and `last_error`
+  (message of the most recent failed one). The node set is replaced **only on
+  a fully-successful refetch**; a failed registry read leaves the
+  last-known-good set untouched and records `last_error`.
+- **Refresh** (`main.mo`) — a recurring timer refreshes every **10 minutes**,
+  plus a one-shot on every install/upgrade (timers are transient, so they are
+  re-armed each time, which also repopulates the transient cache).
+- **`getNodes`** — a **public, unauthenticated** query serving the cache
+  (subnet membership is public registry data). It never errors: freshness is
+  surfaced via `last_success_at` / `last_error` rather than as a failure.
+- **`refreshSubnetNodes`** — an on-demand refresh (an `update`) that returns
+  the freshly-fetched, cached state. Gated by the `#RefreshSubnetNodes`
+  permission (engine owner / platform admin / engine admin).
+
+### Off-subnet calls must be bounded-wait
+
+The operator lives on a **CloudEngine subnet**, whose replica rejects any
+inter-canister request crossing the subnet boundary (in either direction)
+that is unbounded-wait or carries cycles
+(`rs/messaging/src/routing/stream_builder.rs`). Motoko's plain `await` is
+unbounded-wait, so the registry `get_subnet` call attaches
+`(with timeout = …)` to make it a best-effort-response (bounded-wait) call.
+This constraint applies to **every** off-subnet call this canister makes — it
+fails at runtime only (it compiles and installs fine). Same-subnet traffic is
+exempt, which is why `Management.mo`'s calls to `aaaaa-aa` (the management
+canister, same subnet) need no such treatment.
+
+## API convention: wrap scalar args & payloads in nullable records
+
+In **this** canister, a public method's non-empty argument and its
+non-empty success payload are carried in a dedicated `record` whose
+fields are all `opt` (nullable), rather than as a bare scalar or `vec`.
+
+Why: candid compatibility. Wrapping a value in a per-method record with
+optional fields lets us add, remove, or replace fields later **without a
+breaking change** — candid decodes an absent `opt` field as `null`, so
+old and new clients keep interoperating and the drift check
+(`.did.baseline`) stays green across intentional API evolution. A bare
+`text` return, by contrast, can never change shape without breaking
+callers.
+
+This is a good default for a new, still-evolving canister and is applied
+uniformly here. It is **not** a repo-wide mandate: older canisters (e.g.
+`engine-canister`) predate it and expose bare scalars/`vec`s in places;
+don't churn them to match. Reach for the pattern when starting a fresh
+canister or adding a method whose shape is likely to change.
+
+Rules of thumb:
+
+- One `…Args` record per method for inputs, one `…Result` record per
+  method for outputs (per-method, not shared, so each method evolves
+  independently). Shared result shapes (e.g. `RoleResult` for both
+  `getRole` and `myRole`) are fine when the shape is genuinely identical.
+- All fields inside these records are `opt` — including fields that are
+  always populated today (a `bool`, a `vec`, a `text`). That optionality
+  is exactly what makes a future field change non-breaking.
+- The convention is about scalar/collection payloads, **not** variants. A
+  `Result` variant (`UnitResult`) is itself an extensible tag, so
+  returning it directly is fine; the convention then applies to the
+  `#ok` payload it carries.
+- Method bodies handle a `null` required input explicitly (sensible
+  default or `#BadRequest`); they always populate result fields with
+  `?value`.
+- Declare the wrapper types in `Types.mo` (or the owning module, e.g.
+  the Caffeine result lives in `Caffeine.mo`) and mirror them in
+  `engine-operator.did` + `engine-operator.did.baseline`.
+
+**Exceptions:** `create_canister` is intentionally left byte-compatible
+with the cycles-ledger interface (it's a drop-in replacement), and `proxy`
+with the proxy canister's, so their args and results are **not** wrapped.
+Compatibility with an external, fixed interface overrides this convention.
+
+## Init args
+
+The actor is a `shared actor class EngineOperator(_initArgs : ?InitArgs)`.
+Init args are **sent on both install and upgrade** (mirroring
+`engine-canister`). They are deliberately extensible:
+
+- the whole record is `opt` on the wire, so a caller may pass `null`;
+- `InitArgs` is currently an **empty record** — every future field is
+  added as an optional field, so the interface can grow without
+  breaking existing install/upgrade call-sites;
+- on an upgrade the arg is still carried, but the actor-class
+  initializer body only runs on a fresh install (stable state is
+  preserved by enhanced orthogonal persistence), so passing `null` /
+  an empty record on upgrade leaves configured state untouched.
+
+There is nothing to configure yet; the record is threaded through the
+actor body so configuration can be read there as fields are added.
+
+## Persistence & migration
+
+State lives in stable `var`s whose initial values come from the
+enhanced-migration chain in `src/migrations/` (built with
+`--default-persistent-actors --enhanced-migration src/migrations`, see
+`icp.yaml`). This mirrors `engine-canister`:
+
+- Stable `var`s are declared **without initializers**; their initial
+  values come from the migration chain. Install-arg-derived seeding
+  runs afterwards in the actor body (plain, non-async assignment —
+  allowed under enhanced migration).
+- Each schema change is a **new, immutable, timestamp-prefixed file**
+  under `src/migrations/` exporting `public func migration(old) : new`.
+  Files apply in lexicographic order; a lagging canister is
+  fast-forwarded through every unapplied step, so migrations must
+  **never be deleted** while any environment might still be behind
+  them. Current chain: `20260101_000000_Init` →
+  `20260729_000000_DropPermissions` → `20260729_000001_AddCustomDomains`
+  → `20260730_000000_AddGovernance` (adds the frozen governance stored
+  fields: `storedProposals`, `storedPolicyOverrides`, `nextProposalId`)
+  → `20260731_000000_AddProtectedCanisters` (adds `protectedCanisters`,
+  the `Set<Principal>` of protected canister ids).
+- The migration chain only mints/evolves stable fields. Governance's
+  heap⇄stored conversion additionally uses a `system func preupgrade`
+  (serialize heap → stored) plus an actor-body rebuild (stored → heap);
+  that is orthogonal to the migration chain (see "Governance" above).
+  There is otherwise no `schemaVersion` / `postupgrade` data hook.
+
+> **Build/tooling gotcha:** moc resolves the migration chain's module
+> paths relative to the `main.mo` path string, and a leading `./` on
+> that path breaks discovery (`M0251: no valid migration modules`).
+> `icp.yaml` therefore writes `main:` **without** `./`, and the
+> baseline-refresh script passes **absolute** paths.
+
+Refresh the stable-type baseline after an intentional stable-safe
+change:
+`./local-env/manage.sh refresh-engine-operator-most-baseline`.
+
+## Development
+
+Fast type-check while iterating (no wasm build):
+
+```
+./local-env/manage.sh tool mops check engine-operator
+```
+
+Formatting and linting go through mops and are enforced by the lint
+gate (`./local-env/manage.sh tool lint`):
+
+```
+./local-env/manage.sh tool mops format        # apply formatting
+./local-env/manage.sh tool mops format --check # verify (CI gate)
+./local-env/manage.sh tool mops lint           # lintoko rules (CI gate)
+```
+
+## Upgrading the deployed fleet
+
+There is one operator per live engine, so the fleet is upgraded manually via
+the ignored tests in
+[`src/backend/tests/upgrade_engine_operators.rs`](../../backend/tests/upgrade_engine_operators.rs).
+See the step-by-step runbook in
+[`docs/ai/backend/canister-deploy.md`](../../../docs/ai/backend/canister-deploy.md#upgrading-the-engine-operator-fleet-current-manual-flow).

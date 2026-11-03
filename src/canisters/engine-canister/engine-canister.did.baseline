@@ -1,0 +1,1534 @@
+// Candid interface for engine-canister. Kept in sync with src/main.mo by hand.
+
+type EngineId = text;
+type SubscriptionId = nat;
+type Timestamp = int64;
+
+type Metadata = record {
+	name : text;
+	// Short caller-supplied disambiguator. The canister enforces
+	// uniqueness of the pair (name, slug) across engines. Immutable
+	// once set at create/backfill time.
+	slug : text;
+};
+
+type Role = variant { Owner; Admin };
+
+type Engine = record {
+	id : EngineId;
+	owner : principal;
+	subnet_id : opt principal;
+	// Creation-time snapshot of the engine's node principals. Empty for
+	// engines backfilled before this field existed.
+	node_ids : vec principal;
+	created_at : Timestamp;
+	deleted_at : opt Timestamp;
+	// The subscription owning this engine's lifecycle. `null` until linked.
+	subscription_id : opt SubscriptionId;
+	// The per-engine engine-operator canister installed on this engine's
+	// subnet. `null` until this canister installs it (installEngineOperator)
+	// or the backend records it via setEngineOperator.
+	// Once set the operator is a mandatory subnet admin and
+	// updateSubnetAdmins is gated on it being present.
+	engine_operator_id : opt principal;
+	// Whether the engine's nodes are all-in-one: nodes running their own
+	// ic-gateway. `null` reads as false.
+	all_in_one : opt bool;
+};
+
+// An Engine as listVisibleEngines returns it. platform_domain is the engine's
+// platform domain, <slugify(name)>--<slug>.<base-domain>, built on read from
+// its current name; null while no base domain is set (setPlatformBaseDomain).
+// A new or renamed engine's domain can still be registering.
+type VisibleEngine = record {
+	id : EngineId;
+	owner : principal;
+	subnet_id : opt principal;
+	node_ids : vec principal;
+	created_at : Timestamp;
+	deleted_at : opt Timestamp;
+	subscription_id : opt SubscriptionId;
+	engine_operator_id : opt principal;
+	all_in_one : opt bool;
+	platform_domain : opt text;
+};
+
+type CreateEngineArgs = record {
+	id : EngineId;
+	metadata : Metadata;
+	// Forwarded to engine-controller-canister::create_engine; not persisted.
+	node_ids : vec principal;
+	replica_version : text;
+	extra_subnet_admins : vec principal;
+};
+
+// Mirrors the shell's `ChangeSubnetMembershipPayload`. Keyed by
+// `subnet_id`; the canister resolves the owning engine to update its
+// on-chain `node_ids` snapshot after the shell accepts the change.
+type ChangeSubnetMembershipPayload = record {
+	subnet_id : principal;
+	node_ids_add : vec principal;
+	node_ids_remove : vec principal;
+};
+
+// Mirrors the shell's `DeployGuestosToAllSubnetNodesPayload`. Keyed by
+// `subnet_id` like changeSubnetMembership; the canister resolves the
+// owning engine only to refuse subnets it doesn't manage.
+type DeployGuestosToAllSubnetNodesPayload = record {
+	subnet_id : principal;
+	replica_version_id : text;
+};
+
+type BackfillEngineArgs = record {
+	engine : Engine;
+	metadata : Metadata;
+	admins : vec principal;
+};
+
+// Argument / result for the public getEngineOperatorBySubnet query.
+// Single opt-field wrapper records so the query can grow fields on
+// either side without breaking the wire format. engine_operator_id is
+// null when no live engine is bound to the subnet, or the matched
+// engine has no operator recorded yet.
+type GetEngineOperatorBySubnetArgs = record {
+	subnet_id : opt principal;
+};
+type GetEngineOperatorBySubnetResult = record {
+	engine_operator_id : opt principal;
+};
+
+// Argument / payload for getHttpGatewayConfigBySubnet — the DNS load balancer
+// knows an engine only by its subnet id. The payload is read through from that
+// engine's engine-operator on every call and never stored here.
+//
+// Both fields are null when there is nothing to serve: no subnet_id, no live
+// engine on it, no operator recorded, or no DNS API configured on the operator.
+// A downstream failure is an `err` instead, so a caller can tell "nothing here"
+// from "could not find out".
+type GetHttpGatewayConfigBySubnetArgs = record {
+	subnet_id : opt principal;
+};
+type HttpGatewayConfig = record {
+	base_domains : opt vec text;
+	dns_api_key : opt text;
+};
+
+type EngineError = variant {
+	NotFound;
+	Unauthorized;
+	// The caller is not a vetted node provider and may not set prices.
+	NotVetted;
+	AlreadyExists;
+	SlugConflict : text;
+	BadRequest : text;
+	ControllerError : text;
+	// A subscription transition was requested from a state that doesn't
+	// allow it. Carries a "from -> to" for diagnostics.
+	InvalidTransition : text;
+	Internal : text;
+};
+
+// --- Subscriptions ---
+
+type TerminationReason = variant { Cancelled; Deleted };
+
+// Why a canister-managed engine is being torn down: the balance could not
+// pay a day-check, the buyer ended the subscription (today only a reservation
+// cancelled before its build), the owner deleted the engine (deleteEngine,
+// which the backend calls for the owner), or a platform admin forced it.
+type DeletionCause = variant { Drained; Canceled; Deleted; Forced };
+
+type SubscriptionState = variant {
+	Pending;
+	ReadyToCreate;
+	Active;
+	Canceling;
+	Frozen;
+	// A canister-managed teardown in flight: the engine goes, and the
+	// subscription waits here until the controller has deleted the subnet,
+	// then moves to Terminated. Entered on a shortfall (Drained), the owner's
+	// delete of the engine, made through the backend (Deleted), or a platform
+	// admin's force (Forced); carries why, so the terminal reason can be
+	// stamped when the call lands.
+	Deleting : record { cause : DeletionCause };
+	Terminated : record { reason : TerminationReason; at : Timestamp };
+};
+
+// Status only. Billing/freeze/entitlement data is handled off-chain and
+// can be added additively later.
+type Subscription = record {
+	id : SubscriptionId;
+	engine_id : EngineId;
+	state : SubscriptionState;
+	state_since : Timestamp;
+	created_at : Timestamp;
+};
+
+type TransitionReason = variant {
+	PaymentReceived;
+	RenewalFailed;
+	UserCanceled;
+	TimerExpiry;
+	FreezeDeadline;
+	AdminOverride;
+	Backfill;
+	Created;
+};
+
+type Transition = record {
+	seq : nat64;
+	at : Timestamp;
+	from : opt SubscriptionState;
+	to : SubscriptionState;
+	reason : TransitionReason;
+	caller : principal;
+	note : opt text;
+};
+
+// ICRC-1 account: holder principal + 32-byte derived subaccount.
+type Account = record { owner : principal; subaccount : blob };
+
+// --- Marketplace ---
+
+// Node type, mirroring the registry node_reward_type values the marketplace
+// prices (type4, type4.1 … type4.5). Plain type4 is priced only for the
+// engines adopted on it; a type4 or type4.5 node pays its provider nothing,
+// its whole gross burns.
+// Open Cloud sells these as node classes; name the class to a person, not
+// the type: type4_1 Nano, type4_2 Standard, type4_3 Performance, type4_4
+// High-Performance, type4_5 Dense.
+type NodeType = variant { type4; type4_1; type4_2; type4_3; type4_4; type4_5 };
+// How many nodes of one type a subnet runs: a funding position's nodes by
+// type, for a reader of the public position who may not read the cycle.
+type NodeTypeCount = record { node_type : NodeType; count : nat };
+// Registry datacenter id (opaque on chain).
+type DatacenterId = text;
+// A price in cycles for ONE DAY.
+type CyclesAmount = nat;
+
+// Both stored sides of a price. gross_cycles = net_cycles + the network
+// fee; the protocol burns the fee portion of gross_cycles.
+type Price = record {
+	// Provider payout for one day (the net share).
+	net_cycles : CyclesAmount;
+	// Customer charge for one day: net_cycles + the network fee.
+	gross_cycles : CyclesAmount;
+};
+
+// One price row. provider/dc are null at the broader scopes: a bare-type
+// default has both null; a provider-wide price has dc null.
+type PriceEntry = record {
+	node_type : NodeType;
+	dc : opt DatacenterId;
+	provider : opt principal;
+	// The DAILY rate.
+	price : Price;
+	updated_at : Timestamp;
+};
+
+// A public marketplace read row. key is the flattened
+// "[provider,]type[,dc]" the entry is stored under.
+type MarketplaceEntry = record {
+	key : text;
+	entry : PriceEntry;
+};
+
+// Network fee, a fraction added to net to get gross (0.25 = +25%).
+type NetworkFee = float64;
+
+// Request records for the price mutators. Passing a record keeps the
+// interface non-breaking as fields are added. dc = null applies to any
+// datacenter; on the admin variants provider = null is the global default.
+type SetPriceArgs = record {
+	node_type : NodeType;
+	dc : opt DatacenterId;
+	// Per DAY, not per month.
+	net_cycles : CyclesAmount;
+};
+type ClearPriceArgs = record {
+	node_type : NodeType;
+	dc : opt DatacenterId;
+};
+// Also the shape of each initial_prices row in InitArgs.
+type AdminSetPriceArgs = record {
+	provider : opt principal;
+	node_type : NodeType;
+	dc : opt DatacenterId;
+	// Per DAY, not per month.
+	net_cycles : CyclesAmount;
+};
+type AdminClearPriceArgs = record {
+	provider : opt principal;
+	node_type : NodeType;
+	dc : opt DatacenterId;
+};
+
+// --- Canister-managed billing ---
+//
+// A subscription is canister-managed iff it has an open billing cycle or a
+// live quote waiting to be funded. A live row with neither is an engine
+// nothing bills (free, voucher, backfilled, or parked by a drain), never
+// billed by the tick pass (a parked one is still read).
+
+type QuotedNode = record {
+	node_id : principal;
+	provider : principal;
+	node_type : NodeType;
+	dc : opt DatacenterId;
+	price : Price;
+};
+
+// A node a new engine can take (listAvailableNodes): in no subnet, not an API
+// boundary node, of a type offered to new engines (type4.1 to type4.5), and
+// held by no engine here. Read off the canister's registry copy.
+type AvailableNode = record {
+	node_id : principal;
+	node_type : NodeType;
+	operator : principal;
+	provider : principal;
+	dc : opt DatacenterId;
+	// The node's address, off its registry http endpoint: IPv6, not bracketed.
+	ip_address : text;
+	// The node's record carries a chip_id.
+	sev_enabled : bool;
+};
+
+type AvailableNodes = record {
+	nodes : vec AvailableNode;
+	// The registry version the canister's copy is at.
+	registry_version : nat64;
+};
+
+// listAvailableNodesPage's question: listAvailableNodes' engine id, and the
+// page: from the node start names (the first when null), at most limit nodes
+// (100 when null, and never more).
+type ListAvailableNodesPageArgs = record {
+	rejoining : opt EngineId;
+	start : opt principal;
+	limit : opt nat;
+};
+
+type AvailableNodesPage = record {
+	nodes : vec AvailableNode;
+	// The registry version the copy was at for this page.
+	registry_version : nat64;
+	// The node the next page starts at: pass it as start. null once the list
+	// is done.
+	next : opt principal;
+};
+
+type BilledNode = record {
+	node : QuotedNode;
+	days : nat;
+	net : CyclesAmount;
+	gross : CyclesAmount;
+	// When the node entered the subnet: its join, or its latest rejoin.
+	joined_at : Timestamp;
+	// Set when the node left the subnet — removed, or torn down with the
+	// engine; null again once it rejoins. A node removed inside its guarantee
+	// stays reserved for the engine: held from every other engine, and
+	// charged by the daily checks until guaranteed_days_left reaches zero.
+	// After that, or at once for a node past its guarantee, it bills nothing
+	// further and is quotable again.
+	left_at : opt Timestamp;
+	// Stamped when the line opens, at the join plus the guarantee it opens
+	// with (GUARANTEE_DAYS, none for an adopted node): a wall-clock marker for
+	// readers, not the promise (for a join between two checkpoints it and the
+	// last guaranteed check do not coincide; FundingPosition.guarantees_end_at
+	// names that check). A removal restamps it to the start of the last day
+	// the line pays for: its last guaranteed check, or the day it left for a
+	// node past its guarantee. A rejoin reads it, to tell whether the day it
+	// rejoins on is already paid, and keeps it, as a rollover and a teardown
+	// do; on a line a removal has touched, back in the subnet or not, it is
+	// that last paid day rather than a guarantee's end.
+	guaranteed_until : Timestamp;
+	// Guaranteed day-checks not charged yet: GUARANTEE_DAYS when the node
+	// joins, one fewer per charged day, zero once the last guaranteed check
+	// has been charged. Reserved in full while it runs. A removal leaves it
+	// running and only a teardown pays it off at once; a rejoin carries it as
+	// it is, with no second guarantee.
+	guaranteed_days_left : nat;
+};
+
+type BillingCycle = record {
+	subscription_id : SubscriptionId;
+	cycle_number : nat;
+	started_at : Timestamp;
+	ends_at : Timestamp;
+	// The billing clock: every money question about the cycle is asked as
+	// of this instant, not wall clock.
+	next_check_at : Timestamp;
+	closed_at : opt Timestamp;
+	nodes : vec BilledNode;
+	total_gross : CyclesAmount;
+	total_net : CyclesAmount;
+	fee_share : CyclesAmount;
+};
+
+// Which engines listBilledEngines answers: by subscription id, from start on
+// (null for the first), at most limit of them and at least one (null, or more
+// than the canister's page size of 100, for a full page).
+type ListBilledEnginesArgs = record {
+	start : opt SubscriptionId;
+	limit : opt nat;
+};
+
+// An engine the canister bills or has billed: its subscription (the engine,
+// its state, when it was created) and every billing cycle it ran, the oldest
+// first.
+type BilledEngine = record {
+	subscription : Subscription;
+	cycles : vec BillingCycle;
+};
+
+// A page of the billed engines, by subscription id. next is where the next
+// page starts, null once this one reached the last.
+type BilledEnginesPage = record {
+	engines : vec BilledEngine;
+	next : opt SubscriptionId;
+};
+
+// A reservation: the priced nodes, held from every other engine until
+// expires_at (an hour after it was made), the account to fund, and what that
+// account has to hold for the nodes to be taken. Two kinds, told apart by the
+// subscription's state: a Pending subscription's quote reserves a whole
+// engine before it is funded (reserveEngine) and carries its build
+// parameters; an Active subscription's quote reserves the nodes of a pending
+// addition (reserveNodes), with the two build fields empty. The activation
+// consumes the engine's quote, a join consumes the addition's, and a lapsed
+// quote holds nothing from the instant it lapses.
+type Quote = record {
+	subscription_id : SubscriptionId;
+	engine_id : EngineId;
+	nodes : vec QuotedNode;
+	account : Account;
+	// For an engine: the sum of every quoted node's GUARANTEE_DAYS (7) of
+	// gross - the floor the activation deposit has to cover. For an addition:
+	// what the join has to find free - a fresh guarantee for a node new to the
+	// cycle, the rejoin day for a node back on its own line when that day is
+	// unpaid - as of the cycle when the reservation was made; the join
+	// recomputes it on a settled clock. Anything above it is runway.
+	required : CyclesAmount;
+	expires_at : Timestamp;
+	created_at : Timestamp;
+	// Empty on an addition's reservation.
+	replica_version : text;
+	extra_subnet_admins : vec principal;
+};
+
+type ReserveEngineArgs = record {
+	id : EngineId;
+	metadata : Metadata;
+	// At least 4. Priced from the registry (provider, datacenter, reward
+	// type) against the marketplace.
+	node_ids : vec principal;
+	// "" runs the standard engine version, upgraded with every other engine:
+	// what the console sends. On a network without one it runs the NNS
+	// subnet's version, which the quote then carries. Anything else must be
+	// a replica version the NNS elected; one the registry does not hold is
+	// refused.
+	replica_version : text;
+	// Subnet admins on top of the owner: usually empty.
+	extra_subnet_admins : vec principal;
+};
+
+type ManagedMembershipArgs = record {
+	engine_id : EngineId;
+	node_ids_add : vec principal;
+	node_ids_remove : vec principal;
+};
+
+// Reserve nodes for an addition to a running engine (reserveNodes): held for
+// the engine and priced now, for the join to take at those prices while the
+// reservation stands.
+type ReserveNodesArgs = record {
+	engine_id : EngineId;
+	node_ids : vec principal;
+};
+
+// A what-if on a canister-managed engine (previewFunding): nodes added, nodes
+// removed, a deposit, or any mix of the three. A deposit alone may also be
+// previewed on a quote waiting on its funding.
+type FundingPreviewArgs = record {
+	engine_id : EngineId;
+	// The nodes to add. Only a node new to the cycle and not reserved for the
+	// engine is priced, off the canister's registry copy: a reserved node keeps
+	// its reserved quote, and a node back on a line it left keeps that line's
+	// locked one.
+	node_ids_add : vec principal;
+	node_ids_remove : vec principal;
+	// Cycles counted as already on the billing account; 0 for none.
+	deposit : CyclesAmount;
+};
+
+// A what-if's effect before anyone acts on it: the funding position now, the
+// one it would leave (the canister's own arithmetic on a copy of the open
+// cycle and the balance plus the deposit: drains_at, daily_cost, free and the
+// rest), and the free balance the membership change has to prove. Both are
+// read off the account's last balance reading (snapshot_at), on the clock as
+// it stands: a day-check already due is not charged first, as the position
+// getFundingPosition answers does not charge it. Nothing is written. For a
+// quote waiting on its funding, against the quote.
+type FundingPreview = record {
+	current : FundingPosition;
+	after : FundingPosition;
+	// GUARANTEE_DAYS (7) of gross for every node new to the cycle, and the
+	// rejoin day for a node back on its line when that day is unpaid; 0 for a
+	// removal or a deposit alone. The change is refused while the free
+	// balance is below it.
+	required : CyclesAmount;
+};
+
+// Bring an engine the backend has billed so far under canister-managed
+// billing (the migration's mid state), or a parked one back under it.
+type AdoptEngineArgs = record {
+	engine_id : EngineId;
+};
+
+type FundingPosition = record {
+	subscription_id : SubscriptionId;
+	// The engine the subscription bills, so a list of positions names its
+	// engines. Always set; opt so a reader built for this interface still
+	// decodes a position from a canister before it.
+	engine_id : opt EngineId;
+	// The engine's display name (its metadata.name), its first 64
+	// characters, so a list of positions names its engines for a reader that
+	// holds no role on them, and stays within an inter-canister reply. Read
+	// when answering, so a rename shows at once. None for a subscription with
+	// no engine. opt like engine_id.
+	engine_name : opt text;
+	engine_balance : CyclesAmount;
+	// When engine_balance was last read off the cycles ledger. What the
+	// canister has paid out of the account since is already taken off it; a
+	// deposit made since is not in it yet. Always set, opt like engine_id.
+	snapshot_at : opt Timestamp;
+	// Accrued in the open cycle, not yet turned into obligations.
+	owed : CyclesAmount;
+	// Recorded obligations the drain timer has not settled yet, as what
+	// settling them takes off the account: each transfer's amount plus the
+	// ledger fee it costs, so a closed cycle's obligations are its total_gross.
+	pending : CyclesAmount;
+	// Every guaranteed day-check still to come, across the subnet and the
+	// nodes reserved after a removal: reserved by every check, charged one
+	// check at a time, and paid at once only by a teardown. Before a cycle opens (Pending
+	// / ReadyToCreate) no node is serving yet, so this is quote.required
+	// instead - the funding a reservation demands.
+	guaranteed : CyclesAmount;
+	// balance - (owed + pending + guaranteed), floored at zero.
+	free : CyclesAmount;
+	daily_cost : CyclesAmount;
+	unguaranteed_daily_cost : CyclesAmount;
+	// The nodes in the subnet by type, in the registry's order of types, a
+	// type with none left out; empty before a cycle runs. Always set, opt
+	// like engine_id.
+	node_types : opt vec NodeTypeCount;
+	// Always zero: nothing banks a day any more. Kept for readers.
+	unpaid_backlog : CyclesAmount;
+	state : SubscriptionState;
+	cycle_number : nat;
+	days_charged_this_cycle : nat;
+	unsettled_cycle_numbers : vec nat;
+	next_check_at : Timestamp;
+	cycle_started_at : Timestamp;
+	cycle_ends_at : Timestamp;
+	// The day-check the balance stops covering, counted off next_check_at:
+	// the day the engine is torn down, so the number a warning counts down
+	// to. Null when nothing bills yet, and in every state but Active and the
+	// two states that bill like it, Frozen and Canceling.
+	//
+	// The projection walks the same rule the daily check applies, so while a
+	// guarantee runs it lands earlier than (engine_balance - owed - pending) /
+	// daily_cost would: a check reserves every guaranteed check still to
+	// come, not just the day it charges - free already has that reserve
+	// taken out, so it is not the baseline this projection beats. Prices are
+	// locked at join, so no cycle boundary changes the rate. What it holds
+	// still is what the canister cannot know yet: no deposit, no membership
+	// change - so read it again rather than counting down from it.
+	//
+	// Clamped to 100 years out (Billing.MAX_DRAIN_DAYS) when the walk runs
+	// that far without finding a day it fails: that date is a "not soon"
+	// horizon, not a computed day, so do not schedule a teardown off it.
+	drains_at : opt Timestamp;
+	// The last guaranteed day-check across the subnet; null when none runs.
+	guarantees_end_at : opt Timestamp;
+	// The engine's halt line (setHaltDays): the days before its drain at
+	// which the canister halts it. null when it has none, and from a canister
+	// before lines.
+	halt_days : opt nat;
+	// When the engine reaches its halt line: drains_at less halt_days. null
+	// without a line, or with nothing to drain.
+	halts_at : opt Timestamp;
+};
+
+// What a payment processor needs to fund an engine it knows only by id: the
+// subscription it delivers to, the one account the cycles go to, and where
+// the row stands.
+type EngineFunding = record {
+	subscription_id : SubscriptionId;
+	billing_account : Account;
+	// Pending for a reservation not funded yet.
+	state : SubscriptionState;
+	// getFundingPosition's answer, null while it has none: until the readings
+	// pass reads the account, and always for an engine the canister neither
+	// bills nor has parked.
+	position : opt FundingPosition;
+	// The named principal's own role on the engine; null when it has none,
+	// or when no principal was named.
+	role : opt Role;
+};
+
+// getEngineFunding's question: the engine, and optionally a principal whose
+// role on it is answered too.
+type EngineFundingArgs = record {
+	engine_id : EngineId;
+	"principal" : opt principal;
+};
+
+// setHaltDays's question: the engine, and its new halt line, null for none.
+type SetHaltDaysArgs = record {
+	engine_id : EngineId;
+	halt_days : opt nat;
+};
+
+// Where a settlement goes: a node line's reward to provider's default
+// account, and a cycle's burn to nobody. The proxy kinds are the cycles an
+// engine's proxies move on its billing account, so that every ledger call
+// this canister makes on the account leaves a record naming its block.
+type PaymentKind = variant {
+	Payout : record { cycle_number : nat; node_id : principal; provider : principal };
+	Burn : record { cycle_number : nat };
+	// A proxy created with the ledger's create_canister: amount is what it
+	// was created with, the subnet's creation fee included. canister_id is
+	// null when the ledger took the cycles and the creation failed;
+	// refund_block then names where they came back, less the ledger's fees,
+	// if anything did.
+	ProxyCreation : record { engine_id : EngineId; proxy_id : text; canister_id : opt principal; refund_block : opt nat };
+	// A proxy topped up with the ledger's withdraw. bounced is set when the
+	// ledger took the top-up and could not deliver it: what it gave back,
+	// less its fees, came back in refund_block - null when nothing did.
+	ProxyTopUp : record { engine_id : EngineId; proxy_id : text; canister_id : principal; bounced : opt record { refund_block : opt nat } };
+	// What a proxy sent back to the billing account as it was deleted,
+	// through the ledger's deposit. amount is what was credited, fee what
+	// the ledger kept of what the proxy sent.
+	ProxyReclaim : record { engine_id : EngineId; proxy_id : text; canister_id : principal };
+};
+
+// A recorded obligation awaiting the drain timer. memo and
+// created_at_time are fixed at creation so a retry deduplicates on the
+// ledger.
+type PaymentIntent = record {
+	id : nat;
+	subscription_id : SubscriptionId;
+	kind : PaymentKind;
+	amount : CyclesAmount;
+	// The ledger fee the transfer carries, fixed when the intent opened (the
+	// fee is part of the ledger's deduplication identity); replaced only by
+	// the fee the ledger names in a definite BadFee, the amount moving by the
+	// difference. A withdraw — a burn's or a proxy top-up's — names no fee
+	// and takes the ledger's at the time; for one this is the fee in force
+	// when it opened.
+	fee : CyclesAmount;
+	memo : blob;
+	created_at_time : Timestamp;
+	at : Timestamp;
+	attempts : nat;
+	last_error : opt text;
+	last_attempt_at : opt Timestamp;
+};
+
+// One ledger operation this canister made on a billing account. block is
+// where the cycles left the account — where they reached it, for a
+// reclaim; amount is what the other side was sent and fee what the ledger
+// took on top.
+type PaymentRecord = record {
+	id : nat;
+	subscription_id : SubscriptionId;
+	kind : PaymentKind;
+	amount : CyclesAmount;
+	fee : CyclesAmount;
+	block : nat;
+	at : Timestamp;
+};
+
+// Which records listPayments answers: by id, from start on (null for the
+// oldest), at most limit of them and at least one (null, or more than the
+// canister's page size of 500, for a full page).
+type ListPaymentsArgs = record {
+	start : opt nat;
+	limit : opt nat;
+};
+
+// A page of every engine's payment records, the oldest first. next is where
+// the next page starts, null once this one reached the newest record.
+// pending is the payments still waiting on the ledger, the oldest first, at
+// most the page size of them: a record takes its intent's id once it lands,
+// so a reader that kept a cursor past the oldest reads again from there.
+type PaymentsPage = record {
+	records : vec PaymentRecord;
+	next : opt nat;
+	pending : vec PaymentIntent;
+};
+
+type ProviderAccrual = record {
+	subscription_id : SubscriptionId;
+	node_id : principal;
+	provider : principal;
+	days : nat;
+	net : CyclesAmount;
+	cycle_number : nat;
+	settles_at : Timestamp;
+};
+
+// A payment that keeps failing to settle. cycle_number is the billing cycle
+// it settles, null for one no cycle owes (a refund, a proxy's top-up);
+// payment_id the payment's own id, its record's once it lands - always set,
+// opt so a reader built for this interface still decodes an alert from a
+// canister before it.
+type SettlementAlert = record {
+	subscription_id : SubscriptionId;
+	cycle_number : opt nat;
+	payment_id : opt nat;
+	failures : nat;
+	last_error : text;
+	last_attempt_at : Timestamp;
+	due_at : Timestamp;
+};
+
+type BilledNodeArgs = record {
+	subscription_id : SubscriptionId;
+	node_id : principal;
+};
+
+// --- rollout switches ---
+
+// Platform-wide switches a platform admin flips at runtime; on when the
+// stores are minted.
+type FeatureFlags = record {
+	// The machine's own verdict - Drained, an unfunded check - parks the
+	// engine instead of deleting it: the cycle closes at the check it could
+	// not pay, the row is a plain Active again (alive, unmanaged, the billing
+	// hold on its nodes released - the engine record still holds them) and
+	// the drain is recorded (DeferredDeletion) for an admin to decide -
+	// adoptEngine brings it back under billing, executeDeferredDeletion ends
+	// it. Explicit teardowns - the backend's
+	// delete, the buyer's cancel, an admin's force - delete whatever the flag
+	// says. Off: a drain deletes.
+	deferred_delete : bool;
+};
+
+// An engine the machine has parked: drained under deferred_delete (its
+// cycle closed at the check it could not pay, the row alive and unmanaged,
+// the subnet still up), or the build fence's orphan - a subnet built for an
+// engine record that had gone, whose delete_engine was refused and is
+// retried. Dropped when the engine is adopted again or its subnet deleted.
+type DeferredDeletion = record {
+	subscription_id : SubscriptionId;
+	engine_id : EngineId;
+	subnet_id : principal;
+	cause : DeletionCause;
+	// The instant of the drain, or of the refused delete_engine.
+	deferred_at : Timestamp;
+};
+
+// --- proxies ---
+
+// A proxy canister for an engine, created on an ordinary subnet out of the
+// engine's billing account and topped up from it when it asks. Every proxy is
+// made with the same amounts: 3T to start with, a 2T top-up whenever it is
+// below 1T, at most 6.0003T an hour, the ledger's fees included.
+type CreateProxyArgs = record {
+	engine_id : EngineId;
+	// The caller's name for the proxy, unique on the engine: a call repeated
+	// with it finishes the proxy the first one started, or answers with it.
+	proxy_id : text;
+};
+
+// How far createProxy got; each step is recorded as it lands.
+type ProxyState = variant {
+	Creating;
+	// Created and funded; not known to be installed yet.
+	Created : record { canister_id : principal };
+	// Installed: it asks for its top-ups.
+	Ready : record { canister_id : principal };
+};
+
+type EngineProxy = record {
+	engine_id : EngineId;
+	proxy_id : text;
+	// The subscription whose billing account tops the proxy up.
+	subscription_id : SubscriptionId;
+	state : ProxyState;
+	initial_cycles : CyclesAmount;
+	allowance : CyclesAmount;
+	low_threshold : CyclesAmount;
+	top_up_amount : CyclesAmount;
+	// The subnet whose canisters may call the proxy, as the NNS registry places
+	// them: its engine's. null for a proxy left from an earlier engine under
+	// the id, which only its controller calls.
+	caller_subnet : opt principal;
+	// The subnet the proxy was created on; null when the CMC chose it.
+	subnet_id : opt principal;
+	// When the hour the proxy's allowance counts against began (at its first
+	// top-up in it), and what its top-ups in it took, fees included; null and
+	// 0 before the first.
+	hour_started_at : opt Timestamp;
+	sent_this_hour : CyclesAmount;
+	// What the proxy's top-ups took from the billing account, ledger fees
+	// included, a top-up the ledger could not deliver its fees alone; each
+	// has its ProxyTopUp payment record. A top-up whose outcome is not known
+	// counts once the settlement pass learns it.
+	drawn : CyclesAmount;
+	created_by : principal;
+	created_at : Timestamp;
+};
+
+type DeleteProxyArgs = record {
+	engine_id : EngineId;
+	proxy_id : text;
+};
+
+// Where a rate came from: read off the exchange-rate canister, or set by a
+// platform admin (setRate).
+type RateSource = variant { xrc; set };
+
+// Cycles a dollar buys: the rate every reader prices with, when the canister
+// read it (or an admin set it), and from where.
+type Rate = record {
+	cycles_per_usd : nat;
+	read_at : Timestamp;
+	source : RateSource;
+};
+
+type SetRateArgs = record {
+	cycles_per_usd : nat;
+};
+
+// Which rates listRates answers: by position in the history, from start back
+// (null for the newest; positions count from the first rate ever recorded,
+// 0), at most limit of them and at least one (null, or more than the
+// canister's page size of 500, for a full page).
+type ListRatesArgs = record {
+	start : opt nat;
+	limit : opt nat;
+};
+
+// A page of the rate history, the newest first. next is where the next,
+// older page starts, null once this one reached the first rate recorded.
+type RatesPage = record {
+	rates : vec Rate;
+	next : opt nat;
+};
+
+type ProxyTopUpArgs = record {
+	engine_id : EngineId;
+	proxy_id : text;
+};
+
+// What the proxy was sent, or why it was sent nothing, for it to report.
+type ProxyTopUpResult = variant { ok : CyclesAmount; err : text };
+
+type UpgradeProxyArgs = record {
+	engine_id : EngineId;
+	proxy_id : text;
+};
+
+// How upgradeProxies left one proxy with a canister: error is why it does not
+// run the uploaded wasm (a refused upgrade, for upgradeProxy to repeat, or a
+// proxy created but not known to be installed, for a repeat of createProxy or
+// a deleteProxy), null once it does.
+type ProxyUpgrade = record {
+	engine_id : EngineId;
+	proxy_id : text;
+	canister_id : principal;
+	error : opt text;
+};
+
+type ProxyUpgradeListResult = variant { ok : vec ProxyUpgrade; err : EngineError };
+
+type EngineProxyResult = variant { ok : EngineProxy; err : EngineError };
+type EngineProxyListResult = variant { ok : vec EngineProxy; err : EngineError };
+
+type QuoteResult = variant { ok : Quote; err : EngineError };
+type BillingCycleResult = variant { ok : BillingCycle; err : EngineError };
+type BillingCycleListResult = variant { ok : vec BillingCycle; err : EngineError };
+type BilledNodeResult = variant { ok : BilledNode; err : EngineError };
+type FundingPositionResult = variant { ok : FundingPosition; err : EngineError };
+type EngineFundingResult = variant { ok : EngineFunding; err : EngineError };
+type FundingPreviewResult = variant { ok : FundingPreview; err : EngineError };
+type ProviderAccrualListResult = variant { ok : vec ProviderAccrual; err : EngineError };
+type PaymentRecordListResult = variant { ok : vec PaymentRecord; err : EngineError };
+type PaymentIntentListResult = variant { ok : vec PaymentIntent; err : EngineError };
+type SettlementAlertListResult = variant { ok : vec SettlementAlert; err : EngineError };
+type DeferredDeletionResult = variant { ok : DeferredDeletion; err : EngineError };
+type DeferredDeletionListResult = variant { ok : vec DeferredDeletion; err : EngineError };
+type NatResult = variant { ok : nat; err : EngineError };
+type RateResult = variant { ok : Rate; err : EngineError };
+
+type PriceEntryResult = variant { ok : PriceEntry; err : EngineError };
+
+type SubscriptionResult = variant { ok : Subscription; err : EngineError };
+type SubscriptionListResult = variant { ok : vec Subscription; err : EngineError };
+type TransitionListResult = variant { ok : vec Transition; err : EngineError };
+type SubscriptionIdListResult = variant { ok : vec SubscriptionId; err : EngineError };
+
+// How far the canister's registry copy has got (registryCopyStatus).
+type RegistryCopyStatus = record {
+	// Every registry change up to this version is in the copy.
+	version : nat64;
+	// The registry's latest version, as its last reply said.
+	latest : nat64;
+	// The copy holds every change latest had. Never before the first reply.
+	caught_up : bool;
+};
+
+// A node's registry class: every one, not only the type4 ones NodeType
+// offers. unknown carries a class the registry added after this canister was
+// built.
+type RegistryNodeRewardType = variant {
+	unspecified;
+	type0;
+	type1;
+	type1_1;
+	type2;
+	type3;
+	type3_1;
+	type4;
+	type4_1;
+	type4_2;
+	type4_3;
+	type4_4;
+	type4_5;
+	unknown : nat64;
+};
+
+// A subnet's registry type; unknown carries one the registry added after this
+// canister was built.
+type RegistrySubnetType = variant {
+	unspecified;
+	application;
+	system;
+	verified_application;
+	cloud_engine;
+	unknown : nat64;
+};
+
+// A node as the canister's registry copy has it (getRegistryNodes). Only a node
+// with a usable http address is listed.
+type RegistryNodeInfo = record {
+	node_id : principal;
+	// unspecified when the record names none.
+	node_reward_type : RegistryNodeRewardType;
+	// null when the record names none.
+	operator : opt principal;
+	// The operator's provider: null when the operator's record is missing or
+	// names none.
+	provider : opt principal;
+	// The operator's datacenter.
+	dc : opt DatacenterId;
+	// Off the record's http endpoint: IPv6, not bracketed.
+	ip_address : text;
+	domain : opt text;
+	// The record carries a chip_id.
+	sev_enabled : bool;
+	api_boundary_node : bool;
+	// The subnet it is in, of those the subnet list names.
+	subnet : opt principal;
+};
+
+// getRegistryNodes' page: from the node start names (the first when null), at
+// most limit nodes (100 when null, and never more than 1,000).
+type GetRegistryNodesArgs = record {
+	start : opt principal;
+	limit : opt nat;
+};
+
+type RegistryNodesPage = record {
+	nodes : vec RegistryNodeInfo;
+	// The registry version the copy was at for this page.
+	registry_version : nat64;
+	// The node the next page starts at: pass it as start. null once the list
+	// is done.
+	next : opt principal;
+};
+
+// Canister ids start to end, both included.
+type CanisterIdRange = record {
+	start : principal;
+	end : principal;
+};
+
+type RegistrySubnet = record {
+	subnet_id : principal;
+	subnet_type : RegistrySubnetType;
+	// "" on an engine that runs the standard engine version.
+	replica_version : text;
+	node_ids : vec principal;
+	admins : vec principal;
+	halted : bool;
+	// The routing table's ranges on this subnet, by their start.
+	canister_ranges : vec CanisterIdRange;
+};
+
+type RegistryDataCenter = record {
+	id : DatacenterId;
+	region : text;
+	owner : text;
+	// The registry holds each as a 32-bit float; this is that value.
+	gps : opt record { latitude : float64; longitude : float64 };
+};
+
+// The subnets and datacenters as the canister's registry copy has them
+// (getRegistrySubnets), all at one registry version.
+type RegistrySubnets = record {
+	registry_version : nat64;
+	// The NNS subnet (nns_subnet_id); null when the registry names none.
+	nns_subnet_id : opt principal;
+	// Every subnet the subnet list names.
+	subnets : vec RegistrySubnet;
+	data_centers : vec RegistryDataCenter;
+};
+
+type EngineResult = variant { ok : Engine; err : EngineError };
+type HttpGatewayConfigResult = variant { ok : HttpGatewayConfig; err : EngineError };
+type OptPrincipalResult = variant { ok : opt principal; err : EngineError };
+type MetadataResult = variant { ok : Metadata; err : EngineError };
+type UnitResult = variant { ok; err : EngineError };
+type PrincipalResult = variant { ok : principal; err : EngineError };
+type EngineListResult = variant { ok : vec Engine; err : EngineError };
+type PrincipalListResult = variant { ok : vec principal; err : EngineError };
+
+type AvailableNodesResult = variant { ok : opt AvailableNodes; err : EngineError };
+
+type AvailableNodesPageResult = variant { ok : opt AvailableNodesPage; err : EngineError };
+
+type RegistrySubnetsResult = variant { ok : opt RegistrySubnets; err : EngineError };
+
+type RegistryNodesPageResult = variant { ok : opt RegistryNodesPage; err : EngineError };
+
+// --- HTTP interface ---
+// The IC HTTP gateway calls `http_request` (a query): `/metrics` and `/logs`
+// for the IC monitoring stack, uncertified, read off the raw gateway. Shapes
+// match `mo:http-types` (the IC gateway interface).
+type HeaderField = record { text; text };
+
+type HttpRequest = record {
+	url : text;
+	method : text;
+	body : blob;
+	headers : vec HeaderField;
+	certificate_version : opt nat16;
+};
+
+type HttpResponse = record {
+	status_code : nat16;
+	headers : vec HeaderField;
+	body : blob;
+	upgrade : opt bool;
+	streaming_strategy : opt StreamingStrategy;
+};
+
+type StreamingToken = blob;
+
+type StreamingCallbackResponse = record {
+	body : blob;
+	token : opt StreamingToken;
+};
+
+type StreamingStrategy = variant {
+	Callback : record {
+		token : StreamingToken;
+		callback : func (StreamingToken) -> (opt StreamingCallbackResponse) query;
+	};
+};
+
+type InitArgs = record {
+	platform_admins : vec principal;
+	engine_controller : opt principal;
+	// The DNS load balancer's fixed identity. Re-applied on every install; a
+	// null leaves whatever is stored.
+	dns_lb_principal : opt principal;
+	// Marketplace rows to seed, only while the price table is empty.
+	// opt so a deploy config predating the field still decodes.
+	initial_prices : opt vec AdminSetPriceArgs;
+	// The cycles ledger holding the per-subscription billing subaccounts.
+	// opt so a deploy config predating the field still decodes; null leaves
+	// whatever is stored.
+	cycles_ledger : opt principal;
+	// The rollout switches. opt so a deploy config predating the field still
+	// decodes; null leaves whatever is stored (on when minted).
+	feature_flags : opt FeatureFlags;
+};
+
+service : (InitArgs) -> {
+	// Lifecycle
+	// createEngine builds an engine nothing bills (a free engine). A node
+	// another engine holds (see listHeldNodeIds) is refused before anything is
+	// persisted; a build the controller refuses or rejects leaves no record
+	// behind. Retried under the same id it resumes a create that lost its
+	// reply; an id taken by anything else - a deleted engine, a reservation,
+	// an engine the canister bills or has parked - is AlreadyExists.
+	createEngine : (principal, CreateEngineArgs) -> (EngineResult);
+	deleteEngine : (EngineId) -> (EngineResult);
+	updateSubnetAdmins : (EngineId, vec principal) -> (PrincipalListResult);
+	setSubnetHalted : (EngineId, bool) -> (UnitResult);
+	// On an engine the canister bills, the managed membership change (see
+	// changeSubnetMembershipManaged). On any other, an addition another engine
+	// holds is refused before the controller is asked.
+	changeSubnetMembership : (ChangeSubnetMembershipPayload) -> (EngineResult);
+	// Deploy GuestOS `replica_version_id` to every node of the subnet
+	// (platform admin only). Pure pass-through to the shell's
+	// deploy_guestos_to_all_subnet_nodes: nothing is persisted, and a
+	// subnet with no live engine behind it is rejected.
+	upgradeSubnet : (DeployGuestosToAllSubnetNodesPayload) -> (UnitResult);
+	// Record the per-engine engine-operator canister id (platform admin
+	// only). Gates updateSubnetAdmins and makes the operator a mandatory
+	// subnet admin.
+	setEngineOperator : (EngineId, principal) -> (EngineResult);
+	// Flag the engine as running all-in-one nodes (platform admin only).
+	// Idempotent; gates the backend's node-config provisioning.
+	setAllInOne : (EngineId, bool) -> (EngineResult);
+	// Change the engine's display name (platform admin only; the tenant
+	// gate is the backend's `PATCH /v1/engines/{id}`, which enforces
+	// `Permission::EditEngine` against its own membership table). The name
+	// is half of the platform domain the backend issues for the engine,
+	// so the canister enforces that it is non-empty and that its DNS-safe
+	// form fits the label budget. The previous (name, slug) pair is
+	// retained, keeping the old domain unclaimable. Idempotent; returns
+	// the updated metadata.
+	renameEngine : (EngineId, text) -> (MetadataResult);
+
+	// Reads
+	// Public (unauthenticated): the agent-facing API guide as markdown
+	// (service-discoverability layer 3).
+	getApiDoc : () -> (text) query;
+	getEngine : (EngineId) -> (EngineResult) query;
+	getEnginesByIds : (vec EngineId) -> (vec Engine) query;
+	getEngineBySubnet : (principal) -> (EngineResult) query;
+	// Public (unauthenticated): resolve a subnet to its per-engine
+	// engine-operator canister id. Returns a null operator when the
+	// subnet has no live engine or no operator recorded.
+	getEngineOperatorBySubnet : (GetEngineOperatorBySubnetArgs) -> (GetEngineOperatorBySubnetResult) query;
+	// Resolve a subnet to its engine's base domains + DNS API key, read through
+	// from that engine's engine-operator, for the DNS load balancer. Restricted
+	// to the recorded DNS-LB principal — unlike its public neighbour above,
+	// this returns a credential. An UPDATE because it makes an inter-canister
+	// call, which a query cannot do (and a composite query cannot cross
+	// subnets, while the operator lives on the engine's own subnet).
+	getHttpGatewayConfigBySubnet : (GetHttpGatewayConfigBySubnetArgs) -> (HttpGatewayConfigResult);
+	getEngineMetadata : (EngineId) -> (MetadataResult) query;
+	listVisibleEngines : () -> (vec VisibleEngine) query;
+	listEnginesByOwner : (principal) -> (EngineListResult) query;
+	listAllEngines : () -> (EngineListResult) query;
+	// Every node a new engine or a join is refused as held, each once: on a
+	// live engine record that holds its nodes (one with a subnet, one whose
+	// build is owed or in flight, or a reservation that stands), on a quote
+	// that stands, in a managed subnet, reserved for the engine that removed
+	// it inside its guarantee, or being claimed by a call in flight. With an
+	// engine id, as that engine's own membership change is judged: less what
+	// it holds for itself (its own reservation, the nodes it removed inside
+	// their guarantee). Platform admin.
+	listHeldNodeIds : (opt EngineId) -> (PrincipalListResult) query;
+	// The nodes a new engine can take: the registry copy's free nodes, less
+	// every node listHeldNodeIds names. With an engine id, as that engine's
+	// own membership change sees them. null until the copy has caught up with
+	// the registry. Open to anyone; with an engine id, to its owner and admins.
+	// As a query only: run as an update it is refused (BadRequest), as are the
+	// registry reads below, since the canister would pay for the walk.
+	listAvailableNodes : (opt EngineId) -> (AvailableNodesResult) query;
+	// listAvailableNodes a page at a time, in a fixed order: 100 nodes at most,
+	// then next to start the following page at. The whole list runs to about
+	// 200 KB on mainnet. Each page is read afresh, so a node can change hands
+	// between two pages. Same gates, and the same null until caught up.
+	listAvailableNodesPage : (ListAvailableNodesPageArgs) -> (AvailableNodesPageResult) query;
+	// How far the registry copy has got: cheap, to poll before reading the
+	// copy again. Open to anyone.
+	registryCopyStatus : () -> (RegistryCopyStatus) query;
+	// Every subnet the registry lists, with its members, admins, halt, replica
+	// version and routing-table ranges; every datacenter; and the NNS subnet,
+	// off the registry copy. null until the copy has caught up. Open to anyone,
+	// as a query only.
+	getRegistrySubnets : () -> (RegistrySubnetsResult) query;
+	// Every registry node with a usable address, with its operator's provider
+	// and datacenter and the subnet it is in, a page at a time: 100 nodes when
+	// limit is null, 1,000 at most. Check each page's registry_version for one
+	// version. null until the copy has caught up. Open to anyone, as a query
+	// only.
+	getRegistryNodes : (GetRegistryNodesArgs) -> (RegistryNodesPageResult) query;
+
+	// Backfill / hard delete (platform admin). Neither touches an engine the
+	// canister bills or has parked (BadRequest): its record is the machine's,
+	// naming the subnet it will delete and whether it has, or the admin's
+	// still to decide on. Delete the engine first.
+	backfillEngine : (BackfillEngineArgs) -> (UnitResult);
+	hardDeleteEngine : (EngineId) -> (UnitResult);
+
+	// The halt for non-payment by hand (platform-admin only): Active ->
+	// Frozen and back, which the canister otherwise makes on its own at the
+	// engine's halt line (setHaltDays). The engine's next tick holds it to
+	// that line again, so a halt by hand lasts while the line agrees. Both
+	// also halt/unhalt the subnet (proxy update_subnet to the shell,
+	// controller-first) and refuse a row with no open billing cycle
+	// (InvalidTransition), a parked engine included. setSubnetHalted stays as
+	// the standalone admin escape hatch.
+	freezeSubscription : (SubscriptionId) -> (SubscriptionResult);
+	reactivateSubscription : (SubscriptionId) -> (SubscriptionResult);
+
+	// Subscription reads (platform admin)
+	getSubscription : (SubscriptionId) -> (SubscriptionResult) query;
+	getSubscriptionByEngine : (EngineId) -> (SubscriptionResult) query;
+	listAllSubscriptions : () -> (SubscriptionListResult) query;
+	getSubscriptionTransitions : (SubscriptionId, nat64, nat) -> (TransitionListResult) query;
+	checkSubscriptionLogConsistency : () -> (SubscriptionIdListResult) query;
+
+	// Node marketplace. A vetted provider self-serves setPrice/clearPrice
+	// (always keyed to the caller); a platform admin uses
+	// adminSetPrice/adminClearPrice to target any provider (or the global
+	// default) and bypass vetting. The network fee (net -> gross) is
+	// configurable by a platform admin. Prices are cycles per day; each
+	// stores net (provider share) + gross (net + fee). All reads public.
+	vetProvider : (principal) -> (UnitResult);
+	unvetProvider : (principal) -> (UnitResult);
+	setNetworkFee : (NetworkFee) -> (UnitResult);
+	setPrice : (SetPriceArgs) -> (PriceEntryResult);
+	clearPrice : (ClearPriceArgs) -> (UnitResult);
+	adminSetPrice : (AdminSetPriceArgs) -> (PriceEntryResult);
+	adminClearPrice : (AdminClearPriceArgs) -> (UnitResult);
+	getNetworkFee : () -> (NetworkFee) query;
+	isVettedProvider : (principal) -> (bool) query;
+	listVettedProviders : () -> (vec principal) query;
+	listProviderPrices : (principal) -> (vec PriceEntry) query;
+	listMarketplacePrices : () -> (vec MarketplaceEntry) query;
+
+	// Derived funding subaccounts
+	billingSubaccount : (SubscriptionId) -> (blob) query;
+	freezeSubaccount : (SubscriptionId) -> (blob) query;
+	billingAccount : (SubscriptionId) -> (Account) query;
+	freezeAccount : (SubscriptionId) -> (Account) query;
+
+	// Admin
+	addPlatformAdmin : (principal) -> (UnitResult);
+	removePlatformAdmin : (principal) -> (UnitResult);
+	setEngineController : (opt principal) -> (UnitResult);
+	// The DNS load balancer's identity — the only caller allowed to invoke
+	// getHttpGatewayConfigBySubnet. Platform admin only; also settable via
+	// InitArgs.dns_lb_principal.
+	setDnsLbPrincipal : (opt principal) -> (UnitResult);
+	getDnsLbPrincipal : () -> (OptPrincipalResult) query;
+	getEngineController : () -> (opt principal) query;
+
+	// Canister-managed billing (platform admin): the rows the canister bills
+	// itself. deleteEngine above, the owner's delete that the backend makes
+	// for them, ends these too.
+	//
+	// reserveEngine prices the node set from the registry + marketplace and
+	// answers with a quote that holds the nodes for an hour; re-requesting a
+	// pending engine's live quote returns it unchanged, any other engine
+	// under the id is AlreadyExists, and a refused reserve leaves no engine
+	// behind. An engine id whose reservation lapsed or was cancelled - a
+	// record never built, its subscription terminated with no cycle - may be
+	// reserved again: the old record is purged and a fresh one takes its id;
+	// one whose hour is over and that no tick decided yet is decided first.
+	// A replica_version the registry does not hold is BadRequest: the build
+	// would fail on it once funded.
+	// The money decides a reservation: each tick (the 5-minute pass, or
+	// tickSubscription) reads the balance first, and an account that covers
+	// the quote's required amount (GUARANTEE_DAYS of every quoted node's
+	// gross - the guarantee floor, no more) starts the engine, even past
+	// expires_at: it builds the subnet, opens cycle 0 and prepays its first
+	// day. Only an account still short after expires_at lapses. The quote
+	// holds its nodes until then.
+	// reserveEngine: any signed-in principal, for themselves - the owner is
+	// then the caller whatever the argument says, the id has to be the
+	// console's engine-<uuid v4>, and at most two of their reservations may
+	// wait on their funding at once; a platform admin reserves for the owner
+	// it names, unbounded.
+	reserveEngine : (principal, ReserveEngineArgs) -> (QuoteResult);
+	// reserveNodes reserves nodes for an addition to a running engine, as
+	// reserveEngine reserves an engine's: priced from the registry and the
+	// marketplace (a node back on a line it left this cycle at that line's
+	// locked price), held from every other engine, and standing for an hour.
+	// The engine must be Active with an open cycle; a node already in its
+	// subnet, listed twice, or held elsewhere is refused. Re-requesting the
+	// same node set returns the standing reservation unchanged; a different
+	// set while one stands is refused until it is cancelled or consumed.
+	// changeSubnetMembershipManaged takes a reserved node at its reserved
+	// price and consumes the reservation; a node new to the cycle that is not
+	// reserved is refused (a node back on its own line needs none).
+	reserveNodes : (ReserveNodesArgs) -> (QuoteResult);
+	// cancelReservation ends the engine's standing reservation and answers
+	// with it. A pending engine's goes the way a lapse goes: the quote is
+	// dropped, the never-built record soft-deleted and the subscription
+	// terminated Cancelled (UserCanceled on the log), the nodes free at
+	// once; a running engine's addition is simply released. A funded engine
+	// waiting on its build is refused: its build is owed, so delete the
+	// engine instead. NotFound when nothing is reserved.
+	cancelReservation : (EngineId) -> (QuoteResult);
+	// forceTerminateManagedSubscription is the platform-admin teardown: the
+	// subnet is deleted, every guarantee still running is paid at once, the
+	// engine soft-deleted and the subscription terminated Deleted with
+	// AdminOverride on the log - the nodes are quotable again immediately. A
+	// refused delete_engine leaves the row in Deleting for the periodic pass
+	// to retry. A parked engine (drained under deferred_delete) is ended the
+	// same way, its record dropped. It also settles a row already terminated
+	// while its cycle still held its nodes. Idempotent.
+	forceTerminateManagedSubscription : (SubscriptionId) -> (SubscriptionResult);
+	// Adds and removals in one call, mirroring the backend-managed
+	// changeSubnetMembership payload. Joining nodes are priced now, get a
+	// fresh GUARANTEE_DAYS (7) guarantee and their first day prepaid; the
+	// change is refused unless free balance covers the guarantees, and
+	// refused before the subnet is touched. A removed node leaves the subnet
+	// at once; inside its guarantee it stays reserved for the engine and is
+	// charged daily until the guarantee is paid. A node removed earlier in the
+	// open cycle may be added back: it rejoins on its own line, at its locked
+	// price, with no second guarantee, prepaying the day only when unpaid.
+	changeSubnetMembershipManaged : (ManagedMembershipArgs) -> (BillingCycleResult);
+	// adoptEngine brings an engine the backend has billed so far under
+	// canister-managed billing, or a parked one back under it: its nodes
+	// priced at today's marketplace and locked, a cycle of CYCLE_DAYS (30)
+	// opened with the first day prepaid (cycle 0 for an engine new to the
+	// canister, the next number for a parked one, so no closed cycle is
+	// written over), the row's state untouched - the open cycle is what
+	// makes it managed. Every cycle runs CYCLE_DAYS however long the balance
+	// lasts. No balance is asked for: the engine runs as far as its billing
+	// account reaches and drains at the first check it cannot prepay, so fund
+	// the account for the days it should run. Adopted nodes start past any
+	// guarantee. Idempotent on an engine already managed. Platform admin only.
+	adoptEngine : (AdoptEngineArgs) -> (BillingCycleResult);
+
+	// Manual triggers. runBillingPass is the tick pass its 5-minute timer
+	// runs: tickSubscription for every engine the canister bills or has
+	// parked, 16 at a time. The settlement pass (its own 5-minute timer) is
+	// the only thing that moves money: billing only records what is owed.
+	// runReadingPass reads every tracked balance at once with no tick, as at
+	// install and upgrade. Platform admin.
+	runBillingPass : () -> (NatResult);
+	runSettlementPass : () -> (NatResult);
+	runReadingPass : () -> (NatResult);
+	// The registry sync its 1-minute timer runs: the registry's changes since
+	// the copy's version, a reply at a time until it has them all. Answers the
+	// registry version the copy is at, which holds every change the registry
+	// had when the call began unless a read failed: a caller that just changed
+	// the registry reads its change back from the copy next. Platform admin.
+	runRegistrySync : () -> (NatResult);
+	// One subscription's turn: its balance read off the ledger (its reading),
+	// then its billing stepped; a parked engine is read only. What the tick pass runs
+	// for each engine, and what a payment processor asks for right after it
+	// delivers cycles, so the deposit shows at once. Anyone: a platform admin
+	// as often as it likes, the engine's owner or admin once every 10 s per
+	// engine, anyone else once a minute per engine. "another write is in
+	// flight" means a tick or a write already holds the engine — benign.
+	tickSubscription : (SubscriptionId) -> (SubscriptionResult);
+
+	// The cycles ledger holding the per-subscription billing subaccounts,
+	// and the fee passed on every transfer. While the ledger is null the
+	// settlement pass does nothing. Once a payment is recorded the ledger
+	// cannot change: the records name its blocks.
+	setCyclesLedger : (opt principal) -> (UnitResult);
+	getCyclesLedger : () -> (opt principal) query;
+	setLedgerFee : (CyclesAmount) -> (UnitResult);
+	getLedgerFee : () -> (CyclesAmount) query;
+	// The rollout switches (platform admin to set; also
+	// InitArgs.feature_flags). deferred_delete is read at an unfunded
+	// day-check: on, the engine is parked; off, it is deleted.
+	setFeatureFlags : (FeatureFlags) -> (UnitResult);
+	getFeatureFlags : () -> (FeatureFlags) query;
+	// Every parked engine - drained under deferred_delete, or a build
+	// fence's orphan the controller refused: which subnet, why, and since
+	// when (platform admin).
+	listDeferredDeletions : () -> (DeferredDeletionListResult) query;
+	// End one parked engine - drained under deferred_delete, or a build
+	// fence's orphan the controller refused - whatever the switch says: the
+	// admin's decision after reviewing it (the other being adoptEngine, which
+	// takes a drained engine back under billing). Subnet deleted, engine
+	// soft-deleted, row terminated, record dropped. Answers with the record
+	// carried out; NotFound when nothing is recorded for the subscription. A
+	// refused delete_engine leaves everything as it was, for another call
+	// (platform admin).
+	executeDeferredDeletion : (SubscriptionId) -> (DeferredDeletionResult);
+
+	// Billing reads. getFundingPosition answers off the billing account's
+	// last balance reading (snapshot_at): the tick pass reads every
+	// engine the canister bills or has parked every 5 minutes, a call that
+	// reads the balance to change something records its reading, and a
+	// payout takes what it paid off it. A query, open to anyone; BadRequest
+	// for a row the canister neither bills nor has parked, and while nothing
+	// has read the account yet. listFundingPositions is every such engine's
+	// position in one call (one not read yet is left out).
+	getFundingPosition : (SubscriptionId) -> (FundingPositionResult) query;
+	listFundingPositions : () -> (vec FundingPosition) query;
+	// Whether the principal manages the subscription's engine (its Owner or
+	// an Admin), as a payment processor asks before it acts for a signed-in
+	// user. A query, open to anyone: one bit about a (subscription,
+	// principal) pair. false for an unknown subscription, the anonymous
+	// principal, and a platform admin with no role of its own on the engine.
+	canManagePayments : (SubscriptionId, principal) -> (bool) query;
+	// The engine a subscription is for, as a payment processor checks the
+	// engine it was asked to fund against the subscription it delivers to.
+	// A query, open to anyone.
+	engineOfSubscription : (SubscriptionId) -> (opt EngineId) query;
+	// Where a payment processor sends the cycles for an engine it knows only
+	// by id: its subscription, billing account (billingAccount), state, and
+	// the position getFundingPosition would answer (null where that one
+	// refuses). A reserved engine is answered too, Pending. NotFound for an
+	// engine id never seen and for a subscription that ended (lapsed,
+	// cancelled, deleted): what a processor reads as gone, and refunds. With
+	// a principal named, also that principal's own role on the engine (null
+	// for none): what a processor checks before it adds funds to a running
+	// engine or sets its automatic top-up. It never lists the members. A
+	// query, open to anyone.
+	getEngineFunding : (EngineFundingArgs) -> (EngineFundingResult) query;
+	// Draw the engine's halt line: from its next tick, the canister halts the
+	// engine (Active -> Frozen, its subnet halted) once its balance runs out
+	// within halt_days days, 1 to 30, and runs it again once a payment takes
+	// the drain past them; halts_at on its funding position says when. null
+	// rubs the line out: never halted for non-payment, and run again if it
+	// was. A halted engine is billed like a running one, so the line moves no
+	// drain date. Owner/admin of the engine, or a platform admin.
+	setHaltDays : (SetHaltDaysArgs) -> (UnitResult);
+	// A what-if, computed and not made: a membership change (validated and
+	// checked against held nodes as changeSubnetMembershipManaged checks it,
+	// the additions priced off the marketplace from the canister's registry
+	// copy), a deposit counted as already on the account, or both; answers the
+	// funding position before and after, off the last balance reading as
+	// getFundingPosition answers it, with what the free balance must cover. A
+	// query, open to anyone; BadRequest while nothing has read the account yet,
+	// for a node the copy can't price, and for more than 100 nodes added or
+	// removed; Internal while the copy catches up.
+	previewFunding : (FundingPreviewArgs) -> (FundingPreviewResult) query;
+	// getFundingPosition off a balance read now, under the engine's write
+	// claim, recorded as the reading the query answers from next: what a
+	// money decision reads. Owner/admin of the engine, or a platform admin.
+	refreshFundingPosition : (SubscriptionId) -> (FundingPositionResult);
+	// The engine's own reservation: a pending engine's quote while it
+	// stands, and a funded engine's until its build lands. NotFound once it
+	// lapsed, was cancelled or was consumed - and always for a running
+	// engine's addition, which reserveNodes answers with: the backend reads
+	// a quote here as a purchase not yet funded.
+	getEngineQuote : (EngineId) -> (QuoteResult) query;
+	getBillingCycle : (SubscriptionId, nat) -> (BillingCycleResult) query;
+	listBillingCycles : (SubscriptionId) -> (BillingCycleListResult) query;
+	getBilledNode : (BilledNodeArgs) -> (BilledNodeResult) query;
+	listSubscriptionPayments : (SubscriptionId) -> (PaymentRecordListResult) query;
+	// Every engine's payment records, a page at a time, and the payments
+	// still waiting: what reconciles each billing account's ledger history.
+	// Open to anyone, like listFundingPositions.
+	listPayments : (ListPaymentsArgs) -> (PaymentsPage) query;
+	// Every engine the canister bills or has billed, ended ones included,
+	// with its subscription and every billing cycle it ran, a page at a time
+	// by subscription id. A page ends early rather than carry more than 2000
+	// node lines over its engines' cycles, but never splits an engine: one
+	// with more goes alone. Open to anyone, like listPayments and
+	// listFundingPositions.
+	listBilledEngines : (ListBilledEnginesArgs) -> (BilledEnginesPage) query;
+
+	// Provider reads: the caller themselves, or a platform admin.
+	listProviderAccruals : (principal) -> (ProviderAccrualListResult) query;
+	listProviderPayments : (principal) -> (PaymentRecordListResult) query;
+
+	// Platform-admin operations reads: transfers whose outcome was never
+	// observed, and obligations that keep failing.
+	listSettlementAlerts : () -> (SettlementAlertListResult) query;
+	listUnobservedTransfers : () -> (PaymentIntentListResult) query;
+
+	// --- proxies ---
+	// Create a proxy out of the engine's billing account, or finish the one
+	// a call under the same proxy_id started: created by the cycles ledger
+	// from the account on the subnet setProxySubnet names, installed with the
+	// uploaded proxy wasm and told to relay for the canisters on the engine's
+	// subnet and to ask this canister for a top-up when low. The engine's
+	// owner, or a platform admin. A new proxy is refused unless the engine has
+	// its subnet, the canister bills the engine and it is serving, and the
+	// free cycles cover the proxy's 3T and the ledger's fee. This canister is
+	// the proxy's only controller.
+	createProxy : (CreateProxyArgs) -> (EngineProxyResult);
+	// Send what the proxy holds back to the billing account, delete it. The
+	// engine's owner, or a platform admin.
+	deleteProxy : (DeleteProxyArgs) -> (UnitResult);
+	// The engine's owner or admins, or a platform admin.
+	listProxies : (EngineId) -> (EngineProxyListResult) query;
+	// A top-up for the proxy calling: its top_up_amount out of the engine's
+	// billing account, while the engine serves, the proxy is below its
+	// low_threshold, its top-ups within the hour leave room in its allowance,
+	// and the engine's free cycles cover it. Only the proxy itself.
+	requestProxyTopUp : (ProxyTopUpArgs) -> (ProxyTopUpResult);
+	// The proxy wasm createProxy installs (gzipped or not), and its SHA-256.
+	// Upload: platform-admin only.
+	setProxyWasm : (blob) -> (UnitResult);
+	getProxyWasmHash : () -> (opt blob) query;
+	// The engine-operator wasm this canister installs on every #Active engine
+	// with no operator, and its SHA-256. The uploader becomes those
+	// operators' platform admin and second controller. Upload: platform-admin
+	// only.
+	setOperatorWasm : (blob) -> (UnitResult);
+	getOperatorWasmHash : () -> (opt blob) query;
+	// Who uploaded it: new operators' platform admin and second controller.
+	getOperatorWasmUploader : () -> (opt principal) query;
+	// Install the engine's operator, or finish an install a failure stopped:
+	// the NNS engine controller creates the canister on the engine's subnet,
+	// this canister installs the uploaded wasm, records it on the engine and
+	// makes it a subnet admin. Answers the operator's canister id. A
+	// one-minute pass does this for every engine due one. Platform admin, or
+	// this canister.
+	installEngineOperator : (EngineId) -> (PrincipalResult);
+	// The ordinary subnet createProxy creates new proxies on; null lets the CMC
+	// choose. Proxies already made stay where they are. Platform-admin only.
+	setProxySubnet : (opt principal) -> (UnitResult);
+	getProxySubnet : () -> (opt principal) query;
+	// The zone engine platform domains live under (e.g. opencloud.org);
+	// null reports no platform_domain. The backend keeps it in sync. An
+	// empty text is refused. Platform-admin only.
+	setPlatformBaseDomain : (opt text) -> (UnitResult);
+	getPlatformBaseDomain : () -> (opt text) query;
+	// Run the uploaded proxy wasm on an installed proxy in place (an upgrade:
+	// its canister, cycles and derived keys stay), installed again with its
+	// engine's subnet and funding; stopped for the install, started after.
+	// A proxy created but not known to be installed is refused. Platform-admin
+	// only.
+	upgradeProxy : (UpgradeProxyArgs) -> (EngineProxyResult);
+	// upgradeProxy on every installed proxy, and a row for every proxy with a
+	// canister: one created but not known to be installed is not upgraded but
+	// reported, for a repeat of createProxy or a deleteProxy. Platform-admin
+	// only.
+	upgradeProxies : () -> (ProxyUpgradeListResult);
+
+	// --- the cycles/USD rate ---
+	// One rate for every reader (the backend's prices, each payment
+	// processor's quotes and top-ups, the protocol dashboard's dollars), read
+	// off the exchange-rate canister (USDC in CXDR, 1 T = 1 XDR) once an hour
+	// and on every install and upgrade. A failed or implausible read (a dollar
+	// outside 0.4 to 1 XDR) records nothing: the last rate stays in force, and
+	// a reader judges its age by read_at.
+	// rate: the rate in force, the last one recorded; null until the first.
+	// Open to anyone.
+	rate : () -> (opt Rate) query;
+	// Every rate recorded, the newest first, a page at a time: each reading
+	// and each rate set, so the dollars any amount of cycles was worth at a
+	// past moment are reproduced from the rate recorded last before it. Open
+	// to anyone.
+	listRates : (ListRatesArgs) -> (RatesPage) query;
+	// Put a rate of the admin's own in force (source set), held to the same
+	// bounds: more than 0.4 T and less than 1 T a dollar. The hourly read
+	// records nothing while it holds, and drops a reading that comes back
+	// after it was set. Platform-admin only.
+	setRate : (SetRateArgs) -> (RateResult);
+	// Read the exchange-rate canister now and put its rate in force, ending a
+	// set rate: the hourly read records again from here. A failed read
+	// changes nothing, a set rate included. Platform-admin only.
+	clearRate : () -> (RateResult);
+	// The exchange-rate canister the rate is read off (mainnet's
+	// uf6dk-hyaaa-aaaaq-qaaaq-cai on prod, the mock on dev and the local
+	// stack), read at once when it changes; null stops the reads and leaves
+	// the last rate in force. Platform-admin only to set.
+	setExchangeRateCanister : (opt principal) -> (UnitResult);
+	getExchangeRateCanister : () -> (opt principal) query;
+
+	// For the IC monitoring stack, over the raw gateway (<id>.raw.icp0.io),
+	// uncertified: GET /metrics answers the canister's metrics in the
+	// Prometheus text format, and GET /logs[?time=<ns>] its last log lines as
+	// {"entries":[…]}, the oldest 500 stamped at or after time. Anything else
+	// is 404. No metric label names a principal or an engine; log lines can
+	// name subscription and canister ids, as the on-chain log does. Open to
+	// anyone.
+	http_request : (HttpRequest) -> (HttpResponse) query;
+};
+

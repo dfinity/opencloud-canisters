@@ -1,0 +1,1838 @@
+/// engine-operator — per-engine operator canister.
+///
+/// Lives on every engine alongside the engine's other canisters. Holds
+/// the engine's access-control state (a `principal -> role` members map
+/// + a role→permission mapping) and greets its caller.
+
+import Array "mo:core/Array";
+import Debug "mo:core/Debug";
+import Error "mo:core/Error";
+import Int "mo:core/Int";
+import InternetComputer "mo:core/InternetComputer";
+import List "mo:core/List";
+import Principal "mo:core/Principal";
+import Text "mo:core/Text";
+import Time "mo:core/Time";
+import Timer "mo:core/Timer";
+
+import CertTree "mo:ic-certification/CertTree";
+import HttpTypes "mo:http-types";
+
+import Prim "mo:⛔";
+
+import Acl "./Acl";
+import Acme "./Acme";
+import ApiDoc "./ApiDoc";
+import Actions "./Actions";
+import Caffeine "./Caffeine";
+import DnsApi "./DnsApi";
+import Domains "./Domains";
+import EngineCanister "./EngineCanister";
+import Governance "./Governance";
+import Http "./Http";
+import Management "./Management";
+import MemberReports "./MemberReports";
+import Nodes "./Nodes";
+import Protected "./Protected";
+import Proxy "./Proxy";
+import Registry "./Registry";
+import Types "./Types";
+
+// State is initialized by the enhanced-migration chain in
+// `src/migrations/` (see `icp.yaml`). Init args are sent on both
+// install and upgrade (mirroring engine-canister); the engine owner and
+// platform admin are seeded ONLY on the initial install — `seedMember`
+// no-ops once a principal has a role, so an upgrade can never override
+// them.
+//
+// Mutations to the ACL are intentionally NOT exposed yet (the
+// invariants — exactly one platform admin + engine owner — need a
+// design first); only seeding and reads exist for now.
+shared actor class EngineOperator(
+	_initArgs : ?Types.InitArgs
+) = self {
+
+	transient let acl = Acl.Api();
+	transient let acmeApi = Acme.Api();
+	transient let dnsApiApi = DnsApi.Api();
+	transient let domainsApi = Domains.Api();
+	transient let http = Http.Api();
+	transient let governance = Governance.Api();
+	transient let protectedApi = Protected.Api();
+	transient let nodesApi = Nodes.Api();
+
+	// Subnet-membership cache — the node ids of the engine's OWN subnet,
+	// refreshed on a timer from the NNS registry (see `refreshNodes` and
+	// the node timer at the end of the actor body). Purely transient: a
+	// cache of registry state, refetched after every upgrade, so there is
+	// nothing to persist. Carries freshness metadata (`lastSuccessAt` /
+	// `lastError`) so a stale / failing refetch is distinguishable from a
+	// healthy one.
+	transient let subnetNodes : Nodes.State = nodesApi.initState();
+
+	// Stable state — initial values from the migration chain. Permissions
+	// are intentionally NOT persisted: they are derived from the static
+	// `Acl.permissionsFor` table, so `OpsPermission` can grow without a
+	// stable-memory incompatibility. The `Drop permissions` migration
+	// removes the legacy stored map.
+	let members : Acl.Members;
+	var caffeineSettings : Caffeine.Settings;
+
+	// Custom domains — the FQDNs the engine claims, added by the
+	// `AddCustomDomains` migration. Served at `/.well-known/ic-domains`
+	// via `http_request` (see `Http.mo`).
+	let domains : Domains.Domains;
+
+	// Protected canisters — the set of canister ids whose sole controller
+	// is this operator (see `Protected.mo`). Minted empty by the
+	// `AddProtectedCanisters` migration; a plain `Set<Principal>` carried
+	// across upgrades by enhanced orthogonal persistence (nothing to
+	// (de)serialize, unlike governance).
+	let protectedCanisters : Protected.Protected;
+
+	// All-in-one node config — what a node needs to run its `ic-gateway` and
+	// terminate TLS for the engine. Added by the `AddNodeConfig` migration.
+	//
+	// `baseDomains` are the zones the engine SERVES, distinct from `domains`
+	// above (FQDNs a tenant points AT the engine, served certified at
+	// `/.well-known/ic-domains`) — nothing here is part of that asset.
+	let baseDomains : Domains.Domains;
+	var dnsApi : ?DnsApi.Config;
+	var acmeAccount : ?Acme.Account;
+
+	// The engine-canister (engine management canister), from the
+	// `AddEngineCanister` migration. NOT an ACL member: trusted for exactly
+	// one read — `getHttpGatewayConfig` — so it can serve the base domains
+	// and DNS API key to the DNS load balancer, which knows an engine only by
+	// its subnet id. Seeded from `InitArgs` on install; `setEngineCanister`
+	// backfills operators installed before this field existed.
+	var engineCanister : ?Principal;
+
+	// The engine this operator serves, as the engine canister names it, from
+	// the `AddEngineId` migration: `reportMembers` takes it. Seeded from
+	// `InitArgs.engine_id`; an operator whose install did not say asks the
+	// engine canister by its subnet (`resolveEngineId`) and keeps the answer.
+	var engineId : ?Text;
+
+	// How the member reports to the engine canister go (see
+	// `MemberReports.mo`).
+	transient let memberReports = MemberReports.initState();
+
+	// HTTP asset-certification tree. Transient — a pure derivation of
+	// `domains` (and `selfId`, `baseDomains`), so persisting it would waste stable
+	// memory. Rebuilt from `domains` on every install/upgrade (see the
+	// actor body).
+	transient let certStore : CertTree.Store = CertTree.newStore();
+	transient let ct = CertTree.Ops(certStore);
+
+	// This operator's own canister id — the one canister the
+	// `/.well-known/ic-architecture` manifest declares (see `Http.mo`).
+	transient let selfId : Principal = Principal.fromActor(self);
+
+	// --- governance state ------------------------------------------------
+	//
+	// Frozen stored form of the proposal store (see the `AddGovernance`
+	// migration and `Governance.mo`); rebuilt into the heap `govState`
+	// below and re-serialized in `preupgrade`.
+	var storedProposals : [Governance.StoredProposal];
+	var storedPolicyOverrides : [(Text, Governance.StoredPolicy)];
+	var nextProposalId : Nat;
+
+	// Runtime (heap) governance store — rebuilt from the stored form on
+	// every install/upgrade.
+	transient let govState : Governance.State = governance.fromStored(
+		storedProposals,
+		storedPolicyOverrides,
+		nextProposalId
+	);
+
+	// Install-only seeding. `seedMember` sets a principal's role only
+	// when it has none, so this is a no-op on every upgrade.
+	switch (_initArgs) {
+		case (?args) {
+			// Seed singleton roles only if they are not already present.
+			if (acl.principalWithRole(members, #EngineOwner) == null) {
+				switch (args.engine_owner) {
+					case (?p) ignore acl.seedMember(members, p, #EngineOwner);
+					case null ();
+				};
+			};
+			if (acl.principalWithRole(members, #PlatformAdmin) == null) {
+				switch (args.platform_admin) {
+					case (?p) ignore acl.seedMember(members, p, #PlatformAdmin);
+					case null ();
+				};
+			};
+			// Unlike the singleton roles this IS re-applied on upgrade, so a
+			// redeploy can correct a wrong or missing value. A `null` leaves
+			// whatever is stored, so an upgrade that omits it is a no-op
+			// rather than a wipe.
+			switch (args.engine_canister) {
+				case (?p) engineCanister := ?p;
+				case null ();
+			};
+			switch (args.engine_id) {
+				case (?id) if (id != "") engineId := ?id;
+				case null ();
+			};
+		};
+		case null ();
+	};
+
+	/// Whether the engine runs all-in-one nodes, which serve
+	/// `<canister-id>.<domain>` themselves. The backend writes base domains
+	/// for those engines only.
+	func allInOne() : Bool = domainsApi.list(baseDomains).size() > 0;
+
+	// (Re)publish the certified `/.well-known/` asset hashes (see
+	// `Http.mo`) on every install AND upgrade — certified data is not preserved across upgrades, so the
+	// tree's root hash must be re-set here or the first post-upgrade
+	// `http_request` would serve an unverifiable response.
+	http.setCertifiedDomainData(ct, domainsApi.list(domains), selfId, allInOne());
+
+	/// Serialize the heap governance store into the frozen stored fields
+	/// before an upgrade. Total and trap-free (plain data restructuring, no
+	/// `await`s) — a trapping `preupgrade` would brick upgrades. The runtime
+	/// store is rebuilt from these fields post-upgrade (see `govState`).
+	system func preupgrade() {
+		storedProposals := governance.toStoredProposals(govState);
+		storedPolicyOverrides := governance.toStoredPolicyOverrides(govState);
+		nextProposalId := govState.nextProposalId;
+	};
+
+	// The public methods below carry their non-empty argument and their
+	// non-empty success payload in dedicated `opt`-field records, so the
+	// candid interface stays non-breaking as the API evolves (see the
+	// wrapper convention in `Types.mo`). Three intentional exceptions:
+	// `setCaffeineEnabled` returns the extensible `Result` variant
+	// (`UnitResult`), `create_canister` keeps the fixed
+	// cycles-ledger-compatible shape, and `proxy` the proxy canister's.
+
+	// Map an `Acl.ManageResult` onto the public `Result<()>`.
+	func manageToResult(r : Acl.ManageResult) : Types.Result<()> {
+		switch (r) {
+			case (#Ok) #ok(());
+			case (#Unauthorized) #err(#Unauthorized);
+			// The owner / platform-admin singletons are immutable through this
+			// API. Surface it as a distinct #BadRequest (not #Unauthorized) so a
+			// privileged caller can tell "you may not do this" apart from "you
+			// tried to add/remove a singleton role".
+			case (#ImmutableRole) #err(#BadRequest("owner and platform admin roles cannot be added or removed"));
+			case (#CapExceeded) #err(#BadRequest("role member limit reached"));
+			case (#AlreadyMember) #err(#BadRequest("principal already has a role"));
+			case (#NoSuchMember) #err(#NotFound);
+		};
+	};
+
+	// --- agent discovery ---
+
+	/// The agent-facing API guide (service-discoverability layer 3):
+	/// the semantics the candid types cannot express, as markdown.
+	/// Public on purpose — an agent reads it before it can prove a role.
+	public query func getApiDoc() : async Text {
+		ApiDoc.text(allInOne());
+	};
+
+	// --- greet ---
+
+	/// Greet the caller by their principal.
+	public shared query ({ caller }) func greet() : async Types.GreetResult {
+		{ greeting = ?("Hello, " # Principal.toText(caller) # "!") };
+	};
+
+	// --- role reads ---
+
+	/// The role held by the given principal, if any. A `null`
+	/// `principal_id` yields `{ role = null }`.
+	public query func getRole(args : Types.GetRoleArgs) : async Types.RoleResult {
+		switch (args.principal_id) {
+			case (?p) { { role = acl.roleOf(members, p) } };
+			case null { { role = null } };
+		};
+	};
+
+	/// The caller's role, if any.
+	public shared query ({ caller }) func myRole() : async Types.RoleResult {
+		{ role = acl.roleOf(members, caller) };
+	};
+
+	// --- user management ---
+	//
+	// Grant / revoke a member's role, gated by the role hierarchy (see
+	// `Acl.canManage`) with per-role caps. The owner / platform-admin
+	// singletons cannot be added or removed here.
+
+	/// The `principal -> role` map of every member. Restricted to engine
+	/// members (any role, including the platform admin / engine owner); a
+	/// non-member gets `#err(#Unauthorized)`.
+	public shared query ({ caller }) func listMembers() : async Types.Result<Types.ListMembersResult> {
+		if (not acl.isMember(members, caller)) {
+			return #err(#Unauthorized);
+		};
+		#ok({ members = ?acl.members(members) });
+	};
+
+	/// Grant `role` to `principal_id`. A `null` `principal_id`/`role` is a
+	/// `#BadRequest`.
+	///
+	/// GOVERNANCE: `add_member` is a governed action, so an
+	/// `#EngineAdmin` caller must go through `submitProposal` — the direct
+	/// path rejects them. Super users (`#EngineOwner` / `#PlatformAdmin`)
+	/// keep the direct bypass.
+	public shared ({ caller }) func addMember(args : Types.AddMemberArgs) : async Types.Result<()> {
+		switch (requireDirectAccess(caller, Actions.KIND_ADD_MEMBER)) {
+			case (?err) return err;
+			case null ();
+		};
+		switch (args.principal_id, args.role) {
+			case (?target, ?role) afterRosterChange<system>(manageToResult(acl.addMember(members, caller, target, role)));
+			case (null, _) #err(#BadRequest("principal_id is required"));
+			case (_, null) #err(#BadRequest("role is required"));
+		};
+	};
+
+	/// Revoke `principal_id`'s role. A `null` `principal_id` is a
+	/// `#BadRequest`.
+	///
+	/// GOVERNANCE: `remove_member` is governed — an
+	/// `#EngineAdmin` caller must use `submitProposal`. Super users keep the
+	/// direct bypass.
+	public shared ({ caller }) func removeMember(args : Types.RemoveMemberArgs) : async Types.Result<()> {
+		switch (requireDirectAccess(caller, Actions.KIND_REMOVE_MEMBER)) {
+			case (?err) return err;
+			case null ();
+		};
+		switch (args.principal_id) {
+			case (?target) afterRosterChange<system>(manageToResult(acl.removeMember(members, caller, target)));
+			case null #err(#BadRequest("principal_id is required"));
+		};
+	};
+
+	public query func getEngineOwner() : async Types.GetEngineOwnerResult {
+		{ engine_owner = acl.principalWithRole(members, #EngineOwner) };
+	};
+
+	public query func getPlatformAdmin() : async Types.GetPlatformAdminResult {
+		{ platform_admin = acl.principalWithRole(members, #PlatformAdmin) };
+	};
+
+	// --- permission reads ---
+
+	/// Permissions granted to `role`. A `null` `role` yields an empty
+	/// permission list.
+	public query func getPermissions(args : Types.GetPermissionsArgs) : async Types.GetPermissionsResult {
+		switch (args.role) {
+			case (?role) { { permissions = ?acl.permissionsFor(role) } };
+			case null { { permissions = ?[] } };
+		};
+	};
+
+	/// Whether the caller's role grants `perm`. A `null` `permission`
+	/// yields `{ has_permission = ?false }`.
+	public shared query ({ caller }) func hasPermission(args : Types.HasPermissionArgs) : async Types.HasPermissionResult {
+		switch (args.permission) {
+			case (?perm) { { has_permission = ?acl.hasPermission(members, caller, perm) } };
+			case null { { has_permission = ?false } };
+		};
+	};
+
+	// --- caffeine integration -------------------------------------------
+	//
+	// Drop-in replacement for the cycles-ledger `create_canister` on a
+	// Free-schedule CloudEngine subnet. Mirrors the
+	// caffeine-integration-canister. Authorization checks the Caffeine
+	// allow-list first (gated on the integration being enabled), then
+	// falls back to an engine member whose role grants the
+	// `#CreateCanister` permission (engine owner / engine admin — see the
+	// ACL above).
+
+	/// The current Caffeine settings.
+	public query func getCaffeineSettings() : async Caffeine.GetSettingsResult {
+		{ settings = ?caffeineSettings };
+	};
+
+	/// Enable / disable the Caffeine integration on this engine.
+	/// Platform admin or engine owner only. A `null` `enabled` is a
+	/// bad request.
+	public shared ({ caller }) func setCaffeineEnabled(args : Types.SetCaffeineEnabledArgs) : async Types.Result<()> {
+		if (not acl.isPlatformAdminOrEngineOwner(members, caller)) {
+			return #err(#Unauthorized);
+		};
+		switch (args.enabled) {
+			case (?enabled) {
+				caffeineSettings := Caffeine.withEnabled(caffeineSettings, enabled);
+				#ok(());
+			};
+			case null #err(#BadRequest("enabled is required"));
+		};
+	};
+
+	public shared ({ caller }) func create_canister(
+		args : Caffeine.CreateCanisterArgs
+	) : async Caffeine.CreateCanisterResult {
+		// Authorize the Caffeine allow-list first (gated on the feature
+		// flag), then fall back to the `#CreateCanister` permission.
+		if (Caffeine.isAuthorized(caller) and not Caffeine.isEnabled(caffeineSettings)) {
+			return #Err(#TemporarilyUnavailable);
+		} else if (not Caffeine.isAuthorized(caller) and not acl.hasPermission(members, caller, #CreateCanister)) {
+			return #Err(#GenericError({ error_code = 401; message = "Caller " # Principal.toText(caller) # " is not authorized" }));
+		};
+
+		// Ignored cycles-ledger-only fields:
+		//   args.amount          — no creation fee on Free schedule.
+		//   args.from_subaccount — no balances.
+		//   args.created_at_time — no dedup log.
+		//   args.creation_args.subnet_selection — same-subnet only.
+		let userSettings = switch (args.creation_args) {
+			case (?c) switch (c.settings) {
+				case (?s) s;
+				case null Caffeine.defaultSettings();
+			};
+			case null Caffeine.defaultSettings();
+		};
+		let settings = Caffeine.toMgmtSettings(userSettings, caller);
+
+		try {
+			let reply = await Caffeine.management.create_canister({ settings = ?settings });
+			#Ok({ block_id = 0; canister_id = reply.canister_id });
+		} catch (e) {
+			#Err(#FailedToCreate({ fee_block = null; refund_block = null; error = Error.message(e) }));
+		};
+	};
+
+	// --- management-canister proxy --------------------------------------
+	//
+	// How an ICP MCP agent creates and installs canisters; also icp-cli's
+	// `--proxy` interface (see `Proxy.mo`). Needs `#CreateCanister`;
+	// Caffeine's allow-list does not apply. The management canister checks
+	// the operator, so the operator checks the caller: a relayed call acts
+	// only on canisters that list the caller as a controller, and never on
+	// the operator itself or a protected canister.
+
+	// Relayed calls in flight per canister (see `Proxy.Locks`). Transient: a
+	// canister is stopped, so idle, before it upgrades.
+	transient let proxyLocks = Proxy.Locks();
+
+	/// Why the proxy refuses to touch one of `targets`, if it does.
+	func proxyRefusal(targets : [Principal]) : ?Text {
+		for (t in targets.vals()) {
+			if (Principal.equal(t, Principal.fromActor(self))) {
+				return ?"refusing to act on the operator's own canister";
+			};
+			if (protectedApi.contains(protectedCanisters, t)) {
+				return ?("canister is protected — change it with a proposal: " # Principal.toText(t));
+			};
+		};
+		null;
+	};
+
+	/// Relay a management-canister call. `create_canister` makes the caller
+	/// a controller, and the operator only when the caller lists it; the
+	/// other `Proxy.RELAYED_METHODS` and `install_chunked_code` go through
+	/// unchanged. `cycles` is ignored.
+	public shared ({ caller }) func proxy(args : Proxy.ProxyArgs) : async Proxy.ProxyResult {
+		if (not acl.hasPermission(members, caller, #CreateCanister)) return #Err(#UnauthorizedUser);
+		let managementId = Principal.fromActor(Proxy.management);
+		if (not Principal.equal(args.canister_id, managementId)) {
+			return #Err(#CallFailed({ reason = "the operator relays only management-canister calls" }));
+		};
+
+		if (args.method == "create_canister") {
+			let createArgs = switch (from_candid (args.args) : ?Proxy.CreateCanisterArgs) {
+				case (?a) a;
+				case null return #Err(#CallFailed({ reason = "cannot decode the create_canister args" }));
+			};
+			// Never the operator unasked: as a controller it would expose the
+			// canister to `deleteCanisters` and `canisterStatus`, which do not
+			// check who controls it. Without it `proxy` cannot reach the
+			// canister again, so a caller who wants that lists the operator.
+			let settings = Proxy.withControllers(createArgs.settings, [caller]);
+			try {
+				let reply = await Proxy.management.create_canister({
+					settings = ?settings;
+					sender_canister_version = null;
+				});
+				return #Ok({ result = to_candid (reply) });
+			} catch (e) {
+				return #Err(#CallFailed({ reason = Error.message(e) }));
+			};
+		};
+
+		let targets = switch (Proxy.targets(args.method, args.args)) {
+			case (#ok(ts)) ts;
+			case (#err(reason)) return #Err(#CallFailed({ reason }));
+		};
+		switch (proxyRefusal(targets)) {
+			case (?reason) return #Err(#CallFailed({ reason }));
+			case null ();
+		};
+		switch (proxyLocks.hold(targets, Proxy.changesControllers(args.method))) {
+			case (?busy) return #Err(#CallFailed({ reason = "another proxy call on " # Principal.toText(busy) # " is in flight; retry once it completes" }));
+			case null ();
+		};
+		try { await* relayHeld(caller, args, targets, managementId) } finally {
+			proxyLocks.release(targets);
+		};
+	};
+
+	/// The rest of a relayed call, its `targets` held: check the caller
+	/// controls each, then relay.
+	func relayHeld(caller : Principal, args : Proxy.ProxyArgs, targets : [Principal], managementId : Principal) : async* Proxy.ProxyResult {
+		for (t in targets.vals()) {
+			let controllers = switch (await Management.controllersOf(t)) {
+				case (#ok(cs)) cs;
+				case (#err(#Internal(m))) return #Err(#CallFailed({ reason = m }));
+				case (#err(_)) return #Err(#CallFailed({ reason = "cannot read the controllers of " # Principal.toText(t) }));
+			};
+			if (not contains(controllers, caller)) {
+				return #Err(#CallFailed({ reason = "caller is not a controller of " # Principal.toText(t) }));
+			};
+		};
+		// The awaits above let the member list and the protected set change.
+		if (not acl.hasPermission(members, caller, #CreateCanister)) return #Err(#UnauthorizedUser);
+		switch (proxyRefusal(targets)) {
+			case (?reason) return #Err(#CallFailed({ reason }));
+			case null ();
+		};
+		try {
+			#Ok({ result = await InternetComputer.call(managementId, args.method, args.args) });
+		} catch (e) {
+			#Err(#CallFailed({ reason = Error.message(e) }));
+		};
+	};
+
+	// --- custom domains -------------------------------------------------
+	//
+	// Served by `http_request` at `/.well-known/ic-domains` (see
+	// `Http.mo`). Mutations re-certify the asset so the response stays
+	// verifiable at the boundary node. Platform admin / engine owner
+	// only; adds and removes are idempotent.
+
+	/// Add a custom domain the engine claims. Idempotent.
+	public shared ({ caller }) func addDomain(args : Types.DomainArgs) : async Types.Result<()> {
+		if (not acl.isPlatformAdminOrEngineOwner(members, caller)) {
+			return #err(#Unauthorized);
+		};
+		switch (args.domain) {
+			case (?domain) {
+				if (domain == "") return #err(#BadRequest("domain must not be empty"));
+				ignore domainsApi.add(domains, domain);
+				http.setCertifiedDomainData(ct, domainsApi.list(domains), selfId, allInOne());
+				#ok(());
+			};
+			case null #err(#BadRequest("domain is required"));
+		};
+	};
+
+	/// Remove a custom domain the engine claims. Idempotent.
+	public shared ({ caller }) func removeDomain(args : Types.DomainArgs) : async Types.Result<()> {
+		if (not acl.isPlatformAdminOrEngineOwner(members, caller)) {
+			return #err(#Unauthorized);
+		};
+		switch (args.domain) {
+			case (?domain) {
+				if (domain == "") return #err(#BadRequest("domain must not be empty"));
+				ignore domainsApi.remove(domains, domain);
+				http.setCertifiedDomainData(ct, domainsApi.list(domains), selfId, allInOne());
+				#ok(());
+			};
+			case null #err(#BadRequest("domain is required"));
+		};
+	};
+
+	/// The engine's claimed custom domains.
+	public query func listDomains() : async Types.ListDomainsResult {
+		{ domains = ?domainsApi.list(domains) };
+	};
+
+	// --- all-in-one node config ------------------------------------------
+	//
+	// What an all-in-one node needs to run its `ic-gateway` and terminate TLS
+	// for the engine: the base domains it serves, a DNS provider API (used
+	// for the ACME dns-01 challenge), and an ACME account.
+	//
+	// Writes are platform-admin-or-engine-owner throughout. Reads are split
+	// by FIELD, not just by method:
+	//   * any ACL member, and the engine's own nodes — base domains, the DNS
+	//     API URLs, and the ACME `id` + `directory`;
+	//   * the engine's own nodes ONLY — the DNS API key and `key_pkcs8`,
+	//     via the two `getHttpGateway*` endpoints.
+	// So an ACL member — even the engine owner — can see WHICH provider and
+	// account are configured but never the credentials. Those are written
+	// blind and read only by the machines that use them.
+	//
+	// All reads are queries: a node gets a cheap, non-replicated read.
+	// (Motoko also emits an update entry point for a query function, so an
+	// inter-canister caller could reach these later if a proxy is added.)
+
+	/// Add a base domain — a zone the engine serves. Idempotent.
+	public shared ({ caller }) func addBaseDomain(args : Types.BaseDomainArgs) : async Types.Result<()> {
+		if (not acl.isPlatformAdminOrEngineOwner(members, caller)) {
+			return #err(#Unauthorized);
+		};
+		switch (args.domain) {
+			case (?domain) {
+				if (domain == "") return #err(#BadRequest("domain must not be empty"));
+				ignore domainsApi.add(baseDomains, domain);
+				// The manifest's app URLs depend on `allInOne()`.
+				http.setCertifiedDomainData(ct, domainsApi.list(domains), selfId, allInOne());
+				#ok(());
+			};
+			case null #err(#BadRequest("domain is required"));
+		};
+	};
+
+	/// Remove a base domain. Idempotent.
+	public shared ({ caller }) func removeBaseDomain(args : Types.BaseDomainArgs) : async Types.Result<()> {
+		if (not acl.isPlatformAdminOrEngineOwner(members, caller)) {
+			return #err(#Unauthorized);
+		};
+		switch (args.domain) {
+			case (?domain) {
+				if (domain == "") return #err(#BadRequest("domain must not be empty"));
+				ignore domainsApi.remove(baseDomains, domain);
+				http.setCertifiedDomainData(ct, domainsApi.list(domains), selfId, allInOne());
+				#ok(());
+			};
+			case null #err(#BadRequest("domain is required"));
+		};
+	};
+
+	/// The zones the engine serves. Readable by any ACL member and by the
+	/// engine's own nodes.
+	public shared query ({ caller }) func listBaseDomains() : async Types.Result<Types.ListBaseDomainsResult> {
+		if (not isMemberOrNode(caller)) return #err(#Unauthorized);
+		#ok({ base_domains = ?domainsApi.list(baseDomains) });
+	};
+
+	/// Set the DNS provider endpoints and API key. One key, many endpoints:
+	/// the credential authenticates against the DNS *service*, so an engine
+	/// holds one secret and a list of addresses that accept it.
+	///
+	/// `urls` REPLACES the stored list — it is the whole desired set, not an
+	/// addition.
+	///
+	/// **Omitting `key` keeps the existing one**, and generates one only when
+	/// there is none yet — 20 characters from `raw_rand` (see
+	/// `DnsApi.keyFromEntropy`). That split is what makes the endpoint list
+	/// editable: re-pointing an engine at new addresses must not rotate the
+	/// secret out from under a node midway through a renewal. First write
+	/// mints, later writes carry it forward. Pass an explicit `key` to adopt
+	/// a credential issued elsewhere, or to rotate on purpose. An explicitly
+	/// EMPTY key is still a bad request — that is a mistake, not a request to
+	/// generate.
+	///
+	/// Note a generated key is not returned: the caller here is an admin or
+	/// owner, and neither may read the key (only the engine's own nodes may).
+	/// Generating is therefore write-only by design — the point is that no
+	/// human ever needs to see it.
+	public shared ({ caller }) func setDnsApi(args : Types.SetDnsApiArgs) : async Types.Result<()> {
+		if (not acl.isPlatformAdminOrEngineOwner(members, caller)) {
+			return #err(#Unauthorized);
+		};
+		let urls = switch (args.urls) {
+			case null return #err(#BadRequest("urls is required"));
+			case (?urls) urls;
+		};
+		// The ACL check above is before the `await` below, so an unauthorized
+		// caller never reaches the entropy call. Two concurrent setters can
+		// interleave across it; the later write simply wins, which is the
+		// same outcome as two sequential calls.
+		let key = switch (args.key, dnsApiApi.key(dnsApi)) {
+			case (?key, _) key;
+			case (null, ?existing) existing;
+			case (null, null) switch (await Management.rawRand()) {
+				case (#err e) return #err(e);
+				case (#ok entropy) switch (dnsApiApi.keyFromEntropy(entropy)) {
+					case (#err msg) return #err(#Internal("could not generate an API key: " # msg));
+					case (#ok generated) generated;
+				};
+			};
+		};
+		switch (dnsApiApi.make(urls, key)) {
+			case (#err msg) #err(#BadRequest(msg));
+			case (#ok config) { dnsApi := ?config; #ok(()) };
+		};
+	};
+
+	/// The DNS provider endpoints — no credential. Readable by any ACL member
+	/// and by the engine's own nodes; the key is not.
+	public shared query ({ caller }) func getDnsApiUrls() : async Types.Result<Types.GetDnsApiUrlsResult> {
+		if (not isMemberOrNode(caller)) return #err(#Unauthorized);
+		#ok({ urls = dnsApiApi.urls(dnsApi) });
+	};
+
+	/// Set the ACME account the engine's nodes renew certificates with. All
+	/// three fields are required — see `Acme.mo` on why `directory` is not
+	/// optional here.
+	public shared ({ caller }) func setAcmeAccount(args : Types.SetAcmeAccountArgs) : async Types.Result<()> {
+		if (not acl.isPlatformAdminOrEngineOwner(members, caller)) {
+			return #err(#Unauthorized);
+		};
+		switch (args.id, args.key_pkcs8, args.directory) {
+			case (?id, ?keyPkcs8, ?directory) {
+				switch (acmeApi.make(id, keyPkcs8, directory)) {
+					case (#err msg) #err(#BadRequest(msg));
+					case (#ok account) { acmeAccount := ?account; #ok(()) };
+				};
+			};
+			case (null, _, _) #err(#BadRequest("id is required"));
+			case (_, null, _) #err(#BadRequest("key_pkcs8 is required"));
+			case (_, _, null) #err(#BadRequest("directory is required"));
+		};
+	};
+
+	/// The non-secret half of the ACME account. Readable by any ACL member
+	/// and by the engine's own nodes; carries no key material.
+	public shared query ({ caller }) func getAcmeAccountInfo() : async Types.Result<Types.GetAcmeAccountInfoResult> {
+		if (not isMemberOrNode(caller)) return #err(#Unauthorized);
+		switch (acmeAccount) {
+			case null #ok({ id = null; directory = null });
+			case (?account) #ok({ id = ?account.id; directory = ?account.directory });
+		};
+	};
+
+	/// Everything the node's `ic-gateway` needs to serve the engine's DNS in
+	/// one call: the base domains, the DNS provider URLs and their API key.
+	///
+	/// Readable by the engine's own nodes and by the **engine-canister**,
+	/// which proxies the base domains + key onward to the DNS load balancer.
+	/// Still NOT readable by ACL members — this carries the credential.
+	public shared query ({ caller }) func getHttpGatewayConfig() : async Types.Result<Types.GetHttpGatewayConfigResult> {
+		if (not (nodesApi.isNode(subnetNodes, caller) or isEngineCanister(caller))) {
+			return #err(#Unauthorized);
+		};
+		#ok({
+			base_domains = ?domainsApi.list(baseDomains);
+			dns_api_urls = dnsApiApi.urls(dnsApi);
+			dns_api_key = dnsApiApi.key(dnsApi);
+		});
+	};
+
+	/// NODE ONLY. The full ACME account, `key_pkcs8` included, so the node's
+	/// `ic-gateway` can build an `instant_acme::AccountCredentials` from it
+	/// directly.
+	public shared query ({ caller }) func getHttpGatewayAcmeCredentials() : async Types.Result<Types.GetHttpGatewayAcmeCredentialsResult> {
+		if (not nodesApi.isNode(subnetNodes, caller)) return #err(#Unauthorized);
+		switch (acmeAccount) {
+			case null #ok({ id = null; key_pkcs8 = null; directory = null });
+			case (?account) #ok({
+				id = ?account.id;
+				key_pkcs8 = ?account.key_pkcs8;
+				directory = ?account.directory;
+			});
+		};
+	};
+
+	/// Whether `caller` may see the non-secret node config: any ACL member,
+	/// or one of the engine's own subnet nodes.
+	func isMemberOrNode(caller : Principal) : Bool {
+		acl.isMember(members, caller) or nodesApi.isNode(subnetNodes, caller);
+	};
+
+	/// Whether `caller` is the recorded engine-canister — the one non-ACL,
+	/// non-node principal trusted to read `getHttpGatewayConfig`, so it can
+	/// proxy the base domains + DNS API key to the DNS load balancer.
+	/// `false` until `engineCanister` is recorded, so the trust edge is
+	/// closed by default.
+	func isEngineCanister(caller : Principal) : Bool {
+		switch (engineCanister) {
+			case null false;
+			case (?id) id == caller;
+		};
+	};
+
+	/// Record the engine-canister principal. Platform admin only (the
+	/// backend is one). Exists to backfill operators installed before
+	/// `InitArgs.engine_canister` — a fresh install seeds it from init args.
+	/// Idempotent: it overwrites.
+	public shared ({ caller }) func setEngineCanister(args : Types.SetEngineCanisterArgs) : async Types.Result<()> {
+		// Platform admin ONLY, not the engine owner: this is a platform-level
+		// trust edge, and an owner pointing it at a principal of their
+		// choosing would hand that principal their DNS API key.
+		if (not acl.isPlatformAdmin(members, caller)) {
+			return #err(#Unauthorized);
+		};
+		switch (args.engine_canister) {
+			case (?p) {
+				engineCanister := ?p;
+				// A backfilled operator reports now, not at the next hour.
+				armMembersReport<system>();
+				#ok(());
+			};
+			case null #err(#BadRequest("engine_canister is required"));
+		};
+	};
+
+	/// The recorded engine-canister principal, the engine the members are
+	/// reported under and how the last report went. ACL members only — none
+	/// of it is secret, but there is no reason to publish the trust edge.
+	public shared query ({ caller }) func getEngineCanister() : async Types.Result<Types.GetEngineCanisterResult> {
+		if (not acl.isMember(members, caller)) return #err(#Unauthorized);
+		#ok({
+			engine_canister = engineCanister;
+			engine_id = engineId;
+			members_reported_at = memberReports.reportedAt;
+			members_report_error = memberReports.lastError;
+		});
+	};
+
+	// --- member reports -------------------------------------------------
+	//
+	// The whole member list goes to the engine canister's `reportMembers`
+	// after every roster change, once after every install or upgrade, and
+	// hourly (see `MemberReports.mo`). Calls are bounded-wait and carry no
+	// cycles: the engine canister is off this CloudEngine subnet.
+
+	/// Arm a member report when `result` is a roster change that went
+	/// through, and hand `result` back.
+	func afterRosterChange<system>(result : Types.Result<()>) : Types.Result<()> {
+		switch (result) {
+			case (#ok(())) armMembersReport<system>();
+			case (#err(_)) ();
+		};
+		result;
+	};
+
+	/// Report the members in a timer of its own, so the call that arms it
+	/// stands whatever becomes of the report.
+	func armMembersReport<system>() {
+		if (MemberReports.arm(memberReports)) {
+			ignore Timer.setTimer<system>(
+				#nanoseconds(0),
+				func() : async () {
+					MemberReports.start(memberReports);
+					await reportMembers();
+				}
+			);
+		};
+	};
+
+	/// Send the whole member list to the engine canister. Never traps on a
+	/// failure: it records why, and the hourly report tries again.
+	func reportMembers() : async () {
+		let canisterId = switch (engineCanister) {
+			case (?id) id;
+			case null return reportFailed("no engine canister recorded (setEngineCanister)");
+		};
+		let id = switch (engineId) {
+			case (?id) id;
+			case null switch (await* resolveEngineId(canisterId)) {
+				case (#ok(id)) id;
+				case (#err(reason)) return reportFailed(reason);
+			};
+		};
+		// Read after any await above, so a report carries the roster as it is
+		// when sent: of two reports, the later one sent is the newer roster.
+		let report = {
+			engine_id = id;
+			members = MemberReports.principals(acl.members(members));
+		};
+		try {
+			switch (await (with timeout = EngineCanister.CALL_TIMEOUT_SECONDS) EngineCanister.at(canisterId).reportMembers(report)) {
+				case (#ok) MemberReports.succeeded(memberReports, Time.now());
+				case (#err(e)) reportFailed("the engine canister refused the report for engine " # id # ": " # EngineCanister.errorText(e));
+			};
+		} catch (e) {
+			reportFailed("the engine canister did not take the report: " # Error.message(e));
+		};
+	};
+
+	/// Learn the engine from the engine canister, for an operator whose
+	/// install did not name it: the engine on this operator's subnet, kept
+	/// only if it records this canister as its operator. The engine canister
+	/// answers its engine's subnet admins, which an operator it installed is.
+	func resolveEngineId(canisterId : Principal) : async* { #ok : Text; #err : Text } {
+		let subnetId = Prim.canisterSubnet();
+		try {
+			let answer = await (with timeout = EngineCanister.CALL_TIMEOUT_SECONDS) EngineCanister.at(canisterId).getEngineBySubnet(subnetId);
+			switch (EngineCanister.engineIdOf(answer, subnetId, selfId)) {
+				case (#ok(id)) { engineId := ?id; #ok(id) };
+				case (#err(reason)) #err(reason);
+			};
+		} catch (e) {
+			#err("the engine canister did not name this subnet's engine: " # Error.message(e));
+		};
+	};
+
+	func reportFailed(reason : Text) {
+		MemberReports.failed(memberReports, reason);
+		Debug.print("member report: " # reason);
+	};
+
+	// --- fleet inspection -----------------------------------------------
+	//
+	// Read-only views of the engine's subnet for its members. `composite
+	// query` methods: the management canister now exports these read
+	// endpoints as query methods reachable from a composite query, so the
+	// operator forwards them without the round-trip cost of an update.
+
+	/// The node ids that make up the engine's own subnet, as last tracked
+	/// from the NNS registry (see `refreshNodes` / the node timer).
+	///
+	/// PUBLIC and unauthenticated: subnet membership is public registry
+	/// data, so anyone may read it. A `query` (no downstream call — it
+	/// serves the timer-maintained cache), and it never errors: freshness
+	/// is surfaced via `last_success_at` / `last_error` rather than as a
+	/// failure. Before the first successful refetch `node_ids` is `[]`.
+	public query func getNodes() : async Types.GetNodesResult {
+		nodesView();
+	};
+
+	/// The current node state as the shared `GetNodesResult`, shared by
+	/// `getNodes` and `refreshSubnetNodes`.
+	func nodesView() : Types.GetNodesResult {
+		{
+			subnet_id = subnetNodes.subnetId;
+			node_ids = ?nodesApi.nodes(subnetNodes);
+			last_success_at = subnetNodes.lastSuccessAt;
+			last_error = subnetNodes.lastError;
+		};
+	};
+
+	/// Refresh the subnet node set on demand (instead of waiting for the
+	/// timer), returning the freshly-fetched, cached state. Requires the
+	/// `#RefreshSubnetNodes` permission (engine owner / platform admin /
+	/// engine admin).
+	public shared ({ caller }) func refreshSubnetNodes() : async Types.Result<Types.GetNodesResult> {
+		if (not acl.hasPermission(members, caller, #RefreshSubnetNodes)) {
+			return #err(#Unauthorized);
+		};
+		await refreshNodes();
+		#ok(nodesView());
+	};
+
+	/// List the canister-id ranges hosted on the engine's subnet. Any engine
+	/// member may call it; a non-member gets `#err(#Unauthorized)`.
+	public shared composite query ({ caller }) func list_canisters() : async Types.Result<Types.ListCanistersResult> {
+		if (not acl.isMember(members, caller)) {
+			return #err(#Unauthorized);
+		};
+		// Catch a management-canister reject (e.g. a transient failure) so it
+		// surfaces as `#err(#Internal)` instead of trapping the whole call.
+		try {
+			let result = await Management.managementQuery.list_canisters();
+			#ok({
+				ranges = ?result.canisters;
+			});
+		} catch (e) {
+			#err(#Internal(Error.message(e)));
+		};
+	};
+
+	/// Report a canister's status (the fields the frontend renders). Any
+	/// engine member may call it; a non-member gets `#err(#Unauthorized)`,
+	/// and a `null` `canister_id` is a `#BadRequest`.
+	public shared composite query ({ caller }) func canisterStatus(args : Types.CanisterStatusArgs) : async Types.Result<Types.CanisterStatusResult> {
+		if (not acl.isMember(members, caller)) {
+			return #err(#Unauthorized);
+		};
+		switch (args.canister_id) {
+			case null #err(#BadRequest("canister_id is required"));
+			case (?canisterId) {
+				// Catch a management-canister reject (e.g. unknown canister_id
+				// or a transient failure) so it surfaces as `#err(#Internal)`
+				// instead of trapping the whole call.
+				try {
+					let s = await Management.managementQuery.canister_status({
+						canister_id = canisterId;
+					});
+					#ok({
+						status = ?s.status;
+						cycles = ?s.cycles;
+						memory_size = ?s.memory_size;
+						module_hash = s.module_hash;
+						idle_cycles_burned_per_day = ?s.idle_cycles_burned_per_day;
+						controllers = ?s.settings.controllers;
+						freezing_threshold = ?s.settings.freezing_threshold;
+						reserved_cycles_limit = ?s.settings.reserved_cycles_limit;
+						wasm_memory_limit = ?s.settings.wasm_memory_limit;
+						compute_allocation = ?s.settings.compute_allocation;
+						memory_allocation = ?s.settings.memory_allocation;
+						environment_variables = ?s.settings.environment_variables;
+						memory_metrics = ?{
+							wasm_memory_size = ?s.memory_metrics.wasm_memory_size;
+							stable_memory_size = ?s.memory_metrics.stable_memory_size;
+							global_memory_size = ?s.memory_metrics.global_memory_size;
+							wasm_binary_size = ?s.memory_metrics.wasm_binary_size;
+							custom_sections_size = ?s.memory_metrics.custom_sections_size;
+							canister_history_size = ?s.memory_metrics.canister_history_size;
+							wasm_chunk_store_size = ?s.memory_metrics.wasm_chunk_store_size;
+							snapshots_size = ?s.memory_metrics.snapshots_size;
+						};
+						query_stats = ?{
+							num_calls_total = ?s.query_stats.num_calls_total;
+							num_instructions_total = ?s.query_stats.num_instructions_total;
+							request_payload_bytes_total = ?s.query_stats.request_payload_bytes_total;
+							response_payload_bytes_total = ?s.query_stats.response_payload_bytes_total;
+						};
+					});
+				} catch (e) {
+					#err(#Internal(Error.message(e)));
+				};
+			};
+		};
+	};
+
+	/// Report a canister's cycles-consumed breakdown. Any engine member may
+	/// call it; a non-member gets `#err(#Unauthorized)`, and a `null`
+	/// `canister_id` is a `#BadRequest`.
+	public shared composite query ({ caller }) func canisterMetrics(args : Types.CanisterMetricsArgs) : async Types.Result<Types.CanisterMetricsResult> {
+		if (not acl.isMember(members, caller)) {
+			return #err(#Unauthorized);
+		};
+		switch (args.canister_id) {
+			case null #err(#BadRequest("canister_id is required"));
+			case (?canisterId) {
+				// Catch a management-canister reject (e.g. unknown canister_id
+				// or a transient failure) so it surfaces as `#err(#Internal)`
+				// instead of trapping the whole call.
+				try {
+					let m = await Management.managementQuery.canister_metrics({
+						canister_id = canisterId;
+					});
+					let c = m.cycles_consumed;
+					#ok({
+						cycles_consumed = ?{
+							memory = ?c.memory;
+							compute_allocation = ?c.compute_allocation;
+							ingress_induction = ?c.ingress_induction;
+							instructions = ?c.instructions;
+							request_and_response_transmission = ?c.request_and_response_transmission;
+							uninstall = ?c.uninstall;
+							canister_creation = ?c.canister_creation;
+							http_outcalls = ?c.http_outcalls;
+							burned_cycles = ?c.burned_cycles;
+						};
+					});
+				} catch (e) {
+					#err(#Internal(Error.message(e)));
+				};
+			};
+		};
+	};
+
+	// --- protected canisters --------------------------------------------
+	//
+	// A protected canister is one whose SOLE controller is this operator.
+	// Managing the set requires the `#ManageProtectedCanisters` permission
+	// (engine owner / platform admin / engine admin); the read is open to
+	// any member. `update` methods — they fan out to the management canister.
+
+	// Both mutations are governed actions (see `Actions.mo`): an
+	// `#EngineAdmin` caller must go through `submitProposal` (protect's
+	// default policy is `#None`, so its proposal auto-executes; unprotect's
+	// is `1 approval`). Super users keep the direct bypass. The effect logic
+	// lives in `doProtect` / `doUnprotect` so the direct endpoints and the
+	// governance executor (`runAction`) share one implementation.
+
+	/// The controllers to remove for the operator to be the sole controller:
+	/// the current set minus the operator.
+	func extraControllers(controllers : [Principal], selfId : Principal) : [Principal] {
+		Array.filter<Principal>(controllers, func(c) = not Principal.equal(c, selfId));
+	};
+
+	/// Mark a batch of canisters protected. All-or-nothing and effect-free
+	/// on controllers: the operator must ALREADY be the sole controller of
+	/// every listed canister. If any has a non-operator controller, NOTHING
+	/// is protected and `#failed` reports, per failing canister, the
+	/// controllers that must be removed first. Shared by the direct endpoint
+	/// and the governance executor; the caller has already authorized and
+	/// structurally validated `ids`.
+	func doProtect(ids : [Principal]) : async Types.ProtectCanistersResponse {
+		let selfId = Principal.fromActor(self);
+		let failures = List.empty<Types.ProtectFailure>();
+		// Precheck every canister first; only flip the set if all pass.
+		for (id in ids.vals()) {
+			switch (await Management.controllersOf(id)) {
+				case (#err(e)) return #err(e);
+				case (#ok(controllers)) {
+					let extra = extraControllers(controllers, selfId);
+					if (extra.size() > 0 or not contains(controllers, selfId)) {
+						List.add(failures, { canister_id = id; controllers_to_remove = extra });
+					};
+				};
+			};
+		};
+		if (List.size(failures) > 0) {
+			return #failed({ failures = ?List.toArray(failures) });
+		};
+		for (id in ids.vals()) {
+			ignore protectedApi.add(protectedCanisters, id);
+		};
+		#ok({ protected = ?protectedApi.list(protectedCanisters) });
+	};
+
+	/// Unprotect a batch, handing control back to `beneficiary`: for each
+	/// currently-protected id, add `beneficiary` as a controller (keeping the
+	/// operator too) and drop it from the set. Unknown ids are skipped. A
+	/// management reject fails the whole call; canisters already handed back
+	/// are not rolled back. Shared by the direct endpoint (beneficiary =
+	/// caller) and the governance executor (beneficiary = proposer).
+	func doUnprotect(ids : [Principal], beneficiary : Principal) : async Types.Result<Types.UnprotectCanistersResult> {
+		let selfId = Principal.fromActor(self);
+		let unprotected = List.empty<Principal>();
+		for (id in ids.vals()) {
+			if (protectedApi.contains(protectedCanisters, id)) {
+				// Read the current controllers so we ADD the beneficiary/operator
+				// rather than clobbering the existing set.
+				let controllers = switch (await Management.controllersOf(id)) {
+					case (#err(e)) return #err(e);
+					case (#ok(cs)) cs;
+				};
+				let next = if (contains(controllers, beneficiary)) controllers else Array.concat<Principal>(controllers, [beneficiary]);
+				let withSelf = if (contains(next, selfId)) next else Array.concat<Principal>(next, [selfId]);
+				switch (await Management.setControllers(id, withSelf)) {
+					case (#err(e)) return #err(e);
+					case (#ok(())) {
+						ignore protectedApi.remove(protectedCanisters, id);
+						List.add(unprotected, id);
+					};
+				};
+			};
+		};
+		#ok({ unprotected = ?List.toArray(unprotected) });
+	};
+
+	public shared ({ caller }) func protectCanisters(args : Types.ProtectCanistersArgs) : async Types.ProtectCanistersResponse {
+		switch (requireDirectAccess(caller, Actions.KIND_PROTECT_CANISTERS)) {
+			case (?#err(e)) return #err(e);
+			case _ ();
+		};
+		if (not acl.hasPermission(members, caller, #ManageProtectedCanisters)) return #err(#Unauthorized);
+		let ids = switch (args.canister_ids) {
+			case (?ids) ids;
+			case null return #err(#BadRequest("canister_ids is required"));
+		};
+		if (ids.size() == 0) return #err(#BadRequest("canister_ids must not be empty"));
+		await doProtect(ids);
+	};
+
+	public shared ({ caller }) func unprotectCanisters(args : Types.ProtectCanistersArgs) : async Types.Result<Types.UnprotectCanistersResult> {
+		switch (requireDirectAccess(caller, Actions.KIND_UNPROTECT_CANISTERS)) {
+			case (?_) return #err(#BadRequest("this action requires a proposal — use submitProposal"));
+			case null ();
+		};
+		if (not acl.hasPermission(members, caller, #ManageProtectedCanisters)) return #err(#Unauthorized);
+		let ids = switch (args.canister_ids) {
+			case (?ids) ids;
+			case null return #err(#BadRequest("canister_ids is required"));
+		};
+		if (ids.size() == 0) return #err(#BadRequest("canister_ids must not be empty"));
+		await doUnprotect(ids, caller);
+	};
+
+	// --- deleting canisters ---------------------------------------------
+	//
+	// Two paths, split by whether protected canisters are in scope:
+	//   * `deleteCanisters` (direct) deletes NON-protected canisters. Needs
+	//     the `#DeleteCanisters` permission (owner / platform admin / admin),
+	//     no proposal. Rejects the whole batch if ANY target is protected —
+	//     a protected canister can only be removed via a proposal.
+	//   * `#DeleteCanisters` (governed action) may delete ANY canisters,
+	//     protected or not; going through governance is what authorizes
+	//     removing protected ones. See `runAction`.
+
+	/// Stop + delete each id, then drop any that were protected from the set
+	/// (a deleted canister can no longer be controlled). Only the ids
+	/// actually deleted are pruned. Shared by the direct endpoint and the
+	/// governance executor.
+	func doDelete(ids : [Principal]) : async Types.Result<()> {
+		let outcome = await Management.deleteCanisters(ids, Principal.fromActor(self));
+		for (id in outcome.deleted.vals()) {
+			ignore protectedApi.remove(protectedCanisters, id);
+		};
+		outcome.result;
+	};
+
+	/// The subset of `ids` that ARE currently protected (used to reject a
+	/// direct delete that touches protected canisters).
+	func protectedSubset(ids : [Principal]) : [Principal] {
+		Array.filter<Principal>(ids, func(id) = protectedApi.contains(protectedCanisters, id));
+	};
+
+	// --- upgrading a protected canister ---------------------------------
+	//
+	// `upgrade_canister` is a governed action with NO direct endpoint. The
+	// executor enforces the world-state invariants `Actions.validate` cannot:
+	// the target must be currently protected, and never the operator itself.
+
+	/// Reinstall / upgrade a single protected canister's code. Rejects a
+	/// target that is not protected or is the operator itself. When
+	/// `take_snapshot` is set, snapshots first (a failure aborts). Shared by
+	/// the governance executor only.
+	func doUpgrade(args : Types.UpgradeCanisterArgs) : async Types.Result<()> {
+		let canisterId = switch (args.canister_id) {
+			case (?c) c;
+			case null return #err(#BadRequest("canister_id is required"));
+		};
+		if (Principal.equal(canisterId, Principal.fromActor(self))) {
+			return #err(#BadRequest("refusing to upgrade the operator's own canister"));
+		};
+		if (not protectedApi.contains(protectedCanisters, canisterId)) {
+			return #err(#BadRequest("canister is not protected: " # Principal.toText(canisterId)));
+		};
+		let mode = switch (args.mode) {
+			case (?m) m;
+			case null return #err(#BadRequest("mode is required"));
+		};
+		let wasm = switch (args.wasm_module) {
+			case (?w) w;
+			case null return #err(#BadRequest("wasm_module is required"));
+		};
+		let arg = switch (args.arg) { case (?a) a; case null "" : Blob };
+		let skipPreUpgrade = switch (args.skip_pre_upgrade) { case (?b) b; case null false };
+		let takeSnapshot = switch (args.take_snapshot) { case (?b) b; case null false };
+
+		if (takeSnapshot) {
+			switch (await Management.takeSnapshot(canisterId)) {
+				case (#err(e)) return #err(e);
+				case (#ok(_)) ();
+			};
+		};
+
+		await Management.installCode(
+			canisterId,
+			Management.toMgmtMode(mode, skipPreUpgrade, args.wasm_memory_persistence),
+			wasm,
+			arg
+		);
+	};
+
+	// --- canister snapshots ---------------------------------------------
+	//
+	// list: any engine member. take: direct, `#ManageProtectedCanisters`
+	// permission, protected canisters only. restore: proposal-only (see
+	// `#RestoreCanisterSnapshot` / `doRestore`).
+
+	/// Map a management snapshot record onto the public view.
+	func snapshotView(s : Management.Snapshot) : Types.SnapshotView {
+		{
+			id = ?s.id;
+			taken_at_timestamp = ?s.taken_at_timestamp;
+			total_size = ?s.total_size;
+		};
+	};
+
+	/// List a PROTECTED canister's snapshots. Any engine member; a non-member
+	/// gets `#err(#Unauthorized)`, a `null` `canister_id` a `#BadRequest`, and
+	/// a non-protected canister a `#BadRequest` (only the operator's
+	/// sole-controlled canisters have operator-managed snapshots).
+	public shared ({ caller }) func listCanisterSnapshots(args : Types.SnapshotCanisterArgs) : async Types.Result<Types.ListCanisterSnapshotsResult> {
+		if (not acl.isMember(members, caller)) return #err(#Unauthorized);
+		let canisterId = switch (args.canister_id) {
+			case (?c) c;
+			case null return #err(#BadRequest("canister_id is required"));
+		};
+		if (not protectedApi.contains(protectedCanisters, canisterId)) {
+			return #err(#BadRequest("canister is not protected: " # Principal.toText(canisterId)));
+		};
+		switch (await Management.listSnapshots(canisterId)) {
+			case (#err(e)) #err(e);
+			case (#ok(snapshots)) {
+				#ok({
+					snapshots = ?Array.map<Management.Snapshot, Types.SnapshotView>(snapshots, snapshotView);
+				});
+			};
+		};
+	};
+
+	/// Take a snapshot of a PROTECTED canister. Owner / platform admin /
+	/// admin (the `#ManageProtectedCanisters` permission). Only protected
+	/// canisters (the operator's sole-controlled ones) may be snapshotted;
+	/// the operator refuses to snapshot itself. Direct call — no proposal.
+	public shared ({ caller }) func takeCanisterSnapshot(args : Types.SnapshotCanisterArgs) : async Types.Result<Types.TakeCanisterSnapshotResult> {
+		if (not acl.hasPermission(members, caller, #ManageProtectedCanisters)) return #err(#Unauthorized);
+		let canisterId = switch (args.canister_id) {
+			case (?c) c;
+			case null return #err(#BadRequest("canister_id is required"));
+		};
+		if (Principal.equal(canisterId, Principal.fromActor(self))) {
+			return #err(#BadRequest("refusing to snapshot the operator's own canister"));
+		};
+		if (not protectedApi.contains(protectedCanisters, canisterId)) {
+			return #err(#BadRequest("canister is not protected: " # Principal.toText(canisterId)));
+		};
+		switch (await Management.takeSnapshot(canisterId)) {
+			case (#err(e)) #err(e);
+			case (#ok(s)) #ok({ snapshot = ?snapshotView(s) });
+		};
+	};
+
+	/// Restore a single PROTECTED canister to `snapshot_id`. Rejects a target
+	/// that is not protected or is the operator itself. Shared by the
+	/// governance executor only (`#RestoreCanisterSnapshot`).
+	func doRestore(args : Types.RestoreCanisterSnapshotArgs) : async Types.Result<()> {
+		let canisterId = switch (args.canister_id) {
+			case (?c) c;
+			case null return #err(#BadRequest("canister_id is required"));
+		};
+		if (Principal.equal(canisterId, Principal.fromActor(self))) {
+			return #err(#BadRequest("refusing to restore the operator's own canister"));
+		};
+		if (not protectedApi.contains(protectedCanisters, canisterId)) {
+			return #err(#BadRequest("canister is not protected: " # Principal.toText(canisterId)));
+		};
+		let snapshotId = switch (args.snapshot_id) {
+			case (?s) s;
+			case null return #err(#BadRequest("snapshot_id is required"));
+		};
+		await Management.loadSnapshot(canisterId, snapshotId);
+	};
+
+	func joinPrincipals(ps : [Principal]) : Text {
+		var msg = "";
+		for (p in ps.vals()) {
+			msg #= " " # Principal.toText(p);
+		};
+		msg;
+	};
+
+	/// Delete a batch of NON-protected canisters directly (no proposal).
+	/// Owner / platform admin / engine admin (the `#DeleteCanisters`
+	/// permission). All-or-nothing on the protected precondition: if ANY
+	/// target is protected, the whole call is rejected and nothing is
+	/// deleted — protected canisters can only be removed via the
+	/// `#DeleteCanisters` governed proposal. The operator refuses to delete
+	/// itself (rejected up front, mirroring `Actions.validate`).
+	public shared ({ caller }) func deleteCanisters(args : Types.ProtectCanistersArgs) : async Types.Result<()> {
+		if (not acl.hasPermission(members, caller, #DeleteCanisters)) return #err(#Unauthorized);
+		let ids = switch (args.canister_ids) {
+			case (?ids) ids;
+			case null return #err(#BadRequest("canister_ids is required"));
+		};
+		if (ids.size() == 0) return #err(#BadRequest("canister_ids must not be empty"));
+		// Refuse a self-delete up front (a client error), instead of letting
+		// `Management.deleteCanisters` surface it as an `#Internal` failure
+		// after possibly deleting other targets in the batch.
+		if (contains(ids, Principal.fromActor(self))) {
+			return #err(#BadRequest("refusing to delete the operator's own canister"));
+		};
+		let protectedHits = protectedSubset(ids);
+		if (protectedHits.size() > 0) {
+			return #err(#BadRequest("cannot delete protected canisters directly — use a delete proposal:" # joinPrincipals(protectedHits)));
+		};
+		await doDelete(ids);
+	};
+
+	/// The engine's protected canister ids. Restricted to engine members.
+	public shared query ({ caller }) func listProtectedCanisters() : async Types.Result<Types.ListProtectedCanistersResult> {
+		if (not acl.isMember(members, caller)) return #err(#Unauthorized);
+		#ok({ canister_ids = ?protectedApi.list(protectedCanisters) });
+	};
+
+	/// Whether `principal` appears in `controllers`.
+	func contains(controllers : [Principal], principal : Principal) : Bool {
+		for (c in controllers.vals()) {
+			if (Principal.equal(c, principal)) return true;
+		};
+		false;
+	};
+
+	// --- governance -----------------------------------------------------
+	//
+	// Endpoints + execution wiring for the proposal/voting layer. The pure
+	// voting logic lives in `Governance.mo`; effectful execution of an
+	// adopted proposal is wired here, where the actor's capabilities live.
+
+	/// Whether `caller` is a super user (bypasses governance).
+	func isSuperUser(caller : Principal) : Bool {
+		acl.isPlatformAdminOrEngineOwner(members, caller);
+	};
+
+	func canPropose(caller : Principal) : Bool {
+		switch (acl.roleOf(members, caller)) {
+			case (?#EngineAdmin or ?#EngineOwner or ?#PlatformAdmin) true;
+			case _ false;
+		};
+	};
+
+	/// The principals holding `#EngineAdmin` right now — the live eligible
+	/// voter set (never snapshotted), evaluated on every vote/nudge/sweep.
+	func currentAdmins() : [Principal] {
+		acl.principalsWithRole(members, #EngineAdmin);
+	};
+
+	/// Gate a governed direct endpoint: for a registered action
+	/// kind, an `#EngineAdmin` caller must go through `submitProposal`.
+	/// Super users keep the direct bypass; non-members fall through to the
+	/// endpoint's own ACL check. Returns `?#err(...)` to reject, `null` to
+	/// allow.
+	func requireDirectAccess(caller : Principal, kind : Text) : ?Types.Result<()> {
+		if (not Actions.isRegistered(kind)) return null;
+		switch (acl.roleOf(members, caller)) {
+			case (?#EngineAdmin) ?#err(#BadRequest("this action requires a proposal — use submitProposal"));
+			case _ null;
+		};
+	};
+
+	/// Execute an adopted proposal, then record the outcome. Runs INSIDE
+	/// the adopting update call. The `#open → #adopted` flip
+	/// already happened before this is called (the re-entrancy guard), so a
+	/// concurrent vote during the `await` can never re-adopt it.
+	///
+	/// Re-validates against CURRENT state (the world may have changed since
+	/// submission); a validation failure is a clean `#failed`,
+	/// never a trap. An unknown / undecodable stored action (a retired kind)
+	/// is `#failed("unsupported action")`.
+	func executeAdopted(p : Governance.Proposal) : async () {
+		let action = switch (Actions.decode(p.envelope)) {
+			case (?a) a;
+			case null {
+				governance.recordFailure(p, "unsupported action");
+				return;
+			};
+		};
+		// Re-validate against current state.
+		switch (Actions.validate(action, Principal.fromActor(self))) {
+			case (#err(e)) {
+				governance.recordExecution(p, #err(e));
+				return;
+			};
+			case (#ok(())) ();
+		};
+		// try/catch so a trap in an awaited call records `#failed` rather
+		// than trapping after the `#open → #adopted` flip and stranding the
+		// proposal in `#adopted`. Partial effects aren't rolled back.
+		try {
+			let result = await runAction(action, p.proposer);
+			governance.recordExecution(p, result);
+		} catch (e) {
+			governance.recordExecution(p, #err(#Internal(Error.message(e))));
+		};
+	};
+
+	/// Run a governed action's effect. An adopted proposal carries
+	/// owner-equivalent authority, so member mutations reuse the ordinary
+	/// `acl.addMember` / `acl.removeMember` authorized as the engine owner
+	/// (same caps / singleton / one-role invariants as a direct owner call).
+	/// `proposer` is the principal that submitted the proposal — for
+	/// `#UnprotectCanisters`, control is handed back to them.
+	func runAction(action : Types.ProposalAction, proposer : Principal) : async Types.Result<()> {
+		// The authorizing principal for governance-executed mutations: the
+		// engine owner, seeded install-only and always present.
+		let ownerAuthority = switch (acl.principalWithRole(members, #EngineOwner)) {
+			case (?p) p;
+			case null return #err(#Internal("engine owner not found"));
+		};
+		switch (action) {
+			case (#AddMember(args)) {
+				switch (args.principal_id, args.role) {
+					case (?target, ?role) afterRosterChange<system>(manageToResult(acl.addMember(members, ownerAuthority, target, role)));
+					case (null, _) #err(#BadRequest("principal_id is required"));
+					case (_, null) #err(#BadRequest("role is required"));
+				};
+			};
+			case (#RemoveMember(args)) {
+				switch (args.principal_id) {
+					case (?target) afterRosterChange<system>(manageToResult(acl.removeMember(members, ownerAuthority, target)));
+					case null #err(#BadRequest("principal_id is required"));
+				};
+			};
+			case (#DeleteCanisters(args)) {
+				switch (args.canister_ids) {
+					// The proposal path may mix protected and non-protected
+					// canisters; `doDelete` prunes any deleted ids from the
+					// protected set. (The direct `deleteCanisters` endpoint is
+					// the one that refuses protected targets.)
+					case (?ids) await doDelete(ids);
+					case null #err(#BadRequest("canister_ids is required"));
+				};
+			};
+			case (#ProtectCanisters(args)) {
+				switch (args.canister_ids) {
+					case (?ids) {
+						// A proposal executor reports only ok/err, so the rich
+						// `#failed` report collapses to a `#BadRequest` listing the
+						// canisters that must be handed to the operator first.
+						switch (await doProtect(ids)) {
+							case (#ok(_)) #ok(());
+							case (#err(e)) #err(e);
+							case (#failed(f)) #err(#BadRequest(protectFailureText(f.failures)));
+						};
+					};
+					case null #err(#BadRequest("canister_ids is required"));
+				};
+			};
+			case (#UnprotectCanisters(args)) {
+				switch (args.canister_ids) {
+					// Hand control back to the proposer, not the operator.
+					case (?ids) {
+						switch (await doUnprotect(ids, proposer)) {
+							case (#ok(_)) #ok(());
+							case (#err(e)) #err(e);
+						};
+					};
+					case null #err(#BadRequest("canister_ids is required"));
+				};
+			};
+			case (#UpgradeCanister(args)) await doUpgrade(args);
+			case (#RestoreCanisterSnapshot(args)) await doRestore(args);
+		};
+	};
+
+	/// Render a protect-precheck failure report as a single human-readable
+	/// line for a failed proposal's `failure_reason`.
+	func protectFailureText(failures : ?[Types.ProtectFailure]) : Text {
+		let items = switch (failures) { case (?f) f; case null [] };
+		var msg = "cannot protect: the operator must be the sole controller first;";
+		for (f in items.vals()) {
+			msg #= " " # Principal.toText(f.canister_id) # " (remove:";
+			for (c in f.controllers_to_remove.vals()) {
+				msg #= " " # Principal.toText(c);
+			};
+			msg #= ")";
+		};
+		msg;
+	};
+
+	/// The periodic (and post-upgrade one-shot) re-evaluation sweep
+	///. Re-evaluates every open proposal against the current
+	/// admin set, executing any that adopt, then prunes settled history.
+	func sweepProposals() : async () {
+		for (p in governance.listOpen(govState).vals()) {
+			switch (governance.evaluate(p, currentAdmins())) {
+				case (#adopted) await executeAdopted(p);
+				case (#settled(_)) ();
+			};
+		};
+		governance.prune(govState);
+	};
+
+	/// Submit a proposal for a governed action. Authorizes the proposer,
+	/// structurally validates the action, enqueues it, and — for a super
+	/// user or a `#None` policy — auto-adopts and executes in the same call.
+	/// Otherwise the proposal waits for votes.
+	///
+	/// The `summary` is free-form text supplied by the proposer (the
+	/// operator never generates it): callers write whatever human-readable
+	/// description they like, capped at `MAX_SUMMARY_BYTES`. A missing
+	/// `summary` is treated as the empty string.
+	public shared ({ caller }) func submitProposal(args : Types.SubmitProposalArgs) : async Types.Result<Types.SubmitProposalResult> {
+		if (not canPropose(caller)) return #err(#Unauthorized);
+		let action = switch (args.action) {
+			case (?a) a;
+			case null return #err(#BadRequest("action is required"));
+		};
+		// Structural validation (registry preflight).
+		switch (Actions.validate(action, Principal.fromActor(self))) {
+			case (#err(e)) return #err(e);
+			case (#ok(())) ();
+		};
+		// The proposer supplies the summary verbatim; enforce a max size so a
+		// caller can't bloat stable memory with an oversized description.
+		let summary = switch (args.summary) {
+			case (?s) s;
+			case null "";
+		};
+		if (Text.encodeUtf8(summary).size() > Governance.MAX_SUMMARY_BYTES) {
+			return #err(#BadRequest("summary exceeds the maximum allowed size"));
+		};
+		let p = switch (governance.submit(govState, caller, action, summary)) {
+			case (#ok(p)) p;
+			case (#err(e)) return #err(e);
+		};
+
+		// Auto-execute paths: super-user proposer, or a `#None` policy.
+		let autoAdopt = isSuperUser(caller) or p.policy == #None;
+		if (autoAdopt) {
+			ignore governance.forceAdopt(p);
+			await executeAdopted(p);
+		};
+		governance.prune(govState);
+		#ok({ proposal_id = ?p.id; status = ?p.status });
+	};
+
+	/// Cast a ballot on an open proposal, then evaluate (and possibly decide
+	/// + execute) in the same call. The caller must currently
+	/// hold `#EngineAdmin`, not be the proposer, and not have voted yet.
+	public shared ({ caller }) func vote(args : Types.VoteArgs) : async Types.Result<()> {
+		let id = switch (args.proposal_id) {
+			case (?id) id;
+			case null return #err(#BadRequest("proposal_id is required"));
+		};
+		let ballot = switch (args.ballot) {
+			case (?b) b;
+			case null return #err(#BadRequest("ballot is required"));
+		};
+		let p = switch (governance.get(govState, id)) {
+			case (?p) p;
+			case null return #err(#NotFound);
+		};
+		// Lazy expiry: flip a stale-open proposal to #expired first, then
+		// reject the vote.
+		switch (governance.evaluate(p, currentAdmins())) {
+			case (#adopted) {
+				// The proposal adopted on churn/deadline before this ballot —
+				// execute it and reject the now-moot vote.
+				await executeAdopted(p);
+				return #err(#BadRequest("proposal is no longer open"));
+			};
+			case (#settled(#open)) ();
+			case (#settled(_)) return #err(#BadRequest("proposal is no longer open"));
+		};
+		// Authorize: a current admin, not the proposer.
+		if (Principal.equal(caller, p.proposer)) {
+			return #err(#BadRequest("the proposer may not vote on their own proposal"));
+		};
+		if (acl.roleOf(members, caller) != ?#EngineAdmin) {
+			return #err(#Unauthorized);
+		};
+		if (governance.hasVoted(p, caller)) {
+			return #err(#BadRequest("already voted"));
+		};
+		governance.recordVote(p, caller, ballot);
+		// Re-evaluate now that the ballot is in.
+		switch (governance.evaluate(p, currentAdmins())) {
+			case (#adopted) await executeAdopted(p);
+			case (#settled(_)) ();
+		};
+		#ok(());
+	};
+
+	/// Withdraw / dismiss a proposal. Allowed for the proposer
+	/// and super users (the owner veto). Cancellable states: `#open`,
+	/// `#failed`.
+	public shared ({ caller }) func cancelProposal(args : Types.CancelProposalArgs) : async Types.Result<()> {
+		let id = switch (args.proposal_id) {
+			case (?id) id;
+			case null return #err(#BadRequest("proposal_id is required"));
+		};
+		let p = switch (governance.get(govState, id)) {
+			case (?p) p;
+			case null return #err(#NotFound);
+		};
+		if (not (Principal.equal(caller, p.proposer) or isSuperUser(caller))) {
+			return #err(#Unauthorized);
+		};
+		// Returns the `Result` from `cancel` (e.g. `#err` for a proposal in a
+		// non-cancellable state) — the block's value, propagated to the caller.
+		return governance.cancel(p);
+	};
+
+	/// Manually re-evaluate one proposal. Callable by any
+	/// engine member; useful right after an admin was added and a majority
+	/// is now satisfiable, without waiting for the periodic sweep.
+	public shared ({ caller }) func nudgeProposal(args : Types.NudgeProposalArgs) : async Types.Result<Types.NudgeProposalResult> {
+		if (not acl.isMember(members, caller)) return #err(#Unauthorized);
+		let id = switch (args.proposal_id) {
+			case (?id) id;
+			case null return #err(#BadRequest("proposal_id is required"));
+		};
+		let p = switch (governance.get(govState, id)) {
+			case (?p) p;
+			case null return #err(#NotFound);
+		};
+		switch (governance.evaluate(p, currentAdmins())) {
+			case (#adopted) await executeAdopted(p);
+			case (#settled(_)) ();
+		};
+		#ok({ status = ?p.status });
+	};
+
+	/// Read one proposal. Restricted to engine members (any
+	/// role), matching `listMembers`.
+	public shared query ({ caller }) func getProposal(args : Types.GetProposalArgs) : async Types.Result<Types.GetProposalResult> {
+		if (not acl.isMember(members, caller)) return #err(#Unauthorized);
+		let id = switch (args.proposal_id) {
+			case (?id) id;
+			case null return #err(#BadRequest("proposal_id is required"));
+		};
+		switch (governance.get(govState, id)) {
+			case (?p) #ok({ proposal = ?governance.view(p, caller, currentAdmins()) });
+			case null #ok({ proposal = null });
+		};
+	};
+
+	/// The open proposal queue — the common actionable view.
+	/// Restricted to engine members.
+	public shared query ({ caller }) func listOpenProposals() : async Types.Result<Types.ListOpenProposalsResult> {
+		if (not acl.isMember(members, caller)) return #err(#Unauthorized);
+		#ok({
+			proposals = ?viewsOf(governance.listOpen(govState), caller);
+		});
+	};
+
+	/// The full proposal history — settled + open, descending by id,
+	/// cursor-paginated, optional status filter. Restricted to
+	/// engine members.
+	public shared query ({ caller }) func listProposals(args : Types.ListProposalsArgs) : async Types.Result<Types.ListProposalsResult> {
+		if (not acl.isMember(members, caller)) return #err(#Unauthorized);
+		let all = governance.listAll(govState);
+		let limit = switch (args.limit) {
+			case (?n) if (n == 0 or n > Governance.DEFAULT_LIST_LIMIT) Governance.DEFAULT_LIST_LIMIT else n;
+			case null Governance.DEFAULT_LIST_LIMIT;
+		};
+		// Filter (status, cursor), then take the newest `limit` descending.
+		// `all` is ascending by id, so walk it in reverse.
+		let out = List.empty<Types.ProposalView>();
+		var i : Int = all.size() - 1;
+		label scan while (i >= 0) {
+			if (List.size(out) >= limit) break scan;
+			let p = all[Int.abs(i)];
+			i -= 1;
+			// Cursor: only ids strictly less than before_id.
+			let passesCursor = switch (args.before_id) {
+				case (?before) p.id < before;
+				case null true;
+			};
+			if (not passesCursor) continue scan;
+			let passesStatus = switch (args.status) {
+				case (?want) statusMatches(p, want);
+				case null true;
+			};
+			if (not passesStatus) continue scan;
+			List.add(out, governance.view(p, caller, currentAdmins()));
+		};
+		#ok({ proposals = ?List.toArray(out) });
+	};
+
+	// Whether a proposal's REPORTED status (which surfaces #expired for a
+	// stale-open one) matches the requested filter.
+	func statusMatches(p : Governance.Proposal, want : Types.ProposalStatus) : Bool {
+		switch (governance.view(p, Principal.fromActor(self), []).status) {
+			case (?s) s == want;
+			case null false;
+		};
+	};
+
+	func viewsOf(ps : [Governance.Proposal], caller : Principal) : [Types.ProposalView] {
+		let out = List.empty<Types.ProposalView>();
+		let admins = currentAdmins();
+		for (p in ps.vals()) {
+			List.add(out, governance.view(p, caller, admins));
+		};
+		List.toArray(out);
+	};
+
+	/// Governance settings: per-kind default / override / effective policy
+	/// plus the code constants the frontend renders.
+	/// Restricted to engine members.
+	public shared query ({ caller }) func getGovernanceSettings() : async Types.Result<Types.GetGovernanceSettingsResult> {
+		if (not acl.isMember(members, caller)) return #err(#Unauthorized);
+		let policies = List.empty<Types.ActionPolicyView>();
+		for (kind in Actions.KINDS.vals()) {
+			List.add(
+				policies,
+				{
+					kind = ?kind;
+					default_policy = ?Actions.defaultPolicy(kind);
+					override_policy = governance.policyOverride(govState, kind);
+					effective_policy = ?governance.effectivePolicy(govState, kind);
+				}
+			);
+		};
+		#ok({
+			policies = ?List.toArray(policies);
+			voting_period_ns = ?Int.abs(Governance.VOTING_PERIOD_NS);
+			max_open_proposals = ?Governance.MAX_OPEN_PROPOSALS;
+			max_open_per_proposer = ?Governance.MAX_OPEN_PER_PROPOSER;
+			max_open_upgrade_proposals = ?Governance.MAX_OPEN_UPGRADE_PROPOSALS;
+			max_proposal_history = ?Governance.MAX_PROPOSAL_HISTORY;
+		});
+	};
+
+	/// Set (or clear, with a `null` policy) the per-engine override for an
+	/// action kind. Super users only. Unknown kinds are rejected.
+	public shared ({ caller }) func setActionPolicy(args : Types.SetActionPolicyArgs) : async Types.Result<()> {
+		if (not isSuperUser(caller)) return #err(#Unauthorized);
+		let kind = switch (args.kind) {
+			case (?k) k;
+			case null return #err(#BadRequest("kind is required"));
+		};
+		// Returns the `Result` from `setActionPolicy` (e.g. `#err` for an
+		// unknown action kind) — the block's value, propagated to the caller.
+		return governance.setActionPolicy(govState, kind, args.policy);
+	};
+
+	// --- subnet-membership tracking -------------------------------------
+	//
+	// Refresh the engine's own subnet membership from the NNS registry on a
+	// timer (and once post-upgrade). The operator learns its own subnet id
+	// from `ic0.subnet_self` (`Prim.canisterSubnet()`), then reads that
+	// subnet's `membership` from the registry. Only a fully-successful
+	// refetch replaces the cached nodes; a failure leaves the
+	// last-known-good list untouched and only records `lastError`.
+
+	func refreshNodes() : async () {
+		// Resolve the operator's own subnet once and cache it.
+		let subnetId = switch (subnetNodes.subnetId) {
+			case (?id) id;
+			case null {
+				let id = Prim.canisterSubnet();
+				nodesApi.recordSubnetId(subnetNodes, id);
+				id;
+			};
+		};
+		// `with timeout` makes this bounded-wait: the operator is on a
+		// CloudEngine subnet, which rejects unbounded-wait off-subnet calls
+		// (see `Registry.mo`). A reject is recorded, not propagated — a trap
+		// would take down the timer's message.
+		try {
+			switch (await (with timeout = Registry.CALL_TIMEOUT_SECONDS) Registry.registry.get_subnet({ subnet_id = ?subnetId })) {
+				case (#Ok(subnetRecord)) nodesApi.recordSuccess(subnetNodes, Registry.nodePrincipals(subnetRecord.membership));
+				case (#Err(message)) nodesApi.recordError(subnetNodes, message);
+			};
+		} catch (e) {
+			nodesApi.recordError(subnetNodes, Error.message(e));
+		};
+	};
+
+	// --- http -----------------------------------------------------------
+
+	/// Serve HTTP requests. Only `GET` of `/.well-known/ic-domains` (the
+	/// engine's custom-domain list), `/.well-known/ic-architecture` (the
+	/// service-discoverability manifest) and
+	/// `/.well-known/ii-derivation-origin` (the engine's platform domain,
+	/// once it has one) return content; responses are certified so they validate at the
+	/// HTTP Gateway. Read-only and callable by anyone.
+	public query func http_request(req : HttpTypes.Request) : async HttpTypes.Response {
+		http.handle(ct, req, domainsApi.list(domains), selfId, allInOne());
+	};
+
+	// --- governance timers ------------------------------------------------
+	//
+	// Registered at the END of the actor body so the sweep closure can see
+	// the governance functions above. Timers are transient, so they are
+	// re-armed on every install/upgrade: a one-shot sweep (also the
+	// post-upgrade re-evaluation) plus a recurring sweep that keeps the
+	// queue converging as thresholds/deadlines change.
+	transient let _postUpgradeSweep = Timer.setTimer<system>(
+		#nanoseconds(0),
+		func() : async () { await sweepProposals() }
+	);
+	transient let _recurringSweep = Timer.recurringTimer<system>(
+		#nanoseconds(Int.abs(Governance.TIMER_PERIOD_NS)),
+		func() : async () { await sweepProposals() }
+	);
+
+	// --- node-tracking timers -------------------------------------------
+	//
+	// Refresh the subnet membership from the registry every 10 minutes, plus
+	// a one-shot refetch on every install/upgrade (the cache is transient,
+	// so it starts empty and must be repopulated after each upgrade). Same
+	// transient / re-armed pattern as the governance sweep above.
+	transient let NODE_REFRESH_PERIOD_NS : Nat = 600_000_000_000; // 10 minutes
+	transient let _postUpgradeNodeRefresh = Timer.setTimer<system>(
+		#nanoseconds(0),
+		func() : async () { await refreshNodes() }
+	);
+	transient let _recurringNodeRefresh = Timer.recurringTimer<system>(
+		#nanoseconds(NODE_REFRESH_PERIOD_NS),
+		func() : async () { await refreshNodes() }
+	);
+
+	// --- member-report timers -------------------------------------------
+	//
+	// Report once on every install/upgrade, then hourly: the engine canister
+	// may not have heard from this operator yet, and a report that failed
+	// before is retried. Same transient / re-armed pattern as above.
+	transient let _postUpgradeMembersReport = Timer.setTimer<system>(
+		#nanoseconds(0),
+		func() : async () { await reportMembers() }
+	);
+	transient let _recurringMembersReport = Timer.recurringTimer<system>(
+		#nanoseconds(MemberReports.PERIOD_NS),
+		func() : async () { await reportMembers() }
+	);
+};

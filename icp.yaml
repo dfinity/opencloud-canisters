@@ -1,0 +1,40 @@
+# The three canisters as OpenCloud builds them for release. The recipe settings
+# and the folder paths are the release build's own: moc writes source paths into
+# the wasm, so a different layout builds different bytes.
+canisters:
+  - name: engine-canister
+    recipe:
+      type: '@dfinity/motoko@v4.0.0'
+      configuration:
+        # No leading `./`: moc resolves the migration chain relative to this path.
+        main: src/canisters/engine-canister/src/main.mo
+        args: '--default-persistent-actors --enhanced-migration src/canisters/engine-canister/src/migrations'
+        shrink: true
+        candid: ./src/canisters/engine-canister/engine-canister.did
+        metadata:
+          - name: 'motoko:version'
+            value: '1.11.0'
+
+  - name: engine-operator
+    recipe:
+      type: '@dfinity/motoko@v4.0.0'
+      configuration:
+        main: src/canisters/engine-operator/src/main.mo
+        args: '--default-persistent-actors --enhanced-migration src/canisters/engine-operator/src/migrations'
+        shrink: true
+        candid: ./src/canisters/engine-operator/engine-operator.did
+        metadata:
+          - name: 'motoko:version'
+            value: '1.11.0'
+
+  - name: payment-processor
+    recipe:
+      type: '@dfinity/motoko@v4.0.0'
+      configuration:
+        main: src/canisters/payment-processor/src/main.mo
+        args: '--default-persistent-actors --enhanced-migration src/canisters/payment-processor/src/migrations'
+        shrink: true
+        candid: ./src/canisters/payment-processor/payment_processor.did
+        metadata:
+          - name: 'motoko:version'
+            value: '1.11.0'

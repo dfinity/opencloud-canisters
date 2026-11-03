@@ -1,0 +1,131 @@
+// Version: 4.0.0
+type Account__598286988 = {directory : Text; id : Text; key_pkcs8 : Text};
+type ActionEnvelope__26158285 = {kind : Text; payload : Blob};
+type ActionEnvelope__714944020 = {kind : Text; payload : Blob};
+type Config__725853498 = {key : Text; urls : [Text]};
+type Data__547710445<T> = {var count : Nat__93962160; elements : [var ?T]};
+type Data__552063367<K, V> = {var count : Nat__93962160; kvs : [var ?(K, V)]};
+type Domains__68206579 = Set__726347137<Text>;
+type Internal__141955830<T> =
+  {children : [var ?Node__656343714<T>]; data : Data__547710445<T>};
+type Internal__455405067<K, V> =
+  {children : [var ?Node__279997185<K, V>]; data : Data__552063367<K, V>};
+type Leaf__114713147<K, V> = {data : Data__552063367<K, V>};
+type Leaf__384956168<T> = {data : Data__547710445<T>};
+type Map__190625089<K, V> = Map__719753394<K, V>;
+type Map__246123559<K, V> = Map__190625089<K, V>;
+type Map__719753394<K, V> =
+  {var root : Node__279997185<K, V>; var size : Nat__93962160};
+type Nat__920180692 = Nat;
+type Nat__93962160 = Nat__920180692;
+type Node__279997185<K, V> =
+  {#internal : Internal__455405067<K, V>; #leaf : Leaf__114713147<K, V>};
+type Node__656343714<T> =
+  {#internal : Internal__141955830<T>; #leaf : Leaf__384956168<T>};
+type Protected__523736494 = Set__726347137<Principal>;
+type Role__744385752 =
+  {#EngineAdmin; #EngineDeveloper; #EngineOwner; #PlatformAdmin};
+type Set__557760698<T> =
+  {var root : Node__656343714<T>; var size : Nat__93962160};
+type Set__726347137<T> = Set__557760698<T>;
+type Settings__154457263 = {enabled : ?Bool};
+type StoredBallot__632233793 =
+  {ballot : Text; cast_at_ns : Int; voter : Principal};
+type StoredBallot__654963405 =
+  {ballot : Text; cast_at_ns : Int; voter : Principal};
+type StoredPermission__218797760 =
+  {#Deploy; #ManageEngine; #ManageMembers; #ViewEngine};
+type StoredPermission__485927581 =
+  {#Deploy; #ManageEngine; #ManageMembers; #ViewEngine};
+type StoredPolicy__1004849645 = {param : ?Nat; rule : Text};
+type StoredPolicy__784336307 = {param : ?Nat; rule : Text};
+type StoredProposal__188617801 =
+  {
+    action : ActionEnvelope__714944020;
+    ballots : [StoredBallot__654963405];
+    created_at_ns : Int;
+    deadline_ns : Int;
+    decided_at_ns : ?Int;
+    executed_at_ns : ?Int;
+    failure_reason : ?Text;
+    id : Nat;
+    policy : StoredPolicy__784336307;
+    proposer : Principal;
+    status : Text;
+    summary : Text
+  };
+type StoredProposal__721113107 =
+  {
+    action : ActionEnvelope__26158285;
+    ballots : [StoredBallot__632233793];
+    created_at_ns : Int;
+    deadline_ns : Int;
+    decided_at_ns : ?Int;
+    executed_at_ns : ?Int;
+    failure_reason : ?Text;
+    id : Nat;
+    policy : StoredPolicy__1004849645;
+    proposer : Principal;
+    status : Text;
+    summary : Text
+  };
+type V1DnsApiConfig__747190573 = {key : Text; url : Text};
+{
+  "20260101_000000_Init" :
+    {} ->
+      {
+        var caffeineSettings : Settings__154457263;
+        var members : Map__246123559<Principal, Role__744385752>;
+        var permissions :
+          Map__246123559<Role__744385752, [StoredPermission__218797760]>
+      };
+  "20260729_000000_DropPermissions" :
+    {
+      var permissions :
+        Map__246123559<Role__744385752, [StoredPermission__485927581]>
+    } -> {};
+  "20260729_000001_AddCustomDomains" : {} -> {domains : Domains__68206579};
+  "20260730_000000_AddGovernance" :
+    {} ->
+      {
+        var nextProposalId : Nat;
+        var storedPolicyOverrides : [(Text, StoredPolicy__1004849645)];
+        var storedProposals : [StoredProposal__721113107]
+      };
+  "20260731_000000_AddProtectedCanisters" :
+    {} -> {protectedCanisters : Protected__523736494};
+  "20260817_000000_AddNodeConfig" :
+    {} ->
+      {
+        var acmeAccount : ?Account__598286988;
+        baseDomains : Domains__68206579;
+        var dnsApi : ?V1DnsApiConfig__747190573
+      };
+  "20260818_000000_AddEngineCanister" :
+    {} -> {var engineCanister : ?Principal};
+  "20260819_000000_DnsApiUrls" :
+    (old : {var dnsApi : ?V1DnsApiConfig__747190573}) ->
+      {var dnsApi : ?Config__725853498};
+  "20261030_000000_AddEngineId" : {} -> {var engineId : ?Text}
+}
+actor  {
+  stable var acmeAccount : ?Account__598286988;
+  stable baseDomains :
+    {var root : Node__656343714<Text>; var size : Nat__93962160};
+  stable var caffeineSettings : {enabled : ?Bool};
+  stable var dnsApi : ?Config__725853498;
+  stable domains :
+    {var root : Node__656343714<Text>; var size : Nat__93962160};
+  stable var engineCanister : ?Principal;
+  stable var engineId : ?Text;
+  stable members :
+    {
+      var root : Node__279997185<Principal, Role__744385752>;
+      var size : Nat__93962160
+    };
+  stable var nextProposalId : Nat;
+  stable protectedCanisters :
+    {var root : Node__656343714<Principal>; var size : Nat__93962160};
+  stable var storedPolicyOverrides : [(Text, StoredPolicy__784336307)];
+  stable var storedProposals : [StoredProposal__188617801]
+};

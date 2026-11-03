@@ -1,0 +1,899 @@
+// Version: 4.0.0
+type Account__31161428 = {owner : Principal; subaccount : Blob};
+type BilledNode__920310126 =
+  {
+    days : Nat;
+    gross : CyclesAmount__243440560;
+    guaranteed_days_left : Nat;
+    guaranteed_until : Timestamp__457306420;
+    joined_at : Timestamp__457306420;
+    left_at : ?Timestamp__457306420;
+    net : CyclesAmount__243440560;
+    node : QuotedNode__549503402
+  };
+type BillingCycle__708960461 =
+  {
+    closed_at : ?Timestamp__457306420;
+    cycle_number : Nat;
+    ends_at : Timestamp__457306420;
+    fee_share : CyclesAmount__243440560;
+    next_check_at : Timestamp__457306420;
+    nodes : [BilledNode__920310126];
+    started_at : Timestamp__457306420;
+    subscription_id : SubscriptionId__423575762;
+    total_gross : CyclesAmount__243440560;
+    total_net : CyclesAmount__243440560
+  };
+type ByEngine__570427733 =
+  Map__246123559<EngineId__766713819, SubscriptionId__423575762>;
+type CyclesAmount__243440560 = Nat;
+type Data__552063367<K, V> = {var count : Nat__93962160; kvs : [var ?(K, V)]};
+type DatacenterId__639342513 = Text;
+type DeferredDeletion__920336064 =
+  {
+    cause : DeletionCause__852164355;
+    deferred_at : Timestamp__457306420;
+    engine_id : EngineId__766713819;
+    subnet_id : Principal;
+    subscription_id : SubscriptionId__423575762
+  };
+type DeletionCause__852164355 = {#Canceled; #Deleted; #Drained; #Forced};
+type EngineAcl__267353198 = Map__246123559<Principal, Role__238086586>;
+type EngineId__766713819 = Text;
+type EngineProxy__446226647 =
+  {
+    allowance : CyclesAmount__243440560;
+    caller_subnet : ?Principal;
+    created_at : Timestamp__457306420;
+    created_by : Principal;
+    drawn : CyclesAmount__243440560;
+    engine_id : EngineId__766713819;
+    hour_started_at : ?Timestamp__457306420;
+    initial_cycles : CyclesAmount__243440560;
+    low_threshold : CyclesAmount__243440560;
+    proxy_id : Text;
+    sent_this_hour : CyclesAmount__243440560;
+    state : ProxyState__341875336;
+    subnet_id : ?Principal;
+    subscription_id : SubscriptionId__423575762;
+    top_up_amount : CyclesAmount__243440560
+  };
+type Engine__982742049 =
+  {
+    all_in_one : ?Bool;
+    created_at : Timestamp__457306420;
+    deleted_at : ?Timestamp__457306420;
+    engine_operator_id : ?Principal;
+    id : EngineId__766713819;
+    node_ids : [Principal];
+    owner : Principal;
+    subnet_id : ?Principal;
+    subscription_id : ?SubscriptionId__423575762
+  };
+type FeatureFlags__548571265 = {deferred_delete : Bool};
+type Internal__455405067<K, V> =
+  {children : [var ?Node__279997185<K, V>]; data : Data__552063367<K, V>};
+type Key__265816386 = (SubscriptionId__423575762, Nat);
+type Key__322934965 = (Text, Text);
+type Key__407917269 = (Nat, Nat);
+type Key__505076732 = (SubscriptionId__423575762, Nat64);
+type Leaf__114713147<K, V> = {data : Data__552063367<K, V>};
+type LedgerAccount__553584427 = {owner : Principal; subaccount : ?Blob};
+type Map__190625089<K, V> = Map__719753394<K, V>;
+type Map__246123559<K, V> = Map__190625089<K, V>;
+type Map__719753394<K, V> =
+  {var root : Node__279997185<K, V>; var size : Nat__93962160};
+type Metadata__756376192 = {name : Text; slug : Text};
+type Nat__920180692 = Nat;
+type Nat__93962160 = Nat__920180692;
+type NetworkFee__101068316 = Float;
+type NodeType__311947966 =
+  {#type4; #type4_1; #type4_2; #type4_3; #type4_4; #type4_5};
+type Node__279997185<K, V> =
+  {#internal : Internal__455405067<K, V>; #leaf : Leaf__114713147<K, V>};
+type OpenCycles__650501409 = Map__246123559<SubscriptionId__423575762, Nat>;
+type PaymentIntent__293811439 =
+  {
+    amount : CyclesAmount__243440560;
+    at : Timestamp__457306420;
+    attempts : Nat;
+    created_at_time : Timestamp__457306420;
+    fee : CyclesAmount__243440560;
+    id : Nat;
+    kind : PaymentKind__560664559;
+    last_attempt_at : ?Timestamp__457306420;
+    last_error : ?Text;
+    memo : Blob;
+    subscription_id : SubscriptionId__423575762
+  };
+type PaymentKind__560664559 =
+  {
+    #Burn : {cycle_number : Nat};
+    #Deposit : {from : ?LedgerAccount__553584427; memo : ?Blob};
+    #Payout : {cycle_number : Nat; node_id : Principal; provider : Principal};
+    #ProxyCreation :
+      {
+        canister_id : ?Principal;
+        engine_id : EngineId__766713819;
+        proxy_id : Text;
+        refund_block : ?Nat
+      };
+    #ProxyReclaim :
+      {
+        canister_id : Principal;
+        engine_id : EngineId__766713819;
+        proxy_id : Text
+      };
+    #ProxyTopUp :
+      {
+        bounced : ?{refund_block : ?Nat};
+        canister_id : Principal;
+        engine_id : EngineId__766713819;
+        proxy_id : Text
+      };
+    #Refund : {to : Principal}
+  };
+type PaymentRecord__324701973 =
+  {
+    amount : CyclesAmount__243440560;
+    at : Timestamp__457306420;
+    block : Nat;
+    fee : CyclesAmount__243440560;
+    id : Nat;
+    kind : PaymentKind__560664559;
+    subscription_id : SubscriptionId__423575762
+  };
+type PlatformAdmins__589322790 = Map__246123559<Principal, ()>;
+type PriceEntry__178588727 =
+  {
+    dc : ?DatacenterId__639342513;
+    node_type : NodeType__311947966;
+    price : Price__223069856;
+    provider : ?Principal;
+    updated_at : Timestamp__457306420
+  };
+type Price__223069856 =
+  {
+    gross_cycles : CyclesAmount__243440560;
+    net_cycles : CyclesAmount__243440560
+  };
+type ProxyState__341875336 =
+  {
+    #Created : {canister_id : Principal};
+    #Creating;
+    #Ready : {canister_id : Principal}
+  };
+type Quote__810833700 =
+  {
+    account : Account__31161428;
+    created_at : Timestamp__457306420;
+    engine_id : EngineId__766713819;
+    expires_at : Timestamp__457306420;
+    extra_subnet_admins : [Principal];
+    nodes : [QuotedNode__549503402];
+    replica_version : Text;
+    required : CyclesAmount__243440560;
+    subscription_id : SubscriptionId__423575762
+  };
+type QuotedNode__549503402 =
+  {
+    dc : ?DatacenterId__639342513;
+    node_id : Principal;
+    node_type : NodeType__311947966;
+    price : Price__223069856;
+    provider : Principal
+  };
+type Role__238086586 = {#Admin; #Owner};
+type Store__197152652 =
+  {
+    archivedBefore : Map__246123559<SubscriptionId__423575762, Nat64>;
+    entries : Map__246123559<Key__505076732, Transition__68202404>;
+    nextSeq : Map__246123559<SubscriptionId__423575762, Nat64>
+  };
+type Store__254190054 =
+  Map__246123559<SubscriptionId__423575762, Subscription__509777812>;
+type Store__368148418 =
+  Map__246123559<SubscriptionId__423575762, DeferredDeletion__920336064>;
+type Store__380000840 = Map__246123559<Key__322934965, EngineId__766713819>;
+type Store__561900418 =
+  Map__246123559<EngineId__766713819, EngineAcl__267353198>;
+type Store__771852137 =
+  Map__246123559<EngineId__766713819, Metadata__756376192>;
+type Store__918497390 =
+  Map__246123559<EngineId__766713819, Engine__982742049>;
+type SubscriptionId__423575762 = Nat;
+type SubscriptionState__269501510 =
+  {
+    #Active;
+    #Canceling;
+    #Deleting : {cause : DeletionCause__852164355};
+    #Frozen;
+    #Pending;
+    #ReadyToCreate;
+    #Terminated :
+      {at : Timestamp__457306420; reason : TerminationReason__367147672}
+  };
+type Subscription__509777812 =
+  {
+    created_at : Timestamp__457306420;
+    engine_id : EngineId__766713819;
+    id : SubscriptionId__423575762;
+    state : SubscriptionState__269501510;
+    state_since : Timestamp__457306420
+  };
+type Sweep__883615508 = {next : Nat; top : Nat};
+type TerminationReason__367147672 = {#Cancelled; #Deleted};
+type Timestamp__457306420 = Int64;
+type TransitionReason__817654918 =
+  {
+    #AdminOverride;
+    #Backfill;
+    #Created;
+    #FreezeDeadline;
+    #PaymentReceived;
+    #RenewalFailed;
+    #TimerExpiry;
+    #UserCanceled
+  };
+type Transition__68202404 =
+  {
+    at : Timestamp__457306420;
+    caller : Principal;
+    from : ?SubscriptionState__269501510;
+    note : ?Text;
+    reason : TransitionReason__817654918;
+    seq : Nat64;
+    to : SubscriptionState__269501510
+  };
+type UnexplainedBlock__5989033 =
+  {
+    amount : CyclesAmount__243440560;
+    at : Timestamp__457306420;
+    block : Nat;
+    created_at_time : ?Nat64;
+    fee : ?CyclesAmount__243440560;
+    memo : ?Blob;
+    operation :
+      {#Approve; #Burn; #Transfer : {to : LedgerAccount__553584427}};
+    subscription_id : SubscriptionId__423575762
+  };
+type V1BilledNode__55237253 =
+  {
+    days : Nat;
+    gross : Nat;
+    guaranteed_days_left : Nat;
+    guaranteed_until : Int64;
+    joined_at : Int64;
+    left_at : ?Int64;
+    net : Nat;
+    node : V1QuotedNode__761658947
+  };
+type V1BilledNode__57164220 =
+  {
+    days : Nat;
+    gross : Nat;
+    guaranteed_days_left : Nat;
+    guaranteed_until : Int64;
+    joined_at : Int64;
+    left_at : ?Int64;
+    net : Nat;
+    node : V1QuotedNode__493276308
+  };
+type V1BillingCycle__177192145 =
+  {
+    closed_at : ?Int64;
+    cycle_number : Nat;
+    ends_at : Int64;
+    fee_share : Nat;
+    next_check_at : Int64;
+    nodes : [V1BilledNode__57164220];
+    started_at : Int64;
+    subscription_id : Nat;
+    total_gross : Nat;
+    total_net : Nat
+  };
+type V1BillingCycle__703395968 =
+  {
+    closed_at : ?Int64;
+    cycle_number : Nat;
+    ends_at : Int64;
+    fee_share : Nat;
+    next_check_at : Int64;
+    nodes : [V1BilledNode__55237253];
+    started_at : Int64;
+    subscription_id : Nat;
+    total_gross : Nat;
+    total_net : Nat
+  };
+type V1BillingCycle__950375206 = V1BillingCycle__703395968;
+type V1CanisterIdRange__606069035 = {end : Principal; start : Principal};
+type V1EngineProxy__31466964 =
+  {
+    allowance : Nat;
+    allowed_ranges : [V1CanisterIdRange__606069035];
+    created_at : Int64;
+    created_by : Principal;
+    drawn : Nat;
+    engine_id : Text;
+    hour_started_at : ?Int64;
+    initial_cycles : Nat;
+    low_threshold : Nat;
+    proxy_id : Text;
+    sent_this_hour : Nat;
+    state : V1ProxyState__227309084;
+    subnet_id : ?Principal;
+    subscription_id : Nat;
+    top_up_amount : Nat
+  };
+type V1EngineStore__12422323 =
+  Map__246123559<EngineId__766713819, V1Engine__982353242>;
+type V1Engine__982353242 =
+  {
+    created_at : Timestamp__457306420;
+    deleted_at : ?Timestamp__457306420;
+    id : EngineId__766713819;
+    node_ids : [Principal];
+    owner : Principal;
+    subnet_id : ?Principal
+  };
+type V1HistorySweep__156047918 = {next : Nat; top : Nat};
+type V1Key__92604401 = (Nat, Nat);
+type V1LedgerAccount__736568783 = {owner : Principal; subaccount : ?Blob};
+type V1LogStore__975793556 =
+  {
+    archivedBefore : Map__246123559<SubscriptionId__423575762, Nat64>;
+    entries : Map__246123559<Key__505076732, V1Transition__303969298>;
+    nextSeq : Map__246123559<SubscriptionId__423575762, Nat64>
+  };
+type V1NodeType__1029850855 =
+  {#type4_1; #type4_2; #type4_3; #type4_4; #type4_5};
+type V1NodeType__1031303181 =
+  {#type4_1; #type4_2; #type4_3; #type4_4; #type4_5};
+type V1PaymentIntent__329306965 = V1PaymentIntent__760429291;
+type V1PaymentIntent__760429291 =
+  {
+    amount : Nat;
+    at : Int64;
+    attempts : Nat;
+    created_at_time : Int64;
+    fee : Nat;
+    id : Nat;
+    kind : V1PaymentKind__240524968;
+    last_attempt_at : ?Int64;
+    last_error : ?Text;
+    memo : Blob;
+    subscription_id : Nat
+  };
+type V1PaymentKind__240524968 =
+  {
+    #Burn : {cycle_number : Nat};
+    #Payout : {cycle_number : Nat; node_id : Principal; provider : Principal};
+    #Refund : {to : Principal}
+  };
+type V1PaymentRecord__316996130 =
+  {
+    amount : Nat;
+    at : Int64;
+    block : Nat;
+    fee : Nat;
+    id : Nat;
+    kind : V1PaymentKind__240524968;
+    subscription_id : Nat
+  };
+type V1PaymentRecord__384307654 = V1PaymentRecord__316996130;
+type V1PriceEntry__493967268 = V1PriceEntry__756257397;
+type V1PriceEntry__756257397 =
+  {
+    dc : ?Text;
+    node_type : V1NodeType__1029850855;
+    price : V1Price__383089583;
+    provider : ?Principal;
+    updated_at : Int64
+  };
+type V1Price__312797372 = {gross_cycles : Nat; net_cycles : Nat};
+type V1Price__383089583 = {gross_cycles : Nat; net_cycles : Nat};
+type V1ProxyState__227309084 =
+  {
+    #Created : {canister_id : Principal};
+    #Creating;
+    #Ready : {canister_id : Principal}
+  };
+type V1Quote__25109347 = V1Quote__349203773;
+type V1Quote__349203773 =
+  {
+    account : {owner : Principal; subaccount : Blob};
+    created_at : Int64;
+    engine_id : Text;
+    expires_at : Int64;
+    extra_subnet_admins : [Principal];
+    nodes : [V1QuotedNode__761658947];
+    replica_version : Text;
+    required : Nat;
+    subscription_id : Nat
+  };
+type V1QuotedNode__493276308 =
+  {
+    dc : ?Text;
+    node_id : Principal;
+    node_type : V1NodeType__1031303181;
+    price : V1Price__312797372;
+    provider : Principal
+  };
+type V1QuotedNode__761658947 =
+  {
+    dc : ?Text;
+    node_id : Principal;
+    node_type : V1NodeType__1029850855;
+    price : V1Price__383089583;
+    provider : Principal
+  };
+type V1Store__862423723 =
+  Map__246123559<Text, Map__246123559<Text, V1EngineProxy__31466964>>;
+type V1SubscriptionState__762076317 =
+  {
+    #Active;
+    #Canceling;
+    #Frozen;
+    #Pending;
+    #ReadyToCreate;
+    #Terminated :
+      {at : Timestamp__457306420; reason : V1TerminationReason__374893925}
+  };
+type V1SubscriptionStore__11334420 =
+  Map__246123559<SubscriptionId__423575762, V1Subscription__785625621>;
+type V1Subscription__785625621 =
+  {
+    created_at : Timestamp__457306420;
+    engine_id : EngineId__766713819;
+    id : SubscriptionId__423575762;
+    state : V1SubscriptionState__762076317;
+    state_since : Timestamp__457306420
+  };
+type V1TerminationReason__374893925 = {#Cancelled; #Deleted};
+type V1TransitionReason__79466196 =
+  {
+    #AdminOverride;
+    #Backfill;
+    #Created;
+    #FreezeDeadline;
+    #PaymentReceived;
+    #RenewalFailed;
+    #TimerExpiry;
+    #UserCanceled
+  };
+type V1Transition__303969298 =
+  {
+    at : Timestamp__457306420;
+    caller : Principal;
+    from : ?V1SubscriptionState__762076317;
+    note : ?Text;
+    reason : V1TransitionReason__79466196;
+    seq : Nat64;
+    to : V1SubscriptionState__762076317
+  };
+type V1UnexplainedBlock__810079545 =
+  {
+    amount : Nat;
+    at : Int64;
+    block : Nat;
+    created_at_time : ?Nat64;
+    fee : ?Nat;
+    memo : ?Blob;
+    operation :
+      {#Approve; #Burn; #Transfer : {to : V1LedgerAccount__736568783}};
+    subscription_id : Nat
+  };
+type V2BilledNode__484685949 =
+  {
+    days : Nat;
+    gross : Nat;
+    guaranteed_days_left : Nat;
+    guaranteed_until : Int64;
+    joined_at : Int64;
+    left_at : ?Int64;
+    net : Nat;
+    node : V2QuotedNode__678624604
+  };
+type V2BillingCycle__947419101 =
+  {
+    closed_at : ?Int64;
+    cycle_number : Nat;
+    ends_at : Int64;
+    fee_share : Nat;
+    next_check_at : Int64;
+    nodes : [V2BilledNode__484685949];
+    started_at : Int64;
+    subscription_id : Nat;
+    total_gross : Nat;
+    total_net : Nat
+  };
+type V2EngineProxy__757703771 =
+  {
+    allowance : Nat;
+    caller_subnet : ?Principal;
+    created_at : Int64;
+    created_by : Principal;
+    drawn : Nat;
+    engine_id : Text;
+    hour_started_at : ?Int64;
+    initial_cycles : Nat;
+    low_threshold : Nat;
+    proxy_id : Text;
+    sent_this_hour : Nat;
+    state : V1ProxyState__227309084;
+    subnet_id : ?Principal;
+    subscription_id : Nat;
+    top_up_amount : Nat
+  };
+type V2EngineStore__430631113 =
+  Map__246123559<EngineId__766713819, V2Engine__1041321918>;
+type V2Engine__1041321918 =
+  {
+    created_at : Timestamp__457306420;
+    deleted_at : ?Timestamp__457306420;
+    id : EngineId__766713819;
+    node_ids : [Principal];
+    owner : Principal;
+    subnet_id : ?Principal;
+    subscription_id : ?SubscriptionId__423575762
+  };
+type V2NodeType__590878456 =
+  {#type4; #type4_1; #type4_2; #type4_3; #type4_4; #type4_5};
+type V2PaymentIntent__430380789 =
+  {
+    amount : Nat;
+    at : Int64;
+    attempts : Nat;
+    created_at_time : Int64;
+    fee : Nat;
+    id : Nat;
+    kind : V2PaymentKind__802358909;
+    last_attempt_at : ?Int64;
+    last_error : ?Text;
+    memo : Blob;
+    subscription_id : Nat
+  };
+type V2PaymentIntent__967399812 = V2PaymentIntent__430380789;
+type V2PaymentKind__802358909 =
+  {
+    #Burn : {cycle_number : Nat};
+    #Deposit :
+      {from : ?{owner : Principal; subaccount : ?Blob}; memo : ?Blob};
+    #Payout : {cycle_number : Nat; node_id : Principal; provider : Principal};
+    #ProxyCreation :
+      {
+        canister_id : ?Principal;
+        engine_id : Text;
+        proxy_id : Text;
+        refund_block : ?Nat
+      };
+    #ProxyReclaim :
+      {canister_id : Principal; engine_id : Text; proxy_id : Text};
+    #ProxyTopUp :
+      {
+        bounced : ?{refund_block : ?Nat};
+        canister_id : Principal;
+        engine_id : Text;
+        proxy_id : Text
+      };
+    #Refund : {to : Principal}
+  };
+type V2PaymentRecord__164416816 = V2PaymentRecord__501963137;
+type V2PaymentRecord__501963137 =
+  {
+    amount : Nat;
+    at : Int64;
+    block : Nat;
+    fee : Nat;
+    id : Nat;
+    kind : V2PaymentKind__802358909;
+    subscription_id : Nat
+  };
+type V2PriceEntry__577102322 =
+  {
+    dc : ?Text;
+    node_type : V2NodeType__590878456;
+    price : V1Price__383089583;
+    provider : ?Principal;
+    updated_at : Int64
+  };
+type V2Quote__910277471 =
+  {
+    account : {owner : Principal; subaccount : Blob};
+    created_at : Int64;
+    engine_id : Text;
+    expires_at : Int64;
+    extra_subnet_admins : [Principal];
+    nodes : [V2QuotedNode__678624604];
+    replica_version : Text;
+    required : Nat;
+    subscription_id : Nat
+  };
+type V2QuotedNode__678624604 =
+  {
+    dc : ?Text;
+    node_id : Principal;
+    node_type : V2NodeType__590878456;
+    price : V1Price__383089583;
+    provider : Principal
+  };
+type V2Store__68170146 =
+  Map__246123559<Text, Map__246123559<Text, V2EngineProxy__757703771>>;
+type V3EngineStore__1061994021 =
+  Map__246123559<EngineId__766713819, V3Engine__1044148111>;
+type V3Engine__1044148111 =
+  {
+    created_at : Timestamp__457306420;
+    deleted_at : ?Timestamp__457306420;
+    engine_operator_id : ?Principal;
+    id : EngineId__766713819;
+    node_ids : [Principal];
+    owner : Principal;
+    subnet_id : ?Principal;
+    subscription_id : ?SubscriptionId__423575762
+  };
+type V4Engine__745917827 =
+  {
+    all_in_one : ?Bool;
+    created_at : Int64;
+    deleted_at : ?Int64;
+    engine_operator_id : ?Principal;
+    id : Text;
+    node_ids : [Principal];
+    owner : Principal;
+    subnet_id : ?Principal;
+    subscription_id : ?Nat
+  };
+type VettedProviders__487119496 = Map__246123559<Principal, ()>;
+{
+  "20260101_000000_Init" :
+    {} ->
+      {
+        var acls : Store__561900418;
+        var engineController : ?Principal;
+        var engines : V1EngineStore__12422323;
+        var metadata : Store__771852137;
+        var nameSlugIndex : Store__380000840;
+        var platformAdmins : PlatformAdmins__589322790
+      };
+  "20260714_000000_Subscriptions" :
+    (old : {var engines : V1EngineStore__12422323}) ->
+      {
+        var engines : V2EngineStore__430631113;
+        var nextSubscriptionId : SubscriptionId__423575762;
+        var subscriptions : V1SubscriptionStore__11334420;
+        var subscriptionsByEngine : ByEngine__570427733;
+        var transitionLog : V1LogStore__975793556
+      };
+  "20260901_000000_Marketplace" :
+    {} ->
+      {
+        var networkFee : NetworkFee__101068316;
+        var prices : Map__246123559<Text, V1PriceEntry__756257397>;
+        var vettedProviders : VettedProviders__487119496
+      };
+  "20260908_000000_EngineOperator" :
+    (old : {var engines : V2EngineStore__430631113}) ->
+      {var engines : V3EngineStore__1061994021};
+  "20260909_000000_AddDnsLbPrincipal" :
+    {} -> {var dnsLbPrincipal : ?Principal};
+  "20260909_000000_AllInOne" :
+    (old : {var engines : V3EngineStore__1061994021}) ->
+      {var engines : Store__918497390};
+  "20260918_000000_ManagedLifecycle" :
+    (old : {
+             var subscriptions : V1SubscriptionStore__11334420;
+             var transitionLog : V1LogStore__975793556
+           }) ->
+      {
+        var billingCycles :
+          Map__246123559<Key__265816386, V1BillingCycle__703395968>;
+        var cyclesLedger : ?Principal;
+        var deferredDeletions : Store__368148418;
+        var engineQuotes : Map__246123559<Nat, V1Quote__349203773>;
+        var featureFlags : FeatureFlags__548571265;
+        var ledgerFee : CyclesAmount__243440560;
+        var nextPaymentId : Nat;
+        var openBillingCycles : OpenCycles__650501409;
+        var paymentIntents : Map__246123559<Nat, V1PaymentIntent__760429291>;
+        var paymentRecords : Map__246123559<Nat, V1PaymentRecord__316996130>;
+        var subscriptions : Store__254190054;
+        var transitionLog : Store__197152652
+      };
+  "20260924_000000_LabelIndex" :
+    (old : {
+             var metadata : Store__771852137;
+             var nameSlugIndex : Store__380000840
+           }) ->
+      {var metadata : Store__771852137; var nameSlugIndex : Store__380000840};
+  "20261005_000000_Proxies" :
+    {} -> {var proxies : V1Store__862423723; var proxyWasm : ?Blob};
+  "20261006_000000_ProxyPayments" :
+    (old : {
+             var paymentIntents :
+               Map__246123559<Nat, V1PaymentIntent__329306965>;
+             var paymentRecords :
+               Map__246123559<Nat, V1PaymentRecord__384307654>
+           }) ->
+      {
+        var paymentIntents : Map__246123559<Nat, V2PaymentIntent__430380789>;
+        var paymentRecords : Map__246123559<Nat, V2PaymentRecord__501963137>
+      };
+  "20261006_000100_BillingHistory" :
+    (old : {
+             var paymentIntents :
+               Map__246123559<Nat, V2PaymentIntent__967399812>;
+             var paymentRecords :
+               Map__246123559<Nat, V2PaymentRecord__164416816>
+           }) ->
+      {
+        var cyclesLedgerIndex : ?Principal;
+        var historyCursors : Map__246123559<Nat, Nat>;
+        var historySweeps : Map__246123559<Nat, V1HistorySweep__156047918>;
+        var paymentIntents : Map__246123559<Nat, V2PaymentIntent__967399812>;
+        var paymentRecordBlocks : Map__246123559<Nat, Nat>;
+        var paymentRecords : Map__246123559<Nat, V2PaymentRecord__164416816>;
+        var unexplainedBlocks :
+          Map__246123559<Nat, V1UnexplainedBlock__810079545>;
+        var waitingPaymentTimes :
+          Map__246123559<Int64, Map__246123559<Nat, ()>>
+      };
+  "20261007_000000_CycleLength" :
+    (old : {
+             var billingCycles :
+               Map__246123559<V1Key__92604401, V1BillingCycle__177192145>;
+             var openBillingCycles : Map__246123559<Nat, Nat>
+           }) ->
+      {
+        var billingCycles :
+          Map__246123559<V1Key__92604401, V1BillingCycle__177192145>;
+        var openBillingCycles : Map__246123559<Nat, Nat>
+      };
+  "20261008_000000_ProxyCallerSubnet" :
+    (old : {
+             var engines : Map__246123559<Text, V4Engine__745917827>;
+             var proxies : V1Store__862423723;
+             var subscriptionsByEngine : Map__246123559<Text, Nat>
+           }) ->
+      {
+        var engines : Map__246123559<Text, V4Engine__745917827>;
+        var proxies : V2Store__68170146;
+        var proxySubnet : ?Principal;
+        var subscriptionsByEngine : Map__246123559<Text, Nat>
+      };
+  "20261009_000000_NodeTypeType4" :
+    (old : {
+             var billingCycles :
+               Map__246123559<Key__407917269, V1BillingCycle__950375206>;
+             var engineQuotes : Map__246123559<Nat, V1Quote__25109347>;
+             var prices : Map__246123559<Text, V1PriceEntry__493967268>
+           }) ->
+      {
+        var billingCycles :
+          Map__246123559<Key__407917269, V2BillingCycle__947419101>;
+        var engineQuotes : Map__246123559<Nat, V2Quote__910277471>;
+        var prices : Map__246123559<Text, V2PriceEntry__577102322>
+      }
+}
+actor  {
+  stable var acls :
+    {
+      var root : Node__279997185<EngineId__766713819, EngineAcl__267353198>;
+      var size : Nat__93962160
+    };
+  stable var billingCycles :
+    {
+      var root : Node__279997185<Key__265816386, BillingCycle__708960461>;
+      var size : Nat__93962160
+    };
+  stable var cyclesLedger : ?Principal;
+  stable var cyclesLedgerIndex : ?Principal;
+  stable var deferredDeletions :
+    {
+      var root :
+        Node__279997185<SubscriptionId__423575762,
+                         DeferredDeletion__920336064>;
+      var size : Nat__93962160
+    };
+  stable var dnsLbPrincipal : ?Principal;
+  stable var engineController : ?Principal;
+  stable var engineQuotes :
+    {
+      var root : Node__279997185<SubscriptionId__423575762, Quote__810833700>;
+      var size : Nat__93962160
+    };
+  stable var engines :
+    {
+      var root : Node__279997185<EngineId__766713819, Engine__982742049>;
+      var size : Nat__93962160
+    };
+  stable var featureFlags : {deferred_delete : Bool};
+  stable var historyCursors :
+    {
+      var root : Node__279997185<SubscriptionId__423575762, Nat>;
+      var size : Nat__93962160
+    };
+  stable var historySweeps :
+    {
+      var root : Node__279997185<SubscriptionId__423575762, Sweep__883615508>;
+      var size : Nat__93962160
+    };
+  stable var ledgerFee : Nat;
+  stable var metadata :
+    {
+      var root : Node__279997185<EngineId__766713819, Metadata__756376192>;
+      var size : Nat__93962160
+    };
+  stable var nameSlugIndex :
+    {
+      var root : Node__279997185<Key__322934965, EngineId__766713819>;
+      var size : Nat__93962160
+    };
+  stable var networkFee : Float;
+  stable var nextPaymentId : Nat;
+  stable var nextSubscriptionId : Nat;
+  stable var openBillingCycles :
+    {
+      var root : Node__279997185<SubscriptionId__423575762, Nat>;
+      var size : Nat__93962160
+    };
+  stable var paymentIntents :
+    {
+      var root : Node__279997185<Nat, PaymentIntent__293811439>;
+      var size : Nat__93962160
+    };
+  stable var paymentRecordBlocks :
+    {var root : Node__279997185<Nat, Nat>; var size : Nat__93962160};
+  stable var paymentRecords :
+    {
+      var root : Node__279997185<Nat, PaymentRecord__324701973>;
+      var size : Nat__93962160
+    };
+  stable var platformAdmins :
+    {var root : Node__279997185<Principal, ()>; var size : Nat__93962160};
+  stable var prices :
+    {
+      var root : Node__279997185<Text, PriceEntry__178588727>;
+      var size : Nat__93962160
+    };
+  stable var proxies :
+    {
+      var root :
+        Node__279997185<EngineId__766713819,
+                         Map__246123559<Text, EngineProxy__446226647>>;
+      var size : Nat__93962160
+    };
+  stable var proxySubnet : ?Principal;
+  stable var proxyWasm : ?Blob;
+  stable var subscriptions :
+    {
+      var root :
+        Node__279997185<SubscriptionId__423575762, Subscription__509777812>;
+      var size : Nat__93962160
+    };
+  stable var subscriptionsByEngine :
+    {
+      var root :
+        Node__279997185<EngineId__766713819, SubscriptionId__423575762>;
+      var size : Nat__93962160
+    };
+  stable var transitionLog :
+    {
+      archivedBefore : Map__246123559<SubscriptionId__423575762, Nat64>;
+      entries : Map__246123559<Key__505076732, Transition__68202404>;
+      nextSeq : Map__246123559<SubscriptionId__423575762, Nat64>
+    };
+  stable var unexplainedBlocks :
+    {
+      var root : Node__279997185<Nat, UnexplainedBlock__5989033>;
+      var size : Nat__93962160
+    };
+  stable var vettedProviders :
+    {var root : Node__279997185<Principal, ()>; var size : Nat__93962160};
+  stable var waitingPaymentTimes :
+    {
+      var root :
+        Node__279997185<Timestamp__457306420, Map__246123559<Nat, ()>>;
+      var size : Nat__93962160
+    }
+};
