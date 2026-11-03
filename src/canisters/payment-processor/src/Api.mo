@@ -102,8 +102,6 @@ module {
 		code : ?Text;
 		/// Keep the payment method for automatic top-up.
 		save_method : Bool;
-		/// A reserved engine's reservation end.
-		expires_at : ?Timestamp;
 		return_url : Text;
 		/// The engine's automatic top-up, set as `setTopup` would once the
 		/// payment is delivered; the method is kept whatever `save_method`

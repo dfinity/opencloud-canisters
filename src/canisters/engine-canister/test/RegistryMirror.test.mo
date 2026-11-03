@@ -180,8 +180,9 @@ assert Registry.decodeSubnetReplicaVersion(message([principal(3, n1)])) == #ok("
 // --- subnets, datacenters and the routing table ---
 
 // `SubnetRecord`: membership 3, replica_version_id 9, subnet_type 15,
-// is_halted 17, subnet_admins 31 (each a `PrincipalId`, raw 1); an unread
-// field (dkg_interval_length 10) is skipped.
+// is_halted 17, subnet_admins 31 (each a `PrincipalId`, raw 1),
+// resource_limits 34 (`ResourceLimits`: maximum_state_size 1); an unread
+// field (dkg_interval_length 10, maximum_state_delta 2) is skipped.
 assert Registry.decodeSubnetRecord(
 	message([
 		principal(3, n1),
@@ -190,7 +191,8 @@ assert Registry.decodeSubnetRecord(
 		varint(10, 499),
 		varint(15, 5),
 		varint(17, 1),
-		bytes(31, message([principal(1, operator)]))
+		bytes(31, message([principal(1, operator)])),
+		bytes(34, message([varint(1, 32_212_254_720), varint(2, 2_863_311_530)]))
 	])
 ) == #ok({
 	membership = [n1, n2];
@@ -198,6 +200,7 @@ assert Registry.decodeSubnetRecord(
 	subnet_type = #cloud_engine;
 	is_halted = true;
 	subnet_admins = [operator];
+	maximum_state_size = 32_212_254_720;
 });
 // proto3 leaves the defaults out.
 assert Registry.decodeSubnetRecord("") == #ok({
@@ -206,7 +209,17 @@ assert Registry.decodeSubnetRecord("") == #ok({
 	subnet_type = #unspecified;
 	is_halted = false;
 	subnet_admins = [];
+	maximum_state_size = 0;
 });
+// Limits that set no state size leave it unset.
+switch (Registry.decodeSubnetRecord(message([bytes(34, message([varint(2, 1)]))]))) {
+	case (#ok r) assert r.maximum_state_size == 0;
+	case _ assert false;
+};
+switch (Registry.decodeSubnetRecord(message([bytes(34, "\08")]))) {
+	case (#err(#Failed _)) ();
+	case _ assert false;
+};
 switch (Registry.decodeSubnetRecord(message([varint(15, 2)]))) {
 	case (#ok r) assert r.subnet_type == #system_;
 	case _ assert false;
@@ -604,7 +617,13 @@ assert RegistryMirror.pricedType(?#type1) == null;
 // are, in a free node's shape (`getEngineViews`, `getEngineNodes`): a node
 // in a subnet and a plain type4 one too. A subnet the list does not name
 // has no view, nor does a node the copy lacks or of no priced type.
-assert mirror.subnet(subnet) == ?{ node_ids = [n2]; replica_version = "v1"; halted = true };
+// A record that sets no state limit gets the protocol's 2 TiB.
+assert mirror.subnet(subnet) == ?{
+	node_ids = [n2];
+	replica_version = "v1";
+	halted = true;
+	maximum_state_size = ?2_199_023_255_552;
+};
 assert mirror.subnet(otherSubnet) == null;
 assert mirror.node(n2) == ?{
 	node_id = n2;

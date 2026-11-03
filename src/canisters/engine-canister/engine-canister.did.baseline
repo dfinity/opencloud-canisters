@@ -8,7 +8,9 @@ type Metadata = record {
 	name : text;
 	// Short caller-supplied disambiguator. The canister enforces
 	// uniqueness of the pair (name, slug) across engines. Immutable
-	// once set at create/backfill time.
+	// once set at create/backfill time. Lowercase letters, digits and
+	// single hyphens, neither first nor last, and short enough that
+	// <slugify(name)>--<slug> fits one 63-character DNS label.
 	slug : text;
 };
 
@@ -36,6 +38,20 @@ type Engine = record {
 	all_in_one : opt bool;
 };
 
+// Per-subnet state limits in bytes. A null field leaves the protocol
+// default in place.
+type ResourceLimits = record {
+	maximum_state_size : opt nat64;
+	maximum_state_delta : opt nat64;
+};
+
+// What setSubnetResourceLimits sets: limits sized off the engine's nodes, or
+// the ones given.
+type SubnetResourceLimits = variant {
+	FromNodes;
+	Custom : ResourceLimits;
+};
+
 // An Engine as listVisibleEngines returns it. platform_domain is the engine's
 // platform domain, <slugify(name)>--<slug>.<base-domain>, built on read from
 // its current name; null while no base domain is set (setPlatformBaseDomain).
@@ -53,6 +69,55 @@ type VisibleEngine = record {
 	platform_domain : opt text;
 };
 
+// An engine as getEngineViews answers it to anyone who names it: a
+// VisibleEngine, with its name and slug, its subscription's state, and its
+// subnet as the registry copy has it.
+type EngineView = record {
+	id : EngineId;
+	owner : principal;
+	subnet_id : opt principal;
+	node_ids : vec principal;
+	created_at : Timestamp;
+	deleted_at : opt Timestamp;
+	subscription_id : opt SubscriptionId;
+	engine_operator_id : opt principal;
+	all_in_one : opt bool;
+	platform_domain : opt text;
+	name : text;
+	slug : text;
+	// null for an engine with no subscription.
+	subscription_state : opt SubscriptionState;
+	// null before the engine has a subnet, and while the registry copy can't
+	// say: catching up, or the subnet list naming no such subnet.
+	subnet : opt EngineSubnet;
+};
+
+// listEngineViews' page: from the engine start names (the first when null),
+// at most limit engines (100 when null, and never more).
+type ListEngineViewsArgs = record {
+	start : opt EngineId;
+	limit : opt nat;
+};
+
+type EngineViewsPage = record {
+	views : vec EngineView;
+	// The engine the next page starts at: pass it as start. null once the list
+	// is done.
+	next : opt EngineId;
+};
+
+// An engine's subnet, off the registry copy.
+type EngineSubnet = record {
+	node_ids : vec principal;
+	// "" on an engine that runs the standard engine version.
+	replica_version : text;
+	halted : bool;
+	// The subnet's state limit in bytes (resource_limits.maximum_state_size),
+	// the protocol's 2 TiB where the record sets none. Apps can fill it less
+	// the replica's 10 GiB reservation for responses.
+	maximum_state_size : opt nat64;
+};
+
 type CreateEngineArgs = record {
 	id : EngineId;
 	metadata : Metadata;
@@ -60,6 +125,10 @@ type CreateEngineArgs = record {
 	node_ids : vec principal;
 	replica_version : text;
 	extra_subnet_admins : vec principal;
+	// State limits for the new subnet, derived by the backend from the
+	// engine's smallest node class. Forwarded to
+	// engine-controller-canister::create_engine; not persisted.
+	resource_limits : opt ResourceLimits;
 };
 
 // Mirrors the shell's `ChangeSubnetMembershipPayload`. Keyed by
@@ -95,6 +164,26 @@ type GetEngineOperatorBySubnetArgs = record {
 };
 type GetEngineOperatorBySubnetResult = record {
 	engine_operator_id : opt principal;
+};
+
+// reportMembers's report: every member the engine's operator holds.
+type ReportMembersArgs = record {
+	engine_id : EngineId;
+	members : vec principal;
+};
+
+// An engine listMyEngines answers, with the operator to ask the caller's role
+// of: null until one is installed.
+type MyEngine = record {
+	engine_id : EngineId;
+	engine_operator_id : opt principal;
+};
+
+// An engine listUnreportedEngines answers: its operator has not reported its
+// members, so only that operator can say who is on it.
+type UnreportedEngine = record {
+	engine_id : EngineId;
+	engine_operator_id : principal;
 };
 
 // Argument / payload for getHttpGatewayConfigBySubnet — the DNS load balancer
@@ -135,7 +224,7 @@ type TerminationReason = variant { Cancelled; Deleted };
 // Why a canister-managed engine is being torn down: the balance could not
 // pay a day-check, the buyer ended the subscription (today only a reservation
 // cancelled before its build), the owner deleted the engine (deleteEngine,
-// which the backend calls for the owner), or a platform admin forced it.
+// from the console or a platform admin), or a platform admin forced it.
 type DeletionCause = variant { Drained; Canceled; Deleted; Forced };
 
 type SubscriptionState = variant {
@@ -146,8 +235,8 @@ type SubscriptionState = variant {
 	Frozen;
 	// A canister-managed teardown in flight: the engine goes, and the
 	// subscription waits here until the controller has deleted the subnet,
-	// then moves to Terminated. Entered on a shortfall (Drained), the owner's
-	// delete of the engine, made through the backend (Deleted), or a platform
+	// then moves to Terminated. Entered on a shortfall (Drained), a
+	// deleteEngine by the owner or a platform admin (Deleted), or a platform
 	// admin's force (Forced); carries why, so the terminal reason can be
 	// stamped when the call lands.
 	Deleting : record { cause : DeletionCause };
@@ -299,6 +388,47 @@ type AvailableNodes = record {
 	registry_version : nat64;
 };
 
+// A node of an engine's subnet (getEngineNodes), in an AvailableNode's shape.
+type EngineMember = record {
+	node_id : principal;
+	node_type : NodeType;
+	operator : principal;
+	provider : principal;
+	dc : opt DatacenterId;
+	ip_address : text;
+	sev_enabled : bool;
+	// When it joined, for a join in the last day that did not open its billing
+	// cycle; null otherwise.
+	joined_at : opt Timestamp;
+};
+
+// A node swapped out of an engine in the last day and in no subnet now
+// (getEngineNodes), in an AvailableNode's shape.
+type ReplacedNode = record {
+	node_id : principal;
+	node_type : NodeType;
+	operator : principal;
+	provider : principal;
+	dc : opt DatacenterId;
+	ip_address : text;
+	sev_enabled : bool;
+	// When it left: the instant replaced_by joined.
+	left_at : Timestamp;
+	replaced_by : principal;
+};
+
+// An engine's nodes (getEngineNodes), off the registry copy and its billing
+// cycles.
+type EngineNodes = record {
+	// The canister's clock as it answered, to measure joined_at and left_at
+	// against.
+	now : Timestamp;
+	// The registry version the copy was at.
+	registry_version : nat64;
+	members : vec EngineMember;
+	replaced : vec ReplacedNode;
+};
+
 // listAvailableNodesPage's question: listAvailableNodes' engine id, and the
 // page: from the node start names (the first when null), at most limit nodes
 // (100 when null, and never more).
@@ -430,6 +560,25 @@ type ReserveEngineArgs = record {
 	replica_version : text;
 	// Subnet admins on top of the owner: usually empty.
 	extra_subnet_admins : vec principal;
+};
+
+// What one owner's own reservations may hold (reserveEngine), a platform
+// admin's setting (setReservationLimits). A platform admin reserving for an
+// owner is not bound.
+type ReservationLimits = record {
+	// The most nodes one reservation quotes.
+	max_nodes : nat;
+	// The most of an owner's reservations that may wait on their funding at
+	// once.
+	max_open_reservations : nat;
+	// The most nodes those reservations hold together.
+	max_open_nodes : nat;
+	// How many reservations an owner may cancel within cancel_window_seconds
+	// and still reserve again at once. Past that, the next reservation waits
+	// until the oldest of those cancels is cancel_window_seconds old; 0 makes
+	// every cancel wait that long.
+	cancel_allowance : nat;
+	cancel_window_seconds : nat;
 };
 
 type ManagedMembershipArgs = record {
@@ -988,6 +1137,13 @@ type RegistrySubnets = record {
 	data_centers : vec RegistryDataCenter;
 };
 
+// The datacenters some node is in, as the canister's registry copy has them
+// (listDataCenters), at one registry version.
+type RegistryDataCenters = record {
+	registry_version : nat64;
+	data_centers : vec RegistryDataCenter;
+};
+
 type EngineResult = variant { ok : Engine; err : EngineError };
 type HttpGatewayConfigResult = variant { ok : HttpGatewayConfig; err : EngineError };
 type OptPrincipalResult = variant { ok : opt principal; err : EngineError };
@@ -996,14 +1152,19 @@ type UnitResult = variant { ok; err : EngineError };
 type PrincipalResult = variant { ok : principal; err : EngineError };
 type EngineListResult = variant { ok : vec Engine; err : EngineError };
 type PrincipalListResult = variant { ok : vec principal; err : EngineError };
+type ResourceLimitsResult = variant { ok : ResourceLimits; err : EngineError };
 
 type AvailableNodesResult = variant { ok : opt AvailableNodes; err : EngineError };
 
 type AvailableNodesPageResult = variant { ok : opt AvailableNodesPage; err : EngineError };
 
+type EngineNodesResult = variant { ok : opt EngineNodes; err : EngineError };
+
 type RegistrySubnetsResult = variant { ok : opt RegistrySubnets; err : EngineError };
 
 type RegistryNodesPageResult = variant { ok : opt RegistryNodesPage; err : EngineError };
+
+type RegistryDataCentersResult = variant { ok : opt RegistryDataCenters; err : EngineError };
 
 // --- HTTP interface ---
 // The IC HTTP gateway calls `http_request` (a query): `/metrics` and `/logs`
@@ -1068,9 +1229,19 @@ service : (InitArgs) -> {
 	// reply; an id taken by anything else - a deleted engine, a reservation,
 	// an engine the canister bills or has parked - is AlreadyExists.
 	createEngine : (principal, CreateEngineArgs) -> (EngineResult);
+	// Soft-delete an engine and tear down its subnet: its owner (the record's
+	// owner, from the console) or a platform admin; anyone else is
+	// Unauthorized. A row the canister bills takes its managed teardown
+	// (every guarantee paid at once). Idempotent: a deleted engine is
+	// answered as it is.
 	deleteEngine : (EngineId) -> (EngineResult);
 	updateSubnetAdmins : (EngineId, vec principal) -> (PrincipalListResult);
-	setSubnetHalted : (EngineId, bool) -> (UnitResult);
+	// Set the state limits of the engine's subnet (platform admin only).
+	// FromNodes sizes them off its smallest node, read from the registry copy;
+	// dense nodes only put them back to the protocol defaults. Custom sets the
+	// ones given: a null limit is kept, a 0 one is the protocol default.
+	// Answers the limits set.
+	setSubnetResourceLimits : (EngineId, SubnetResourceLimits) -> (ResourceLimitsResult);
 	// On an engine the canister bills, the managed membership change (see
 	// changeSubnetMembershipManaged). On any other, an addition another engine
 	// holds is refused before the controller is asked.
@@ -1087,12 +1258,16 @@ service : (InitArgs) -> {
 	// Flag the engine as running all-in-one nodes (platform admin only).
 	// Idempotent; gates the backend's node-config provisioning.
 	setAllInOne : (EngineId, bool) -> (EngineResult);
-	// Change the engine's display name (platform admin only; the tenant
-	// gate is the backend's `PATCH /v1/engines/{id}`, which enforces
-	// `Permission::EditEngine` against its own membership table). The name
-	// is half of the platform domain the backend issues for the engine,
-	// so the canister enforces that it is non-empty and that its DNS-safe
-	// form fits the label budget. The previous (name, slug) pair is
+	// Change the engine's display name. Its owner (the record's owner) or a
+	// platform admin may, and so may anyone the engine's operator answers
+	// getRole with EngineOwner or EngineAdmin for (a bounded-wait call with
+	// no cycles); with no operator, or one that fails or times out, only
+	// the owner. Anyone else is Unauthorized. The name is half of the
+	// platform domain the backend issues for the engine, so it is trimmed
+	// of surrounding whitespace and refused as a BadRequest naming the rule
+	// when empty, when its DNS-safe form exceeds the label budget, or when
+	// that form, "--" and the engine's slug do not fit one DNS label. A
+	// deleted engine is NotFound. The previous (name, slug) pair is
 	// retained, keeping the old domain unclaimable. Idempotent; returns
 	// the updated metadata.
 	renameEngine : (EngineId, text) -> (MetadataResult);
@@ -1117,6 +1292,43 @@ service : (InitArgs) -> {
 	getHttpGatewayConfigBySubnet : (GetHttpGatewayConfigBySubnetArgs) -> (HttpGatewayConfigResult);
 	getEngineMetadata : (EngineId) -> (MetadataResult) query;
 	listVisibleEngines : () -> (vec VisibleEngine) query;
+	// The caller's own engines, each with its operator: those it owns, and
+	// those whose operator's last reportMembers names it, while that operator
+	// is still the engine's. Deleted engines are left out; the anonymous
+	// principal gets an empty list. Never another principal's engines. In
+	// engine id order.
+	listMyEngines : () -> (vec MyEngine) query;
+	// Public, as a query only (a trap as an update): every live engine whose
+	// operator has not reported its members (reportMembers), with that
+	// operator, in engine id order. listMyEngines cannot list a member of
+	// these, so ask their operators (myRole, getRole). Empties as the
+	// operators report. Engines with no operator, and reservations never built
+	// (as listEngineViews hides them), are left out.
+	listUnreportedEngines : () -> (vec UnreportedEngine) query;
+	// From the engine's registered operator (engine_operator_id) only: its
+	// members, replacing whatever it reported before, whole. No roles are
+	// kept. At most 77 members (the operator's caps); more is BadRequest, as
+	// is a deleted engine. NotFound for an unknown engine, Unauthorized for
+	// any other caller, the owner and platform admins included.
+	reportMembers : (ReportMembersArgs) -> (UnitResult);
+	// Public: engines by id, each as listVisibleEngines has it with its name,
+	// slug, subscription state and subnet off the registry copy. Unknown ids
+	// are dropped, and so is a reservation never built (Pending, or ended
+	// before its build) for a caller with no role on it. At most 100 ids; more
+	// is refused (the call traps).
+	getEngineViews : (vec EngineId) -> (vec EngineView) query;
+	// Public: every engine not deleted, as getEngineViews answers it, a page
+	// at a time in id order: at most limit (100 when null, and never more),
+	// then next to start the following page at. A reservation never built is
+	// hidden as getEngineViews hides it. As a query only: as an update it traps.
+	listEngineViews : (ListEngineViewsArgs) -> (EngineViewsPage) query;
+	// Public: an engine's subnet members off the registry copy, each with
+	// joined_at for a join in the last day, and the nodes swapped out of it in
+	// the last day that are in no subnet now, each with what replaced it; both
+	// read off its billing cycles. now is the canister's clock. NotFound for an
+	// unknown id and for a reservation hidden as getEngineViews hides it. null
+	// until the copy has caught up. As a query only.
+	getEngineNodes : (EngineId) -> (EngineNodesResult) query;
 	listEnginesByOwner : (principal) -> (EngineListResult) query;
 	listAllEngines : () -> (EngineListResult) query;
 	// Every node a new engine or a join is refused as held, each once: on a
@@ -1154,6 +1366,11 @@ service : (InitArgs) -> {
 	// version. null until the copy has caught up. Open to anyone, as a query
 	// only.
 	getRegistryNodes : (GetRegistryNodesArgs) -> (RegistryNodesPageResult) query;
+	// Every datacenter some registry node is in: the datacenter each node's
+	// operator names, of the nodes getRegistryNodes lists, without the subnets
+	// getRegistrySubnets carries. null until the copy has caught up. Open to
+	// anyone, as a query only.
+	listDataCenters : () -> (RegistryDataCentersResult) query;
 
 	// Backfill / hard delete (platform admin). Neither touches an engine the
 	// canister bills or has parked (BadRequest): its record is the machine's,
@@ -1162,15 +1379,12 @@ service : (InitArgs) -> {
 	backfillEngine : (BackfillEngineArgs) -> (UnitResult);
 	hardDeleteEngine : (EngineId) -> (UnitResult);
 
-	// The halt for non-payment by hand (platform-admin only): Active ->
-	// Frozen and back, which the canister otherwise makes on its own at the
-	// engine's halt line (setHaltDays). The engine's next tick holds it to
-	// that line again, so a halt by hand lasts while the line agrees. Both
-	// also halt/unhalt the subnet (proxy update_subnet to the shell,
-	// controller-first) and refuse a row with no open billing cycle
-	// (InvalidTransition), a parked engine included. setSubnetHalted stays as
-	// the standalone admin escape hatch.
-	freezeSubscription : (SubscriptionId) -> (SubscriptionResult);
+	// The resume after a halt for non-payment, by hand (platform-admin only):
+	// Frozen -> Active, which the canister otherwise makes on its own once the
+	// engine is past its halt line (setHaltDays). It also unhalts the subnet
+	// (proxy update_subnet to the shell, controller-first) and refuses a row
+	// with no open billing cycle (InvalidTransition), a parked engine
+	// included. Only the halt line halts an engine: there is no halt by hand.
 	reactivateSubscription : (SubscriptionId) -> (SubscriptionResult);
 
 	// Subscription reads (platform admin)
@@ -1217,8 +1431,7 @@ service : (InitArgs) -> {
 	getEngineController : () -> (opt principal) query;
 
 	// Canister-managed billing (platform admin): the rows the canister bills
-	// itself. deleteEngine above, the owner's delete that the backend makes
-	// for them, ends these too.
+	// itself. deleteEngine above, the owner's delete, ends these too.
 	//
 	// reserveEngine prices the node set from the registry + marketplace and
 	// answers with a quote that holds the nodes for an hour; re-requesting a
@@ -1239,9 +1452,12 @@ service : (InitArgs) -> {
 	// holds its nodes until then.
 	// reserveEngine: any signed-in principal, for themselves - the owner is
 	// then the caller whatever the argument says, the id has to be the
-	// console's engine-<uuid v4>, and at most two of their reservations may
-	// wait on their funding at once; a platform admin reserves for the owner
-	// it names, unbounded.
+	// console's engine-<uuid v4>, and their reservations are held to
+	// getReservationLimits (nodes per reservation, reservations and nodes
+	// waiting on their funding at once, and a wait after too many cancels);
+	// a platform admin reserves for the owner it names, unbounded. An id
+	// another owner's record holds - a reservation of theirs that lapsed or
+	// was cancelled included - is AlreadyExists.
 	reserveEngine : (principal, ReserveEngineArgs) -> (QuoteResult);
 	// reserveNodes reserves nodes for an addition to a running engine, as
 	// reserveEngine reserves an engine's: priced from the registry and the
@@ -1282,6 +1498,20 @@ service : (InitArgs) -> {
 	// open cycle may be added back: it rejoins on its own line, at its locked
 	// price, with no second guarantee, prepaying the day only when unpaid.
 	changeSubnetMembershipManaged : (ManagedMembershipArgs) -> (BillingCycleResult);
+	// changeEngineNodes is the owner's node change on an engine the canister
+	// bills: one node added, one removed, or one swapped for one. Open to the
+	// engine's owner (platform admins too). Applied as
+	// changeSubnetMembershipManaged applies a change, with the addition
+	// reserved first, and refused unless the removed node is in the subnet,
+	// the joining node is one listAvailableNodes offers the engine (rejoining)
+	// and the same class as the engine's slowest node (a swap:
+	// the node it replaces, or a more powerful class), and enough replicas
+	// keep state. A refusal after the reservation releases it, except a
+	// ControllerError, after which the registry change may have run. A change
+	// is read back into the registry copy before the call answers. It does
+	// not wait for a node that just joined to catch up: wait about 15 minutes
+	// between joins.
+	changeEngineNodes : (ManagedMembershipArgs) -> (BillingCycleResult);
 	// adoptEngine brings an engine the backend has billed so far under
 	// canister-managed billing, or a parked one back under it: its nodes
 	// priced at today's marketplace and locked, a cycle of CYCLE_DAYS (30)
@@ -1332,6 +1562,11 @@ service : (InitArgs) -> {
 	// day-check: on, the engine is parked; off, it is deleted.
 	setFeatureFlags : (FeatureFlags) -> (UnitResult);
 	getFeatureFlags : () -> (FeatureFlags) query;
+	// The limits reserveEngine holds a user's own reservations to (platform
+	// admin to set; a node limit below an engine's smallest size, 4, is
+	// BadRequest). A lower limit ends no reservation that stands.
+	setReservationLimits : (ReservationLimits) -> (UnitResult);
+	getReservationLimits : () -> (ReservationLimits) query;
 	// Every parked engine - drained under deferred_delete, or a build
 	// fence's orphan the controller refused: which subnet, why, and since
 	// when (platform admin).

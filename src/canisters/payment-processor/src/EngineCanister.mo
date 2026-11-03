@@ -77,6 +77,10 @@ module {
 		state : ?SubscriptionState;
 		position : ?FundingPosition;
 		role : ?Role;
+		/// When a reservation lapses, as the engine canister quoted it: the
+		/// only end a purchase's page is held to. `null` for an engine not a
+		/// standing reservation, and from an engine canister before the field.
+		reservation_expires_at : ?Types.Timestamp;
 	};
 
 	/// `getEngineFunding`'s question: the engine, and the principal whose role

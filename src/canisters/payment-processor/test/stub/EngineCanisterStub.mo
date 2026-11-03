@@ -2,9 +2,9 @@
 /// suite: the public reads the processor makes — `getEngineFunding` (with
 /// the named principal's role), `listFundingPositions` and
 /// `getFundingPosition` — with positions a test sets (their reading stamped
-/// when set), engines it knows but does not bill yet (a reservation), engines
-/// being deleted, and who manages each; `rate`, the cycles/USD rate a test
-/// sets (none until it does); and `tickSubscription`, which only
+/// when set), engines it knows but does not bill yet (a reservation, with the
+/// end its quote stands until), engines being deleted, and who manages
+/// each; `rate`, the cycles/USD rate a test sets (none until it does); and `tickSubscription`, which only
 /// records who it was asked for (or refuses, as a test sets). The subaccount derivation is the real module's, so the
 /// suite checks the processor against the engine canister's own arithmetic.
 /// Compiled at test time by `common::motoko::compile_actor`; not part of any
@@ -54,6 +54,9 @@ persistent actor self {
 	var reserved : [Types.SubscriptionId] = [];
 	/// The engine each reserved subscription is for, when a test named one.
 	var reservedEngines : [(Types.EngineId, Types.SubscriptionId)] = [];
+	/// When each reserved engine's reservation lapses, as its quote says;
+	/// none is a reservation that has lapsed.
+	var reservationEnds : [(Types.EngineId, ?Types.Timestamp)] = [];
 	/// Engines whose teardown is in flight: `getEngineFunding` answers them
 	/// `#Deleting`.
 	var deleting : [Types.EngineId] = [];
@@ -116,10 +119,27 @@ persistent actor self {
 		reserved := Array.concat(Array.filter<Types.SubscriptionId>(reserved, func r = r != id), [id]);
 	};
 
-	/// A reservation for an engine, as `reserveEngine` makes one.
+	/// A reservation for an engine, as `reserveEngine` makes one, standing
+	/// two hours.
 	public func reserveEngine(id : Types.SubscriptionId, engineId : Types.EngineId) : async () {
 		reserved := Array.concat(Array.filter<Types.SubscriptionId>(reserved, func r = r != id), [id]);
 		reservedEngines := Array.concat(Array.filter<(Types.EngineId, Types.SubscriptionId)>(reservedEngines, func(e, _) = e != engineId), [(engineId, id)]);
+		setEnd(engineId, ?Int.toInt64(Time.now() + 2 * 3_600_000_000_000));
+	};
+
+	func setEnd(engineId : Types.EngineId, end : ?Types.Timestamp) {
+		reservationEnds := Array.concat(Array.filter<(Types.EngineId, ?Types.Timestamp)>(reservationEnds, func(e, _) = e != engineId), [(engineId, end)]);
+	};
+
+	/// Move the reservation's end, or lapse it with none.
+	public func setReservationEnd(engineId : Types.EngineId, end : ?Types.Timestamp) : async () = async setEnd(engineId, end);
+
+	/// The end `getEngineFunding` answers for the engine's reservation.
+	public query func reservationEnd(engineId : Types.EngineId) : async ?Types.Timestamp = async endOf(engineId);
+
+	func endOf(engineId : Types.EngineId) : ?Types.Timestamp {
+		for ((e, end) in reservationEnds.vals()) if (e == engineId) return end;
+		null;
 	};
 
 	/// Forget the subscription altogether, as a purged reservation is.
@@ -229,6 +249,7 @@ persistent actor self {
 				state = if (teardown) #Deleting({ cause = #Deleted }) else #Active;
 				position = ?p;
 				role = roleOf(p.subscription_id, args.principal);
+				reservation_expires_at = null;
 			});
 		};
 		for ((e, id) in reservedEngines.vals()) {
@@ -238,6 +259,7 @@ persistent actor self {
 				state = if (teardown) #Deleting({ cause = #Canceled }) else #Pending;
 				position = null;
 				role = roleOf(id, args.principal);
+				reservation_expires_at = if (teardown) null else endOf(engineId);
 			});
 		};
 		#err(#NotFound);

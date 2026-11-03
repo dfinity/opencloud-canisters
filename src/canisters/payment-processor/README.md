@@ -1,5 +1,10 @@
 # payment-processor
 
+> This folder is published as is, with every OpenCloud release, to
+> [dfinity/opencloud-public](https://github.com/dfinity/opencloud-public),
+> private for now and public later: write the code, its comments and this
+> README for its readers. Changes are made in OpenCloud's own repository.
+
 The canister a payment processor runs. Every processor (DFINITY first, others
 later) runs this same code with its own Stripe account, fee and cycles
 account. **The processor owns the money** (slim payments,

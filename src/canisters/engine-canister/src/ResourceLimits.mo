@@ -18,6 +18,16 @@ module {
 
 	let GIB : Nat64 = 1_073_741_824;
 
+	/// The state limit a subnet record that sets none (or sets `0`) gets:
+	/// the replica's `SUBNET_MEMORY_CAPACITY`.
+	public let PROTOCOL_MAXIMUM_STATE_SIZE : Nat64 = 2_199_023_255_552; // 2 TiB
+
+	/// A subnet's state limit in bytes from its record's
+	/// `maximum_state_size`, the protocol default in place of `0`.
+	public func stateCapacity(maximumStateSize : Nat64) : Nat64 {
+		if (maximumStateSize == 0) PROTOCOL_MAXIMUM_STATE_SIZE else maximumStateSize;
+	};
+
 	/// RAM and NVMe in GiB each node type carries. Plain `#type4` reads as
 	/// hperf, as the backend maps it. Dense has none: it has the headroom to
 	/// keep the protocol defaults.

@@ -1515,8 +1515,11 @@ shared actor class PaymentProcessor(initArgs : ?Types.InitArgs) = self {
 		// A running engine the canister does not bill (free, a voucher's) has
 		// nothing for cycles to pay.
 		if (not reserved and f.position == null) return #err(#invalid("the engine canister does not bill this engine"));
-		let reservationEnd = if (reserved) args.expires_at else null;
-		if (reserved and reservationEnd == null) return #err(#invalid("a reserved engine's funding names when its reservation lapses (expires_at)"));
+		// The engine canister's end, never the buyer's: a page holds its cycles
+		// in `committed` until it closes, so an end the buyer chose could keep
+		// the float from every other buyer for a day off a free reservation.
+		let reservationEnd = if (reserved) f.reservation_expires_at else null;
+		if (reserved and reservationEnd == null) return #err(#invalid("the engine's reservation has lapsed; reserve it again"));
 		let pageExpiry = switch (Pricing.fundingPageExpiry(nowSeconds(), reservationEnd, settings.checkout_expiry_seconds)) {
 			case (?at) at;
 			case null return #err(#invalid("the reservation lapses too soon for a page Stripe keeps open 30 minutes"));
@@ -2320,7 +2323,6 @@ shared actor class PaymentProcessor(initArgs : ?Types.InitArgs) = self {
 				cycles = money.cycles;
 				code = null;
 				save_method = false;
-				expires_at = null;
 				return_url = "";
 				topup = null;
 				use_saved_method = ?true;

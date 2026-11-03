@@ -152,6 +152,9 @@ module {
 		subnet_type : SubnetType;
 		is_halted : Bool;
 		subnet_admins : [Principal];
+		/// `resource_limits.maximum_state_size`, in bytes. `0` where the
+		/// record sets none, which the protocol reads as its own default.
+		maximum_state_size : Nat64;
 	};
 
 	public type Gps = {
@@ -281,6 +284,10 @@ module {
 	let SUBNET_REPLICA_VERSION_ID_FIELD : Nat64 = 9;
 	let SUBNET_TYPE_FIELD : Nat64 = 15;
 	let SUBNET_IS_HALTED_FIELD : Nat64 = 17;
+	let SUBNET_RESOURCE_LIMITS_FIELD : Nat64 = 34;
+
+	// `ResourceLimits`.
+	let RESOURCE_LIMITS_MAXIMUM_STATE_SIZE_FIELD : Nat64 = 1;
 
 	// `DataCenterRecord`.
 	let DC_ID_FIELD : Nat64 = 1;
@@ -836,6 +843,7 @@ module {
 		var subnetType : SubnetType = #unspecified;
 		var isHalted = false;
 		let admins = List.empty<Principal>();
+		var maximumStateSize : Nat64 = 0;
 		while (not reader.atEnd()) {
 			let tag = switch (reader.tag()) {
 				case (?t) t;
@@ -866,6 +874,14 @@ module {
 					case (?p) List.add(admins, p);
 					case null return malformed("subnet_admins");
 				};
+			} else if (tag.field == SUBNET_RESOURCE_LIMITS_FIELD and tag.wire == Protobuf.WIRE_LENGTH_DELIMITED) {
+				switch (reader.lengthDelimited()) {
+					case null return malformed("resource_limits");
+					case (?bytes) switch (decodeMaximumStateSize(bytes)) {
+						case (?size) maximumStateSize := size;
+						case null return malformed("resource_limits");
+					};
+				};
 			} else if (not reader.skip(tag.wire)) {
 				return malformed("subnet field " # Nat64.toText(tag.field));
 			};
@@ -876,6 +892,7 @@ module {
 			subnet_type = subnetType;
 			is_halted = isHalted;
 			subnet_admins = List.toArray(admins);
+			maximum_state_size = maximumStateSize;
 		});
 	};
 
@@ -1151,6 +1168,23 @@ module {
 			};
 		};
 		principal;
+	};
+
+	/// A `ResourceLimits` message's `maximum_state_size`, `0` where it sets
+	/// none; every other field is skipped.
+	func decodeMaximumStateSize(bytes : [Nat8]) : ?Nat64 {
+		let reader = Protobuf.Reader(bytes);
+		var size : Nat64 = 0;
+		while (not reader.atEnd()) {
+			let ?tag = reader.tag() else return null;
+			if (tag.field == RESOURCE_LIMITS_MAXIMUM_STATE_SIZE_FIELD and tag.wire == Protobuf.WIRE_VARINT) {
+				let ?raw = reader.varint() else return null;
+				size := raw;
+			} else if (not reader.skip(tag.wire)) {
+				return null;
+			};
+		};
+		?size;
 	};
 
 	func decodeGps(bytes : [Nat8]) : ?Gps {

@@ -120,8 +120,6 @@ type FundArgs = record {
 	code : opt text;
 	// Keep the payment method for automatic top-up.
 	save_method : bool;
-	// A reserved engine's reservation end; the page closes 5 minutes before.
-	expires_at : opt Timestamp;
 	return_url : text;
 	// The engine's automatic top-up, set as setTopup would once the payment
 	// is delivered, owned by the payer; the method is kept whatever

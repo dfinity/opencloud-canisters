@@ -1,5 +1,10 @@
 # engine-canister (Motoko)
 
+> This folder is published as is, with every OpenCloud release, to
+> [dfinity/opencloud-public](https://github.com/dfinity/opencloud-public),
+> private for now and public later: write the code, its comments and this
+> README for its readers. Changes are made in OpenCloud's own repository.
+
 Authoritative record and lifecycle for engines. First step in moving
 the engine-lifecycle logic out of the Rust backend and onto the
 Internet Computer.
@@ -116,8 +121,8 @@ bills** (free, voucher or backfilled: made by `createEngine` or
   Terminal states are **collapsed** into `#Terminated` carrying the cause
   (`#Cancelled` = commercial end, `#Deleted` = subnet torn down) and the
   time (decision Q10). `#Frozen` is a managed engine halted for
-  non-payment: at its halt line (below), or by an admin's
-  `freezeSubscription` / `reactivateSubscription`. Nothing enters `#Canceling` any more: a delete
+  non-payment, only at its halt line (below); a platform admin can resume
+  it by hand (`reactivateSubscription`), never halt it. Nothing enters `#Canceling` any more: a delete
   from before the managed teardown left rows there, and they keep their
   ways out. `#Deleting` is a canister-managed teardown in
   flight — the engine goes, and the row waits there until the controller
@@ -180,8 +185,7 @@ fallback. Prices are **cycles per day** (`Nat`), and every stored price keeps
 - **Node type** is a `NodeType` variant mirroring the registry
   `node_reward_type` values (`#type4`, `#type4_1 … #type4_5`), so callers pass
   a well-formed type rather than an unvalidated string. Plain `#type4` is
-  priced only for the engines adopted on it (dfinity-prod and the Pakistan
-  engine); the backend sells none of it.
+  priced only for the engines adopted on it; the backend sells none of it.
 - **One flat store** (`Marketplace.mo`): `prices : Map<Text, PriceEntry>`
   keyed by a flattened composite of increasing specificity, plus
   `vettedProviders` (the principals allowed to self-serve). The key is:
@@ -295,10 +299,11 @@ neither is an engine nothing bills: `#Active` from `createEngine` or
 `reserveNodes` / `cancelReservation` / `forceTerminateManagedSubscription` /
 `changeSubnetMembershipManaged` / `changeEngineNodes` / `tickSubscription`
 are the managed side; `createEngine` / `backfillEngine` make the other kind.
-`freezeSubscription` /
-`reactivateSubscription` are the halt for non-payment and its resume by a
-platform admin's hand, on a row the canister bills: they refuse a row with no
-open cycle (`#InvalidTransition`), a free engine or a parked one alike.
+`reactivateSubscription` is the resume from a halt for non-payment by a
+platform admin's hand, on a row the canister bills: it refuses a row with no
+open cycle (`#InvalidTransition`), a free engine or a parked one alike. There
+is no halt by hand: only the halt line its owner draws halts an engine, so no
+platform halt is left for that owner to undo.
 
 **The halt line** (`Halts.mo`). An engine's owner or admin draws it with
 `setHaltDays` — one to thirty days; none by default, and `null` rubs it out.
@@ -334,7 +339,7 @@ does not move.
 > `hardDeleteEngine` and `backfillEngine` refuse a managed or parked row
 > (delete it first); the two deletes take the engine's write claim, so
 > neither interleaves with a managed step's await. A managed row halted for
-> non-payment (`freezeSubscription`) bills exactly like an active one — its
+> non-payment (at its halt line) bills exactly like an active one — its
 > nodes are held whether or not the subnet serves.
 
 **The machine** (`Lifecycle.mo`): one function per state, and a driver.
@@ -563,8 +568,8 @@ one consequence of it without changing a decision:
   in its state: a plain `#Active`, alive, unmanaged, exactly the shape of an
   engine nothing bills, or a `#Frozen` whose subnet stays halted, since
   `reactivateSubscription` resumes only a row the canister bills. Every
-  later pass leaves it alone, and so do `freezeSubscription`,
-  `backfillEngine` and `hardDeleteEngine`, which refuse a parked row: its
+  later pass leaves it alone, and so do `backfillEngine` and
+  `hardDeleteEngine`, which refuse a parked row: its
   record is the only one naming the subnet it runs on. The drain is recorded
   (`DeferredDeletion`: subscription, engine, subnet, cause `#Drained`, and
   `deferred_at`, the instant of the check) and `listDeferredDeletions` is the
@@ -662,7 +667,7 @@ between would count the money twice — gone from the balance and still pending
 — and a solvent engine would read as short and be torn down. With the claim,
 a step and an in-flight payout on the same engine never interleave. The halt
 for non-payment takes part in the same claim — the tick's halt line, and
-`freezeSubscription` and `reactivateSubscription`, managed rows only, hold it
+`reactivateSubscription`, managed rows only, hold it
 across their controller call — so a membership change or an adoption finds the row where its
 pre-await check left it. Nodes are
 guarded the same way across a call: a reserve holds its nodes from the
@@ -1445,7 +1450,9 @@ when it knows only the engine: the subscription, its billing account (the one
 `billingAccount` names, the only account a processor sends cycles to), its
 state, and the position `getFundingPosition` would answer — `null` where that
 one refuses, so a reservation no tick has read yet is answered
-too, `#Pending`. `#NotFound` for an engine id never seen and for a
+too, `#Pending`, with the end its quote stands until
+(`reservation_expires_at`): the processor closes its page ahead of that end,
+never ahead of one its buyer names. `#NotFound` for an engine id never seen and for a
 subscription that ended, which the processor reads as gone and refunds.
 With a principal named it also answers that principal's own role on the
 engine (`role`, `null` for none): what a processor checks before it adds

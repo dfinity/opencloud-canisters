@@ -112,6 +112,10 @@ type EngineSubnet = record {
 	// "" on an engine that runs the standard engine version.
 	replica_version : text;
 	halted : bool;
+	// The subnet's state limit in bytes (resource_limits.maximum_state_size),
+	// the protocol's 2 TiB where the record sets none. Apps can fill it less
+	// the replica's 10 GiB reservation for responses.
+	maximum_state_size : opt nat64;
 };
 
 type CreateEngineArgs = record {
@@ -720,6 +724,10 @@ type EngineFunding = record {
 	// The named principal's own role on the engine; null when it has none,
 	// or when no principal was named.
 	role : opt Role;
+	// When a reserved engine's reservation lapses: its quote's expires_at, the
+	// end a processor's page closes ahead of. null for any engine not a
+	// standing reservation, and from a canister before this field.
+	reservation_expires_at : opt Timestamp;
 };
 
 // getEngineFunding's question: the engine, and optionally a principal whose
@@ -1232,7 +1240,6 @@ service : (InitArgs) -> {
 	// answered as it is.
 	deleteEngine : (EngineId) -> (EngineResult);
 	updateSubnetAdmins : (EngineId, vec principal) -> (PrincipalListResult);
-	setSubnetHalted : (EngineId, bool) -> (UnitResult);
 	// Set the state limits of the engine's subnet (platform admin only).
 	// FromNodes sizes them off its smallest node, read from the registry copy;
 	// dense nodes only put them back to the protocol defaults. Custom sets the
@@ -1376,15 +1383,12 @@ service : (InitArgs) -> {
 	backfillEngine : (BackfillEngineArgs) -> (UnitResult);
 	hardDeleteEngine : (EngineId) -> (UnitResult);
 
-	// The halt for non-payment by hand (platform-admin only): Active ->
-	// Frozen and back, which the canister otherwise makes on its own at the
-	// engine's halt line (setHaltDays). The engine's next tick holds it to
-	// that line again, so a halt by hand lasts while the line agrees. Both
-	// also halt/unhalt the subnet (proxy update_subnet to the shell,
-	// controller-first) and refuse a row with no open billing cycle
-	// (InvalidTransition), a parked engine included. setSubnetHalted stays as
-	// the standalone admin escape hatch.
-	freezeSubscription : (SubscriptionId) -> (SubscriptionResult);
+	// The resume after a halt for non-payment, by hand (platform-admin only):
+	// Frozen -> Active, which the canister otherwise makes on its own once the
+	// engine is past its halt line (setHaltDays). It also unhalts the subnet
+	// (proxy update_subnet to the shell, controller-first) and refuses a row
+	// with no open billing cycle (InvalidTransition), a parked engine
+	// included. Only the halt line halts an engine: there is no halt by hand.
 	reactivateSubscription : (SubscriptionId) -> (SubscriptionResult);
 
 	// Subscription reads (platform admin)

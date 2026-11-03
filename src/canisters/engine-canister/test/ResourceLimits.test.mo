@@ -43,4 +43,8 @@ let defaults : Types.ResourceLimits = { maximum_state_size = ?0; maximum_state_d
 assert ResourceLimits.forSubnet([#type4_5]) == defaults;
 assert ResourceLimits.forSubnet([]) == defaults;
 
+// A record's state limit as the replica reads it: `0` is the protocol's 2 TiB.
+assert ResourceLimits.stateCapacity(0) == 2_199_023_255_552;
+assert ResourceLimits.stateCapacity(32_212_254_720) == 32_212_254_720;
+
 Debug.print("ENGINE CANISTER RESOURCE LIMITS OK");

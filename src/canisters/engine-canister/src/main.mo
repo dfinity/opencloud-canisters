@@ -411,7 +411,7 @@ shared ({ caller = installer }) actor class EngineCanister(
 
 	// --- subscription transition orchestration ---
 
-	/// Platform-admin gate + load, shared by the transition endpoints.
+	/// Platform-admin gate + load for `reactivateSubscription`.
 	private func loadForTransition(caller : Principal, id : Types.SubscriptionId) : Types.Result<Types.Subscription> {
 		if (not authService.isPlatformAdmin(caller)) return #err(#Unauthorized);
 		switch (subscriptionService.get(id)) {
@@ -422,9 +422,11 @@ shared ({ caller = installer }) actor class EngineCanister(
 
 	/// Halt/unhalt the subscription's engine subnet via the controller.
 	/// Called controller-first by the halt and resume of a billed engine
-	/// (`freezeSubscription` / `reactivateSubscription`; persist only on
-	/// `#ok`); no-op when the engine has no subnet or is gone. Idempotent at
-	/// the shell (`is_halted` is set-to-value).
+	/// (its halt line, [holdHaltLine], and `reactivateSubscription`; persist
+	/// only on `#ok`); no-op when the engine has no subnet or is gone. The
+	/// only way this canister halts a subnet: a halt follows the halt line
+	/// the engine's owner drew, so no platform halt is left for that owner
+	/// to undo. Idempotent at the shell (`is_halted` is set-to-value).
 	private func haltSubnetForSubscription(sub : Types.Subscription, halted : Bool) : async* Types.Result<()> {
 		let subnetId = switch (engineService.get(sub.engine_id)) {
 			case (?{ subnet_id = ?sid }) sid;
@@ -1281,26 +1283,6 @@ shared ({ caller = installer }) actor class EngineCanister(
 		#ok(aclAdmins);
 	};
 
-	/// Halt or unhalt the engine's subnet through the controller shell.
-	/// Platform-admin only — halt is a system operation (freeze on
-	/// missed payment / unfreeze on reactivation), not user-driven, so
-	/// engine owners and admins do NOT have access.
-	/// No-op (returns `#ok(())`) if the engine has no `subnet_id` yet.
-	public shared ({ caller }) func setSubnetHalted(
-		id : Types.EngineId,
-		halted : Bool
-	) : async Types.Result<()> {
-		if (not authService.isPlatformAdmin(caller)) return #err(#Unauthorized);
-		let engine = switch (engineService.get(id)) {
-			case (?e) e;
-			case null return #err(#NotFound);
-		};
-		switch (engine.subnet_id) {
-			case null #ok(()); // nothing to halt yet
-			case (?sid) await* Controller.updateSubnet(requireController(), sid, null, ?halted);
-		};
-	};
-
 	/// Set the state limits of the engine's subnet through the controller
 	/// shell. `#FromNodes` sizes them off the engine's smallest node, read
 	/// from the registry copy; dense nodes only put them back to the protocol
@@ -1692,45 +1674,19 @@ shared ({ caller = installer }) actor class EngineCanister(
 	// managed teardowns); the machine moves a managed row between. The halt
 	// for non-payment is the tick's, not the machine's: it holds a billed
 	// engine to the halt line its owner drew ([holdHaltLine], `setHaltDays`).
-	// A platform admin can halt or resume one by hand too; both refuse any
-	// row the canister does not bill.
-
-	/// Halt an engine the canister bills, for non-payment: `#Active →
-	/// #Frozen`, halting its subnet. The row bills on as before, its nodes
-	/// held whether or not the subnet serves. The engine's next tick holds it
-	/// to its halt line, so one with no line, or still outside it, runs again
-	/// then: a halt by hand lasts while the line agrees. A row with no
-	/// open cycle — a free engine, or one a drain parked — is refused with
-	/// `#InvalidTransition`: nothing bills that row, so no payment could ever
-	/// resume it. Guard first, so an illegal transition never hits the
-	/// controller, then [halt]. Platform-admin only.
-	public shared ({ caller }) func freezeSubscription(
-		id : Types.SubscriptionId
-	) : async Types.Result<Types.Subscription> {
-		let sub = switch (loadForTransition(caller, id)) {
-			case (#err e) return #err(e);
-			case (#ok s) s;
-		};
-		if (not billingService.hasOpenCycle(id)) {
-			return #err(#InvalidTransition("subscription is not canister-managed"));
-		};
-		switch (subscriptionService.check(sub, #Frozen, now())) {
-			case (#err e) return #err(e);
-			case (#ok _) ();
-		};
-		if (not writeClaims.claim(id)) return #err(Claims.BUSY);
-		try { await* halt(sub, caller) } finally { writeClaims.release(id) };
-	};
+	// Nothing else halts one: a platform admin can only resume it by hand,
+	// and that refuses any row the canister does not bill.
 
 	/// Resume an engine the canister bills once it is paid for again:
 	/// `{#Canceling, #Frozen} → #Active`. Unhalts the subnet only when
 	/// coming from `#Frozen` (the only state that halted it) — a
 	/// `#Canceling` row, left by a delete from before the managed teardown,
-	/// never halted, so it skips the controller entirely. Refused like
-	/// [freezeSubscription] on a row with no open cycle: a halted engine a
-	/// drain parked keeps its `#Frozen` and stays halted until an admin
-	/// decides — `adoptEngine` brings it back under billing, after which its
-	/// tick resumes it once its balance is past its halt line, and
+	/// never halted, so it skips the controller entirely. Refused with
+	/// `#InvalidTransition` on a row with no open cycle — a free engine, or
+	/// one a drain parked: nothing bills it. A halted engine a drain parked
+	/// keeps its `#Frozen` and stays halted until an admin decides —
+	/// `adoptEngine` brings it back under billing, after which its tick
+	/// resumes it once its balance is past its halt line, and
 	/// `executeDeferredDeletion` ends it. Platform-admin only.
 	public shared ({ caller }) func reactivateSubscription(
 		id : Types.SubscriptionId
@@ -3808,12 +3764,14 @@ shared ({ caller = installer }) actor class EngineCanister(
 	/// account (`billingAccount`), its state, and the funding position
 	/// `getFundingPosition` would answer, `null` where that one refuses. A
 	/// reserved engine is answered too, `#Pending` — it is what a purchase
-	/// funds. `#NotFound` for an engine id never seen and for a subscription
-	/// that ended (its reservation lapsed or was cancelled, its engine
-	/// deleted), as `getFundingPosition` answers it: what a processor reads as
-	/// gone, refunding a payment it can no longer deliver. Open to anyone,
-	/// like the reads it gathers: an engine id is a random string, and a
-	/// billed engine's is on `listFundingPositions` already.
+	/// funds — with the end of its reservation, so a processor never takes
+	/// that end from its buyer. `#NotFound` for an engine id never seen and
+	/// for a subscription that ended (its reservation lapsed or was
+	/// cancelled, its engine deleted), as `getFundingPosition` answers it:
+	/// what a processor reads as gone, refunding a payment it can no longer
+	/// deliver. Open to anyone, like the reads it gathers: an engine id is a
+	/// random string, and a billed engine's is on `listFundingPositions`
+	/// already.
 	///
 	/// With a principal named, it also answers that principal's own role on
 	/// the engine (`Auth.aclRole`): what a processor checks before it adds
@@ -3833,6 +3791,10 @@ shared ({ caller = installer }) actor class EngineCanister(
 			position = if (lifecycle.isTracked(sub.id)) lifecycle.snapshotPosition(sub) else null;
 			role = switch (args.principal) {
 				case (?p) authService.aclRole(p, args.engine_id);
+				case null null;
+			};
+			reservation_expires_at = switch (pendingReservationOf(args.engine_id)) {
+				case (?quote) ?quote.expires_at;
 				case null null;
 			};
 		});

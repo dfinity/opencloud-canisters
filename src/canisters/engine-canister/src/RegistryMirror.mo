@@ -26,6 +26,7 @@ import Set "mo:core/Set";
 import Text "mo:core/Text";
 
 import Registry "./Registry";
+import ResourceLimits "./ResourceLimits";
 import Types "./Types";
 
 module {
@@ -282,8 +283,8 @@ module {
 		};
 
 		/// The subnet `subnetId` as an engine's view answers it
-		/// (`getEngineViews`): its members, its replica version and whether
-		/// it is halted. `null` when the subnet list does not name it, or the
+		/// (`getEngineViews`): its members, its replica version, whether it
+		/// is halted and its state limit. `null` when the subnet list does not name it, or the
 		/// list or its record is missing or can't be read.
 		public func subnet(subnetId : Principal) : ?Types.EngineSubnet {
 			let #ok(listed) = subnetList() else return null;
@@ -294,6 +295,7 @@ module {
 				node_ids = record.membership;
 				replica_version = record.replica_version_id;
 				halted = record.is_halted;
+				maximum_state_size = ?ResourceLimits.stateCapacity(record.maximum_state_size);
 			};
 		};
 

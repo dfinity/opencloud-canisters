@@ -1,9 +1,9 @@
 /// Migration 13 — plain `type4` nodes can be priced.
 ///
-/// `NodeType` gains `#type4`, the registry class the engines adopted on it
-/// run on (dfinity-prod and the Pakistan engine), so a `type4` price row can
-/// bill them. Like a dense node, a `type4` node pays its provider nothing: its
-/// whole gross burns (`Payments.rewardsProvider`). moc refuses the widening as
+/// `NodeType` gains `#type4`, the registry class some adopted engines run
+/// on, so a `type4` price row can bill them. Like a dense node, a `type4`
+/// node pays its provider nothing: its whole gross burns
+/// (`Payments.rewardsProvider`). moc refuses the widening as
 /// an implicit upgrade (M0170: the element type of a mutable `Map` is
 /// invariant), so every price row, quote and billing cycle is re-emitted at
 /// the widened type, unchanged.

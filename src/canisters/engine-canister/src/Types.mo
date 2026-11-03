@@ -121,6 +121,10 @@ module {
 		/// `""` on an engine that runs the standard engine version.
 		replica_version : Text;
 		halted : Bool;
+		/// The subnet's state limit in bytes, the protocol default where its
+		/// record sets none. Optional so a reader built before the field
+		/// still decodes an older canister's answer.
+		maximum_state_size : ?Nat64;
 	};
 
 	/// Data supplied at engine creation. The canister persists only
@@ -866,6 +870,11 @@ module {
 		/// The named principal's own role on the engine; `null` when it has
 		/// none, or when no principal was named.
 		role : ?Role;
+		/// When a reserved engine's reservation lapses: its quote's
+		/// `expires_at`, the end a processor's page closes ahead of. `null`
+		/// for any engine not a standing reservation, and from a canister
+		/// before this field.
+		reservation_expires_at : ?Timestamp;
 	};
 
 	/// `getEngineFunding`'s question: the engine, and optionally a

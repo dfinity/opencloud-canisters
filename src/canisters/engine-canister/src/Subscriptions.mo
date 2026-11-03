@@ -184,7 +184,7 @@ module {
 			switch (from, to) {
 				case (#Pending, #ReadyToCreate or #Terminated _) true;
 				case (#ReadyToCreate, #Active or #Deleting _ or #Terminated _) true;
-				// #Frozen: the halt for non-payment (the halt line, freezeSubscription).
+				// #Frozen: the halt for non-payment (the halt line).
 				case (#Active, #Deleting _ or #Frozen or #Terminated _) true;
 				// #Active: the resume once paid (the halt line, reactivateSubscription).
 				case (#Frozen, #Deleting _ or #Active or #Terminated _) true;
