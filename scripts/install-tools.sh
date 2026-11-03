@@ -34,6 +34,9 @@ fetch() {
 fetch "https://github.com/dfinity/icp-cli/releases/download/v${ICP_CLI_VERSION}/icp-cli-x86_64-unknown-linux-gnu.tar.xz" "$ICP_CLI_SHA256" icp
 fetch "https://github.com/dfinity/ic-wasm/releases/download/${IC_WASM_VERSION}/ic-wasm-x86_64-unknown-linux-gnu.tar.xz" "$IC_WASM_SHA256" ic-wasm
 npm install --global --silent "ic-mops@${MOPS_VERSION}"
-(cd "$root" && rustup toolchain install --profile minimal "$(sed -n 's/^channel = "\(.*\)"$/\1/p' rust-toolchain.toml)")
+# The first `cargo` run in the repository installs what rust-toolchain.toml
+# lists beyond the minimal profile; run it here, so the builds `icp build` runs
+# in parallel do not race to install it and record an empty version.
+(cd "$root" && rustup toolchain install --profile minimal "$(sed -n 's/^channel = "\(.*\)"$/\1/p' rust-toolchain.toml)" && cargo --version)
 
 echo "Installed icp $ICP_CLI_VERSION and ic-wasm $IC_WASM_VERSION in $bin_dir, mops $MOPS_VERSION with npm"

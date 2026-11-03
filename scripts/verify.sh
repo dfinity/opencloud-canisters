@@ -8,6 +8,10 @@ cd "$(dirname "$0")/.."
 
 canisters=(engine-canister engine-operator payment-processor)
 mops install
+# What each wasm's `cargo:version` will say. It must be the release's
+# (rust-toolchain.toml), and running it once before the parallel builds settles
+# any install rustup still has to do.
+cargo --version
 icp build "${canisters[@]}"
 
 status=0

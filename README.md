@@ -3,11 +3,11 @@
 The source of the canisters [OpenCloud](https://opencloud.org) runs on the
 Internet Computer, as each OpenCloud release builds and deploys them:
 
-| Canister                                                      | What it does                                                                                                                                                                     | On mainnet                                                                                                  |
-| ------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------- |
-| [`engine-canister`](src/canisters/engine-canister)            | The record of every engine: its owner, its nodes and their prices, its lifecycle, and the cycles it is billed.                                                                   | [`q6cfj-fyaaa-aaaar-qb77q-cai`](https://dashboard.internetcomputer.org/canister/q6cfj-fyaaa-aaaar-qb77q-cai) |
-| [`engine-operator`](src/canisters/engine-operator)            | Installed on every engine by the engine canister: the engine's members and their roles, its custom domains, its name.                                                            | one per engine                                                                                              |
-| [`payment-processor`](src/canisters/payment-processor)        | Takes card payments on Stripe's hosted pages, runs automatic top-ups, and sends the cycles bought to the engine's billing account.                                              | [`rqkqg-niaaa-aaaay-aadpa-cai`](https://dashboard.internetcomputer.org/canister/rqkqg-niaaa-aaaay-aadpa-cai) |
+| Canister                                               | What it does                                                                                                                                               | On mainnet                                                                                                   |
+| ------------------------------------------------------ | ---------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------ |
+| [`engine-canister`](src/canisters/engine-canister)     | The record of every engine: its owner, its nodes and their prices, its lifecycle, and the cycles it is billed.                                             | [`q6cfj-fyaaa-aaaar-qb77q-cai`](https://dashboard.internetcomputer.org/canister/q6cfj-fyaaa-aaaar-qb77q-cai) |
+| [`engine-operator`](src/canisters/engine-operator)     | Installed on every engine by the engine canister: the engine's members and their roles, the proposals they vote on, its canisters, and its custom domains. | one per engine                                                                                               |
+| [`payment-processor`](src/canisters/payment-processor) | Takes card payments on Stripe's hosted pages, runs automatic top-ups, and sends the cycles bought to the engine's billing account.                         | [`rqkqg-niaaa-aaaay-aadpa-cai`](https://dashboard.internetcomputer.org/canister/rqkqg-niaaa-aaaay-aadpa-cai) |
 
 ## How this repository is made
 
@@ -17,8 +17,9 @@ that repository's history. Changes are made there, so this repository takes no
 pull requests. Paths the code and READMEs mention outside `src/canisters/`
 (`src/backend/`, `local-env/`, `docs/ai/`) are in that repository.
 
-`engine-operator` is the operator the engine canister installs on new engines
-(`getOperatorWasmHash`), which can be older than the release's own.
+`engine-operator` is the build the engine canister installs on new engines (its
+`getOperatorWasmHash`), which can come from an earlier commit than the other
+two.
 
 [`release.json`](release.json) names the release and gives the sha256 of each
 wasm it built, the bytes OpenCloud deploys.

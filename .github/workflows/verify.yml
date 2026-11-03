@@ -1,7 +1,8 @@
 name: Verify
 
 # Rebuilds the canisters from this commit and checks them against the release
-# hashes in release.json, then reports whether mainnet runs them.
+# hashes in release.json, runs the Motoko unit tests, then reports whether
+# mainnet runs the release.
 
 on:
   push:
