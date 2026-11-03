@@ -735,7 +735,7 @@ module {
 				case (?n) return #err(#BadRequest("node " # Principal.toText(n) # " is not reserved for this engine; reserve it first"));
 				case null ();
 			};
-			let quoted = switch (await* quoteAdditions(sub.id, open, args.node_ids_add)) {
+			let quoted = switch (await* quoteAdditions(sub, open, args.node_ids_add)) {
 				case (#err e) return #err(e);
 				case (#ok q) q;
 			};
@@ -821,7 +821,7 @@ module {
 					required = 0;
 				});
 			};
-			let quoted = switch (quoteRegistryNodes(sub.id, open, args.node_ids_add, registryNode)) {
+			let quoted = switch (quoteRegistryNodes(sub, open, args.node_ids_add, registryNode)) {
 				case (#err e) return #err(e);
 				case (#ok q) q;
 			};
@@ -892,13 +892,18 @@ module {
 
 		/// Quotes for a change's additions ([planAdditions]), every node new to
 		/// the cycle and not reserved priced from the registry and the
-		/// marketplace ([priceNodes]), in the order it was asked.
-		func quoteAdditions(id : Types.SubscriptionId, cycle : Types.BillingCycle, nodeIds : [Principal]) : async* Types.Result<[Types.QuotedNode]> {
-			let plan = switch (planAdditions(id, cycle, nodeIds)) {
+		/// marketplace for the engine's owner ([priceNodes]), in the order it
+		/// was asked.
+		func quoteAdditions(sub : Types.Subscription, cycle : Types.BillingCycle, nodeIds : [Principal]) : async* Types.Result<[Types.QuotedNode]> {
+			let plan = switch (planAdditions(sub.id, cycle, nodeIds)) {
 				case (#err e) return #err(e);
 				case (#ok p) p;
 			};
-			let priced = switch (await* priceNodes(List.toArray(plan.unpriced))) {
+			let customer = switch (customerOf(sub)) {
+				case (#err e) return #err(e);
+				case (#ok c) c;
+			};
+			let priced = switch (await* priceNodes(List.toArray(plan.unpriced), customer)) {
 				case (#err e) return #err(e);
 				case (#ok p) p;
 			};
@@ -909,14 +914,18 @@ module {
 		/// ([priceRegistryNode]) rather than off the registry: what a query can
 		/// quote. Only the nodes left to price are looked up.
 		func quoteRegistryNodes(
-			id : Types.SubscriptionId,
+			sub : Types.Subscription,
 			cycle : Types.BillingCycle,
 			nodeIds : [Principal],
 			registryNode : Principal -> Types.Result<Types.RegistryNode>
 		) : Types.Result<[Types.QuotedNode]> {
-			let plan = switch (planAdditions(id, cycle, nodeIds)) {
+			let plan = switch (planAdditions(sub.id, cycle, nodeIds)) {
 				case (#err e) return #err(e);
 				case (#ok p) p;
+			};
+			let customer = switch (customerOf(sub)) {
+				case (#err e) return #err(e);
+				case (#ok c) c;
 			};
 			let priced = List.empty<Types.QuotedNode>();
 			for (nodeId in nodeIds.vals()) {
@@ -925,7 +934,7 @@ module {
 						case (#err e) return #err(e);
 						case (#ok n) n;
 					};
-					switch (priceRegistryNode(node)) {
+					switch (priceRegistryNode(node, customer)) {
 						case (#err e) return #err(e);
 						case (#ok q) List.add(priced, q);
 					};
@@ -999,7 +1008,7 @@ module {
 				case (#ok null) ();
 			};
 			let ?cycle = billing.openCycle(sub.id) else return #err(#BadRequest("engine is not canister-managed"));
-			let quoted = switch (await* quoteAdditions(sub.id, cycle, nodeIds)) {
+			let quoted = switch (await* quoteAdditions(sub, cycle, nodeIds)) {
 				case (#err e) return #err(e);
 				case (#ok q) q;
 			};
@@ -1091,7 +1100,7 @@ module {
 			sub : Types.Subscription,
 			engine : Types.Engine
 		) : async* Types.Result<Types.BillingCycle> {
-			let quoted = switch (await* priceNodes(engine.node_ids)) {
+			let quoted = switch (await* priceNodes(engine.node_ids, engine.owner)) {
 				case (#err e) return #err(e);
 				case (#ok q) q;
 			};
@@ -1115,7 +1124,8 @@ module {
 		// --- pricing (registry + marketplace) ---
 
 		/// Price every node from the registry's record of it — so a caller
-		/// cannot claim a node belongs to a cheaper provider.
+		/// cannot claim a node belongs to a cheaper provider — for `customer`,
+		/// the owner of the engine the nodes join.
 		///
 		/// The registry sits on another subnet, so each read is a cross-subnet
 		/// round trip. Read one after another, a quote for N nodes waited on
@@ -1128,13 +1138,13 @@ module {
 		/// The refusal is the one the reads made one after another would give:
 		/// the first node, in `nodeIds` order, that cannot be priced, and the
 		/// first thing wrong with it.
-		public func priceNodes(nodeIds : [Principal]) : async* Types.Result<[Types.QuotedNode]> {
+		public func priceNodes(nodeIds : [Principal], customer : Principal) : async* Types.Result<[Types.QuotedNode]> {
 			let out = List.empty<Types.QuotedNode>();
 			let operators = Map.empty<Principal, Registry.Result<Registry.Entry<Registry.NodeOperatorRecord>>>();
 			var from = 0;
 			while (from < nodeIds.size()) {
 				let to = Nat.min(from + MAX_REGISTRY_READS_IN_FLIGHT, nodeIds.size());
-				switch (await* priceBatch(nodeIds, from, to, operators, out)) {
+				switch (await* priceBatch(nodeIds, from, to, operators, out, customer)) {
 					case (#err e) return #err(e);
 					case (#ok) ();
 				};
@@ -1153,7 +1163,8 @@ module {
 			from : Nat,
 			to : Nat,
 			operators : Map.Map<Principal, Registry.Result<Registry.Entry<Registry.NodeOperatorRecord>>>,
-			out : List.List<Types.QuotedNode>
+			out : List.List<Types.QuotedNode>,
+			customer : Principal
 		) : async* Types.Result<()> {
 			let nodeReads = List.empty<async Registry.Result<Registry.Entry<Registry.NodeRecord>>>();
 			var i = from;
@@ -1200,7 +1211,7 @@ module {
 					case (#err e) return #err(#BadRequest("node operator " # Principal.toText(operatorId) # ": " # registryErrorText(e)));
 					case (#ok entry) entry.record;
 				};
-				switch (priceNode(nodeId, nodeType, operatorId, operator)) {
+				switch (priceNode(nodeId, nodeType, operatorId, operator, customer)) {
 					case (#err e) return #err(e);
 					case (#ok quoted) List.add(out, quoted);
 				};
@@ -1229,25 +1240,35 @@ module {
 			nodeId : Principal,
 			nodeType : Types.NodeType,
 			operatorId : Principal,
-			operator : Registry.NodeOperatorRecord
+			operator : Registry.NodeOperatorRecord,
+			customer : Principal
 		) : Types.Result<Types.QuotedNode> {
 			let ?provider = operator.node_provider_principal_id else return #err(#BadRequest("node operator " # Principal.toText(operatorId) # " has no provider"));
 			let dc = if (operator.dc_id == "") null else ?operator.dc_id;
-			priceRegistryNode({ node_id = nodeId; provider; node_type = nodeType; dc });
+			priceRegistryNode({ node_id = nodeId; provider; node_type = nodeType; dc }, customer);
 		};
 
-		/// A node's quote off the marketplace, by what the registry records of
-		/// it: its type, and its operator's provider and data centre.
-		func priceRegistryNode(node : Types.RegistryNode) : Types.Result<Types.QuotedNode> {
-			switch (marketplace.resolve(node.node_type, node.dc, node.provider)) {
+		/// A node's quote off the marketplace for `customer`, the owner of the
+		/// engine it joins ([Marketplace.Service.quote]), by what the registry
+		/// records of it: its type, and its operator's provider and data centre.
+		func priceRegistryNode(node : Types.RegistryNode, customer : Principal) : Types.Result<Types.QuotedNode> {
+			switch (marketplace.quote(node.node_type, node.dc, node.provider, customer)) {
 				case null #err(#BadRequest("no marketplace price for node " # Principal.toText(node.node_id)));
-				case (?entry) #ok({
+				case (?price) #ok({
 					node_id = node.node_id;
 					provider = node.provider;
 					node_type = node.node_type;
 					dc = node.dc;
-					price = entry.price;
+					price;
 				});
+			};
+		};
+
+		/// Whom an engine's nodes are priced for: its owner.
+		func customerOf(sub : Types.Subscription) : Types.Result<Principal> {
+			switch (engines.get(sub.engine_id)) {
+				case (?engine) #ok(engine.owner);
+				case null #err(#NotFound);
 			};
 		};
 

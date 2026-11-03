@@ -5,8 +5,9 @@
 /// also makes a creation for it forgotten; an engine with no operator waits
 /// out a grace from the first time it is found due; and an engine whose
 /// create failed waits, longer after each failure. Also pins the install
-/// arguments, which name the engine, and reading a subnet's admins
-/// off its registry record. Driven by the backend integration test
+/// arguments, which name the engine and carry the inference settings, which
+/// inference settings the operator takes, and reading a subnet's admins off
+/// its registry record. Driven by the backend integration test
 /// `engine_canister_operators_rules_tests` through `moc -r`; not part of the
 /// canister build.
 
@@ -64,6 +65,7 @@ let operators = Operators.Service(
 	{
 		controller = func() : Types.Result<Controller.Shell> = #err(#ControllerError("no controller here"));
 		wasm = func() : ?Operators.Wasm = wasm;
+		inference = func() : Operators.Inference = { iig_canister = null; providers = [] };
 		self = func() : Principal = owner;
 		now = func() : Int = clock;
 	}
@@ -166,8 +168,36 @@ switch (Registry.decodeSubnetAdmins("\fa\01\02\0a")) {
 	case (#err _) ();
 };
 
+// Inference settings the operator takes, or it would trap its install.
+assert Operators.isProviderBaseUrl("https://iig.example");
+assert Operators.isProviderBaseUrl("https://34-65-228-41.sslip.io/v1");
+assert Operators.isProviderBaseUrl("https://iig.example:8443/openai/v1/");
+let notBaseUrls = ["http://iig.example", "https://", "https:///", "https://iig.example//", "https://iig.example/v1//", "https://iig.example//v1", "https://iig.example/?x=1", "https://iig.example#frag", "https://user@iig.example", "iig.example"];
+for (url in notBaseUrls.vals()) {
+	if (Operators.isProviderBaseUrl(url)) Runtime.trap("not a base URL, yet passed: " # url);
+};
+assert Operators.isProviderId("iig");
+assert Operators.isProviderId("caffeine-2");
+for (id in ["", "-iig", "IIG", "iig_v1", "a-very-long-provider-id-past-32-chars"].vals()) {
+	if (Operators.isProviderId(id)) Runtime.trap("not a provider id, yet passed: " # id);
+};
+assert Operators.isProviderName("IIG");
+assert Operators.isProviderName("Internet Intelligence Gateway");
+for (name in ["", "   ", "a name that is far too long to show anywhere in a provider list, sorry"].vals()) {
+	if (Operators.isProviderName(name)) Runtime.trap("not a provider name, yet passed: " # name);
+};
+let iig = { id = "iig"; name = "IIG"; base_url = "https://iig.example/v1" };
+assert Operators.inferenceError({ iig_canister = null; providers = [iig] }) == null;
+assert Operators.inferenceError({ iig_canister = null; providers = [iig, iig] }) != null;
+assert Operators.inferenceError({ iig_canister = null; providers = [{ iig with name = "" }] }) != null;
+assert Operators.inferenceError({
+	iig_canister = null;
+	providers = [{ iig with base_url = "http://iig.example" }];
+}) != null;
+
 // An operator is installed knowing its engine, so its first member report
-// needs no subnet lookup, with the owner, the uploader and this canister.
+// needs no subnet lookup, with the owner, the uploader, this canister and the
+// inference settings.
 let installer = Principal.fromText("2ibo7-dia");
 let installedId = "active";
 let installed : Operators.OperatorInitArgs = {
@@ -175,7 +205,9 @@ let installed : Operators.OperatorInitArgs = {
 	platform_admin = ?installer;
 	engine_canister = ?subnet;
 	engine_id = ?installedId;
+	iig_canister = ?installer;
+	inference_providers = ?[iig];
 };
-assert Operators.initArgs(installedId, owner, installer, subnet) == installed;
+assert Operators.initArgs(installedId, owner, installer, subnet, { iig_canister = ?installer; providers = [iig] }) == installed;
 
 Debug.print("ENGINE CANISTER OPERATORS OK");

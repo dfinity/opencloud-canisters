@@ -47,7 +47,10 @@ module {
 	/// could later be paid ([Billing.accruals] asks this too, so the two
 	/// cannot drift). Nor does a plain `#type4` node: the engines adopted on
 	/// it pay their whole price to the burn.
-	public func rewardsProvider(node : Types.QuotedNode) : Bool = switch (node.node_type) {
+	public func rewardsProvider(node : Types.QuotedNode) : Bool = paysProvider(node.node_type);
+
+	/// [rewardsProvider] for a node type, before any node of it is quoted.
+	public func paysProvider(nodeType : Types.NodeType) : Bool = switch (nodeType) {
 		case (#type4 or #type4_5) false;
 		case _ true;
 	};

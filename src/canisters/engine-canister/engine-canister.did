@@ -166,6 +166,18 @@ type GetEngineOperatorBySubnetResult = record {
 	engine_operator_id : opt principal;
 };
 
+// id: 1 to 32 lowercase letters, digits and -. name: 1 to 64 characters.
+// base_url: OpenAI's style, the API version included
+// (https://host[:port][/path]).
+type InferenceProvider = record { id : text; name : text; base_url : text };
+
+// What every new engine-operator is installed with: engine-operator.did's
+// InitArgs.iig_canister and inference_providers.
+type OperatorInference = record {
+	iig_canister : opt principal;
+	providers : vec InferenceProvider;
+};
+
 // reportMembers's report: every member the engine's operator holds.
 type ReportMembersArgs = record {
 	engine_id : EngineId;
@@ -348,6 +360,48 @@ type AdminSetPriceArgs = record {
 };
 type AdminClearPriceArgs = record {
 	provider : opt principal;
+	node_type : NodeType;
+	dc : opt DatacenterId;
+};
+
+// A provider's price for one customer: the owner of the engine its nodes
+// join. Stored apart from the marketplace, keyed
+// "customer,provider,type[,dc]". A node is quoted at it only where it is
+// below the provider's public price, with the public price's network fee on
+// top, so a node given away (net_cycles = 0) still pays the fee.
+type CustomerPriceEntry = record {
+	customer : principal;
+	provider : principal;
+	node_type : NodeType;
+	// null for every datacenter of the provider.
+	dc : opt DatacenterId;
+	// The provider's payout for ONE DAY; 0 gives the node away.
+	net_cycles : CyclesAmount;
+	updated_at : Timestamp;
+};
+type SetCustomerPriceArgs = record {
+	customer : principal;
+	node_type : NodeType;
+	dc : opt DatacenterId;
+	// Per DAY, not per month.
+	net_cycles : CyclesAmount;
+};
+type ClearCustomerPriceArgs = record {
+	customer : principal;
+	node_type : NodeType;
+	dc : opt DatacenterId;
+};
+type AdminSetCustomerPriceArgs = record {
+	provider : principal;
+	customer : principal;
+	node_type : NodeType;
+	dc : opt DatacenterId;
+	// Per DAY, not per month.
+	net_cycles : CyclesAmount;
+};
+type AdminClearCustomerPriceArgs = record {
+	provider : principal;
+	customer : principal;
 	node_type : NodeType;
 	dc : opt DatacenterId;
 };
@@ -1018,6 +1072,7 @@ type NatResult = variant { ok : nat; err : EngineError };
 type RateResult = variant { ok : Rate; err : EngineError };
 
 type PriceEntryResult = variant { ok : PriceEntry; err : EngineError };
+type CustomerPriceEntryResult = variant { ok : CustomerPriceEntry; err : EngineError };
 
 type SubscriptionResult = variant { ok : Subscription; err : EngineError };
 type SubscriptionListResult = variant { ok : vec Subscription; err : EngineError };
@@ -1417,6 +1472,16 @@ service : (InitArgs) -> {
 	listProviderPrices : (principal) -> (vec PriceEntry) query;
 	listMarketplacePrices : () -> (vec MarketplaceEntry) query;
 
+	// Customer prices: a provider's price for one engine owner, vetted
+	// provider self-serve (keyed to the caller) or platform admin for any
+	// provider. Never for type4 or type4_5, which pay their provider nothing.
+	// Public read.
+	setCustomerPrice : (SetCustomerPriceArgs) -> (CustomerPriceEntryResult);
+	clearCustomerPrice : (ClearCustomerPriceArgs) -> (UnitResult);
+	adminSetCustomerPrice : (AdminSetCustomerPriceArgs) -> (CustomerPriceEntryResult);
+	adminClearCustomerPrice : (AdminClearCustomerPriceArgs) -> (UnitResult);
+	listCustomerPrices : () -> (vec CustomerPriceEntry) query;
+
 	// Derived funding subaccounts
 	billingSubaccount : (SubscriptionId) -> (blob) query;
 	freezeSubaccount : (SubscriptionId) -> (blob) query;
@@ -1702,6 +1767,11 @@ service : (InitArgs) -> {
 	getOperatorWasmHash : () -> (opt blob) query;
 	// Who uploaded it: new operators' platform admin and second controller.
 	getOperatorWasmUploader : () -> (opt principal) query;
+	// The inference settings every new operator is installed with; operators
+	// already installed keep theirs. Set: platform-admin only, and settings
+	// the operator would trap its install on are refused.
+	setOperatorInference : (OperatorInference) -> (UnitResult);
+	getOperatorInference : () -> (OperatorInference) query;
 	// Install the engine's operator, or finish an install a failure stopped:
 	// the NNS engine controller creates the canister on the engine's subnet,
 	// this canister installs the uploaded wasm, records it on the engine and

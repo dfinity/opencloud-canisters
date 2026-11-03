@@ -12,6 +12,15 @@
 /// hit (`resolve`). Defaults are just the bare-`type` rows, so there is
 /// no separate defaults store.
 ///
+/// A provider may also price its nodes for one customer, the owner of the
+/// engine they join, in a second store keyed `"customer,provider,type[,dc]"`:
+/// apart from the first because its readers walk the chain above over
+/// `listAll` as the price anyone pays. Both stores are public.
+/// `quote` prices a node for its customer: the customer's price with the
+/// public price's network fee on top, where it is below the public price —
+/// so a provider can discount its own share, down to giving it away, but
+/// never the protocol's, and never raise its price for one customer.
+///
 /// The network fee (a `Float` fraction, e.g. `0.25` = +25%) is NOT held
 /// here — it lives in the actor's stable state so a platform admin can
 /// change it. The service takes it as the `currentFee` **accessor** rather
@@ -34,6 +43,7 @@ import Map "mo:core/Map";
 import Principal "mo:core/Principal";
 import Text "mo:core/Text";
 
+import Payments "./Payments";
 import Types "./Types";
 
 module {
@@ -56,6 +66,9 @@ module {
 	/// composite `"[provider,]type[,dc]"`.
 	public type Prices = Map.Map<Text, Types.PriceEntry>;
 
+	/// Every customer price, keyed `"customer,provider,type[,dc]"`.
+	public type CustomerPrices = Map.Map<Text, Types.CustomerPriceEntry>;
+
 	/// The set of provider principals allowed to set prices.
 	public type VettedProviders = Map.Map<Principal, ()>;
 
@@ -75,6 +88,7 @@ module {
 
 	public class Service(
 		store : Prices,
+		customerStore : CustomerPrices,
 		vetted : VettedProviders,
 		currentFee : () -> Types.NetworkFee
 	) {
@@ -216,5 +230,88 @@ module {
 			};
 			List.toArray(out);
 		};
+
+		// --- customer prices ---
+
+		func customerKey(customer : Principal, provider : Principal, nodeType : Types.NodeType, dc : ?Types.DatacenterId) : Text {
+			Principal.toText(customer) # "," # key(nodeType, dc, ?provider);
+		};
+
+		/// Upsert `provider`'s **daily** net payout for `customer`'s nodes of
+		/// `nodeType` (in `dc`, or in any of its datacenters). Zero gives them
+		/// away. Refused for a type that pays its provider nothing
+		/// ([Payments.paysProvider]): its whole price is the burn, not the
+		/// provider's to lower.
+		public func setCustomerPrice(
+			customer : Principal,
+			provider : Principal,
+			nodeType : Types.NodeType,
+			dc : ?Types.DatacenterId,
+			net : Types.CyclesAmount,
+			now : Types.Timestamp
+		) : Types.Result<Types.CustomerPriceEntry> {
+			if (not Payments.paysProvider(nodeType)) {
+				return #err(#BadRequest(typeText(nodeType) # " nodes pay their provider nothing, so they take no customer price"));
+			};
+			let entry : Types.CustomerPriceEntry = {
+				customer;
+				provider;
+				node_type = nodeType;
+				dc;
+				net_cycles = net;
+				updated_at = now;
+			};
+			Map.add(customerStore, Text.compare, customerKey(customer, provider, nodeType, dc), entry);
+			#ok(entry);
+		};
+
+		/// Remove a customer price. Idempotent.
+		public func clearCustomerPrice(
+			customer : Principal,
+			provider : Principal,
+			nodeType : Types.NodeType,
+			dc : ?Types.DatacenterId
+		) = Map.remove(customerStore, Text.compare, customerKey(customer, provider, nodeType, dc));
+
+		/// `customer`'s price from `provider`, most specific first:
+		/// `customer,provider,type,dc` → `customer,provider,type`.
+		func resolveCustomer(
+			customer : Principal,
+			provider : Principal,
+			nodeType : Types.NodeType,
+			dc : ?Types.DatacenterId
+		) : ?Types.CustomerPriceEntry {
+			switch (Map.get(customerStore, Text.compare, customerKey(customer, provider, nodeType, dc))) {
+				case (?entry) ?entry;
+				case null Map.get(customerStore, Text.compare, customerKey(customer, provider, nodeType, null));
+			};
+		};
+
+		/// What a node of `provider`'s costs `customer` a day: its public
+		/// price ([resolve]), or the customer's own price below it with the
+		/// public price's fee share on top. `null` with no public price.
+		public func quote(
+			nodeType : Types.NodeType,
+			dc : ?Types.DatacenterId,
+			provider : Principal,
+			customer : Principal
+		) : ?Types.Price {
+			let ?listed = resolve(nodeType, dc, provider) else return null;
+			switch (resolveCustomer(customer, provider, nodeType, dc)) {
+				case (?deal) if (deal.net_cycles < listed.price.net_cycles) {
+					let { net_cycles = net; gross_cycles = gross } = listed.price;
+					let feeShare : Nat = if (gross > net) gross - net else 0;
+					return ?{
+						net_cycles = deal.net_cycles;
+						gross_cycles = deal.net_cycles + feeShare;
+					};
+				};
+				case null ();
+			};
+			?listed.price;
+		};
+
+		/// Every customer price, in key order.
+		public func listCustomerPrices() : [Types.CustomerPriceEntry] = Iter.toArray(Map.values(customerStore));
 	};
 };

@@ -173,6 +173,10 @@ shared ({ caller = installer }) actor class EngineCanister(
 	var operatorWasm : ?Operators.Wasm;
 	var operatorCreations : Operators.Creations;
 
+	// The inference settings new operators are installed with, from the
+	// `20261103_000000_OperatorInference` migration; the backend sets them.
+	var operatorInference : Operators.Inference;
+
 	// The cycles/USD rate and its history (`Rates.mo`), and the exchange-rate
 	// canister the canister reads it off — supplied by the
 	// `20261026_000000_Rates` migration: no rate, and no XRC until a platform
@@ -203,6 +207,12 @@ shared ({ caller = installer }) actor class EngineCanister(
 	// `20261030_000200_MemberCache` migration, empty: until an operator
 	// reports, a principal is listed only the engines it owns.
 	var memberCache : Members.Store;
+
+	// The prices a provider sets for one customer's nodes
+	// (`setCustomerPrice`) — supplied by the `20261103_000100_CustomerPrices`
+	// migration, empty: until a provider sets one, every node prices off the
+	// public table.
+	var customerPrices : Marketplace.CustomerPrices;
 
 	// Services — each binds the state slice it owns once, here, so the
 	// endpoints below call `engineService.get(id)` rather than threading
@@ -237,6 +247,7 @@ shared ({ caller = installer }) actor class EngineCanister(
 	);
 	transient let marketplaceService = Marketplace.Service(
 		prices,
+		customerPrices,
 		vettedProviders,
 		func() : Types.NetworkFee = networkFee
 	);
@@ -319,6 +330,7 @@ shared ({ caller = installer }) actor class EngineCanister(
 		{
 			controller = requireController;
 			wasm = func() : ?Operators.Wasm = operatorWasm;
+			inference = func() : Operators.Inference = operatorInference;
 			self = func() : Principal = Principal.fromActor(self);
 			now = func() : Int = Time.now();
 		}
@@ -1912,6 +1924,52 @@ shared ({ caller = installer }) actor class EngineCanister(
 		marketplaceService.listAll();
 	};
 
+	// --- customer prices ---
+	//
+	// A provider's price for one customer, the owner of the engine its nodes
+	// join, kept apart from the table above (`Marketplace.mo`). A node is
+	// quoted at it only where it is below the provider's public price, with
+	// that public price's network fee on top: a provider gives away its own
+	// share, down to nothing, and the customer still pays the fee.
+
+	/// Set the calling provider's price for `args.customer`. The caller must
+	/// be a vetted provider; `args.net_cycles = 0` gives the nodes away.
+	public shared ({ caller }) func setCustomerPrice(args : Types.SetCustomerPriceArgs) : async Types.Result<Types.CustomerPriceEntry> {
+		if (not marketplaceService.isVetted(caller)) {
+			return #err(#NotVetted);
+		};
+		marketplaceService.setCustomerPrice(args.customer, caller, args.node_type, args.dc, args.net_cycles, now());
+	};
+
+	/// Remove the calling provider's price for `args.customer`. The caller
+	/// must be a vetted provider; idempotent.
+	public shared ({ caller }) func clearCustomerPrice(args : Types.ClearCustomerPriceArgs) : async Types.Result<()> {
+		if (not marketplaceService.isVetted(caller)) {
+			return #err(#NotVetted);
+		};
+		marketplaceService.clearCustomerPrice(args.customer, caller, args.node_type, args.dc);
+		#ok(());
+	};
+
+	/// Platform-admin variant of `setCustomerPrice`, for any `args.provider`,
+	/// vetted or not.
+	public shared ({ caller }) func adminSetCustomerPrice(args : Types.AdminSetCustomerPriceArgs) : async Types.Result<Types.CustomerPriceEntry> {
+		if (not authService.isPlatformAdmin(caller)) return #err(#Unauthorized);
+		marketplaceService.setCustomerPrice(args.customer, args.provider, args.node_type, args.dc, args.net_cycles, now());
+	};
+
+	/// Platform-admin variant of `clearCustomerPrice`. Idempotent.
+	public shared ({ caller }) func adminClearCustomerPrice(args : Types.AdminClearCustomerPriceArgs) : async Types.Result<()> {
+		if (not authService.isPlatformAdmin(caller)) return #err(#Unauthorized);
+		marketplaceService.clearCustomerPrice(args.customer, args.provider, args.node_type, args.dc);
+		#ok(());
+	};
+
+	/// Every customer price. Public, like the marketplace.
+	public query func listCustomerPrices() : async [Types.CustomerPriceEntry] {
+		marketplaceService.listCustomerPrices();
+	};
+
 	// --- funding subaccounts (derived) ---
 
 	public query func billingSubaccount(id : Types.SubscriptionId) : async Blob {
@@ -2508,7 +2566,7 @@ shared ({ caller = installer }) actor class EngineCanister(
 			case (#err e) return #err(e);
 			case (#ok v) v;
 		};
-		let quoted = switch (await* lifecycle.priceNodes(args.node_ids)) {
+		let quoted = switch (await* lifecycle.priceNodes(args.node_ids, owner)) {
 			case (#err e) return #err(e);
 			case (#ok q) q;
 		};
@@ -3587,6 +3645,23 @@ shared ({ caller = installer }) actor class EngineCanister(
 	/// place.
 	public query func getOperatorWasmUploader() : async ?Principal {
 		Option.map<Operators.Wasm, Principal>(operatorWasm, func(w) = w.platform_admin);
+	};
+
+	/// The inference settings every new operator is installed with; operators
+	/// already installed keep theirs. Platform-admin only. Settings the
+	/// operator would trap its install on are refused.
+	public shared ({ caller }) func setOperatorInference(inference : Operators.Inference) : async Types.Result<()> {
+		if (not authService.isPlatformAdmin(caller)) return #err(#Unauthorized);
+		switch (Operators.inferenceError(inference)) {
+			case (?message) return #err(#BadRequest(message));
+			case null ();
+		};
+		operatorInference := inference;
+		#ok(());
+	};
+
+	public query func getOperatorInference() : async Operators.Inference {
+		operatorInference;
 	};
 
 	/// Install `id`'s engine-operator, or finish an install a failure stopped

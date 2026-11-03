@@ -413,6 +413,61 @@ module {
 		dc : ?DatacenterId;
 	};
 
+	// --- customer prices ---
+	//
+	// A provider's own price for one customer: the principal that owns the
+	// engine its nodes join. Kept apart from the public table (see
+	// `Marketplace.mo`), keyed `"customer,provider,type[,dc]"`, and only ever
+	// lowers the provider's public price for that customer: the network fee
+	// stays what the public price carries, so a node given away still pays it.
+
+	/// One customer price row. `dc` is `null` for every datacenter of the
+	/// provider.
+	public type CustomerPriceEntry = {
+		customer : Principal;
+		provider : Principal;
+		node_type : NodeType;
+		dc : ?DatacenterId;
+		/// The provider's payout for **one day**; `0` gives the node away.
+		net_cycles : CyclesAmount;
+		updated_at : Timestamp;
+	};
+
+	/// Args for a vetted provider's `setCustomerPrice` (caller is the
+	/// provider).
+	public type SetCustomerPriceArgs = {
+		customer : Principal;
+		node_type : NodeType;
+		dc : ?DatacenterId;
+		/// Per **day**, not per month.
+		net_cycles : CyclesAmount;
+	};
+
+	/// Args for a vetted provider's `clearCustomerPrice`.
+	public type ClearCustomerPriceArgs = {
+		customer : Principal;
+		node_type : NodeType;
+		dc : ?DatacenterId;
+	};
+
+	/// Args for a platform admin's `adminSetCustomerPrice`, for any provider.
+	public type AdminSetCustomerPriceArgs = {
+		provider : Principal;
+		customer : Principal;
+		node_type : NodeType;
+		dc : ?DatacenterId;
+		/// Per **day**, not per month.
+		net_cycles : CyclesAmount;
+	};
+
+	/// Args for a platform admin's `adminClearCustomerPrice`.
+	public type AdminClearCustomerPriceArgs = {
+		provider : Principal;
+		customer : Principal;
+		node_type : NodeType;
+		dc : ?DatacenterId;
+	};
+
 	// --- canister-managed billing ---
 
 	public type Account = {

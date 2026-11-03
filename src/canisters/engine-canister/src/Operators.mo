@@ -4,9 +4,10 @@
 /// Only an NNS canister may create a canister on another subnet, so the shell
 /// creates the operator on the engine's subnet (`Controller.createCanister`).
 /// This canister, one of its controllers, then installs the wasm a platform
-/// admin uploaded (`setOperatorWasm`), records it on the engine and makes it a
-/// subnet admin. Each step lands before the next one starts, so a step that
-/// failed is taken up again by the next attempt ([Service.install]):
+/// admin uploaded (`setOperatorWasm`), with the inference settings
+/// (`setOperatorInference`), records it on the engine and makes it a subnet
+/// admin. Each step lands before the next one starts, so a step that failed
+/// is taken up again by the next attempt ([Service.install]):
 ///
 ///   1. create: the canister is kept in `creations`, with the platform admin
 ///      it was created for, as soon as the shell answers, so an attempt after
@@ -27,6 +28,7 @@
 /// canister, empty or not, is left alone.
 
 import Array "mo:core/Array";
+import Char "mo:core/Char";
 import Error "mo:core/Error";
 import Iter "mo:core/Iter";
 import Map "mo:core/Map";
@@ -73,26 +75,102 @@ module {
 	/// minute on mainnet.
 	public let NEW_ENGINE_GRACE_NS : Nat = 120_000_000_000;
 
+	/// `base_url` is OpenAI's style, the API version included
+	/// (`https://host/v1`).
+	public type InferenceProvider = { id : Text; name : Text; base_url : Text };
+
+	/// What new operators are installed with: `engine-operator.did`'s
+	/// `InitArgs.iig_canister` and `inference_providers`.
+	public type Inference = {
+		iig_canister : ?Principal;
+		providers : [InferenceProvider];
+	};
+
+	// --- the inference settings the operator takes ----------------------------
+	//
+	// The engine-operator's `Inference.configure` traps its install on anything
+	// else, so these mirror it; keep the two in step.
+
+	let ID_CHARS : Text = "abcdefghijklmnopqrstuvwxyz0123456789-";
+	let AUTHORITY_CHARS : Text = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789.-:";
+	let BASE_PATH_CHARS : Text = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789.-:_~/";
+
+	func allIn(t : Text, alphabet : Text) : Bool {
+		for (c in t.chars()) {
+			if (not alphabet.contains(#char c)) return false;
+		};
+		true;
+	};
+
+	/// 1 to 32 lowercase letters, digits and `-`, not starting with `-`.
+	public func isProviderId(id : Text) : Bool {
+		id.size() > 0 and id.size() <= 32 and not id.startsWith(#char '-') and allIn(id, ID_CHARS);
+	};
+
+	/// 1 to 64 characters, not all whitespace.
+	public func isProviderName(name : Text) : Bool {
+		name.size() <= 64 and Text.trim(name, #predicate(Char.isWhitespace)) != "";
+	};
+
+	/// `https://host[:port]` plus an optional path, with no query, fragment,
+	/// userinfo or empty segment; one trailing `/` is allowed.
+	public func isProviderBaseUrl(url : Text) : Bool {
+		let ?rest = Text.stripStart(url, #text "https://") else return false;
+		let trimmed = switch (Text.stripEnd(rest, #text "/")) {
+			case (?r) r;
+			case null rest;
+		};
+		var authority = "";
+		var path = "";
+		for (c in trimmed.chars()) {
+			if (path != "" or c == '/') path #= Char.toText(c) else authority #= Char.toText(c);
+		};
+		authority != "" and allIn(authority, AUTHORITY_CHARS) and allIn(path, BASE_PATH_CHARS) and not path.contains(#text "//") and not path.endsWith(#char '/');
+	};
+
+	/// Why the operator would trap its install on `inference`, or `null`.
+	public func inferenceError(inference : Inference) : ?Text {
+		let seen = Map.empty<Text, ()>();
+		for (provider in inference.providers.vals()) {
+			if (not isProviderId(provider.id)) {
+				return ?("provider id must be 1 to 32 lowercase letters, digits and -: " # provider.id);
+			};
+			if (Map.containsKey(seen, Text.compare, provider.id)) return ?("provider listed twice: " # provider.id);
+			Map.add(seen, Text.compare, provider.id, ());
+			if (not isProviderName(provider.name)) {
+				return ?("provider " # provider.id # " needs a name of 1 to 64 characters");
+			};
+			if (not isProviderBaseUrl(provider.base_url)) {
+				return ?("base URL must be https://host[:port] with an optional path, and no query, fragment or userinfo: " # provider.base_url);
+			};
+		};
+		null;
+	};
+
 	/// The operator's install argument: `engine-operator.did`'s `InitArgs`.
 	public type OperatorInitArgs = {
 		engine_owner : ?Principal;
 		platform_admin : ?Principal;
 		engine_canister : ?Principal;
 		engine_id : ?Text;
+		iig_canister : ?Principal;
+		inference_providers : ?[InferenceProvider];
 	};
 
 	/// What `id`'s operator is installed with: the engine's owner as its
 	/// `#EngineOwner`, the uploader it was created for as its
-	/// `#PlatformAdmin`, this canister as its engine canister, and the
-	/// engine's id. The id lets its first member report (`reportMembers`) go
-	/// out as it starts: the subnet lookup it falls back on without one
-	/// answers only the engine's subnet admins, which it becomes only at the
-	/// end of the install.
-	public func initArgs(id : Types.EngineId, owner : Principal, platformAdmin : Principal, engineCanister : Principal) : OperatorInitArgs = {
+	/// `#PlatformAdmin`, this canister as its engine canister, the engine's
+	/// id, and the inference settings. The id lets its first member
+	/// report (`reportMembers`) go out as it starts: the subnet lookup it
+	/// falls back on without one answers only the engine's subnet admins,
+	/// which it becomes only at the end of the install.
+	public func initArgs(id : Types.EngineId, owner : Principal, platformAdmin : Principal, engineCanister : Principal, inference : Inference) : OperatorInitArgs = {
 		engine_owner = ?owner;
 		platform_admin = ?platformAdmin;
 		engine_canister = ?engineCanister;
 		engine_id = ?id;
+		iig_canister = inference.iig_canister;
+		inference_providers = ?inference.providers;
 	};
 
 	/// The labels the backend gives an operator it installs, so the canister
@@ -110,6 +188,7 @@ module {
 		env : {
 			controller : () -> Types.Result<Controller.Shell>;
 			wasm : () -> ?Wasm;
+			inference : () -> Inference;
 			self : () -> Principal;
 			now : () -> Int;
 		}
@@ -335,7 +414,7 @@ module {
 			} catch (e) {
 				return #err(#ControllerError("update_settings on " # name # " failed: " # Error.message(e)));
 			};
-			let args : ?OperatorInitArgs = ?initArgs(id, owner, creation.platform_admin, env.self());
+			let args : ?OperatorInitArgs = ?initArgs(id, owner, creation.platform_admin, env.self(), env.inference());
 			try {
 				await (with timeout = Operator.CALL_TIMEOUT_SECONDS) ic.install_code({
 					mode = #install;

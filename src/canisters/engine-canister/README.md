@@ -214,7 +214,23 @@ fallback. Prices are **cycles per day** (`Nat`), and every stored price keeps
   optional field can be added later without breaking existing callers.
 - **All reads are public** (unauthenticated queries): `getNetworkFee`,
   `listProviderPrices`, `listMarketplacePrices`, `isVettedProvider`,
-  `listVettedProviders`.
+  `listVettedProviders`, `listCustomerPrices`.
+- **Customer prices** — a provider's price for one customer, the **owner of
+  the engine** its nodes join, in a second store `customerPrices` keyed
+  `"customer,provider,type[,dc]"` (resolved `customer,provider,type,dc` →
+  `customer,provider,type`). Separate from `prices` because the console and
+  the backend read `listMarketplacePrices` as the price anyone pays. A node
+  is quoted (`Marketplace.quote`, at reservation, addition, adoption and in
+  `previewFunding`) at the customer's net where it is **below** the public
+  net, with the public row's fee share (`gross - net`) on top; otherwise at
+  the public price. So a provider lowers its own share, down to `0` (the
+  customer then pays only the network fee), but never the protocol's, and
+  never raises its price for one customer. Refused for `type4` and
+  `type4_5`: they pay their provider nothing (`Payments.paysProvider`), so
+  their whole price is the burn. Locked at the quote like every price. A
+  vetted provider uses `setCustomerPrice` / `clearCustomerPrice` (keyed to
+  the caller); a platform admin `adminSetCustomerPrice` /
+  `adminClearCustomerPrice` for any provider.
 - **Seeded only when asked, and only into an empty table.** Both must hold:
   `initArgs.initial_prices` (`opt vec AdminSetPriceArgs`) is present **and** the
   table has no rows. Omit it and nothing is written. The guard is
@@ -930,10 +946,11 @@ a canister on another subnet, so the NNS engine controller creates it on the
 engine's subnet (its `create_canister`), controlled by this canister and the
 uploader. This canister then installs the wasm, with the owner as the
 operator's `#EngineOwner`, the uploader as its `#PlatformAdmin`, itself as
-its `engine_canister` and the engine's id as its `engine_id` (so the member
+its `engine_canister`, the engine's id as its `engine_id` (so the member
 report the operator sends as it starts lands at once: its fallback,
 `getEngineBySubnet`, answers only the subnet admins it joins at the end of the
-install); records it as `engine_operator_id`; and makes it a
+install), and the inference settings in place (`setOperatorInference`,
+below); records it as `engine_operator_id`; and makes it a
 subnet admin through the controller: the subnet's admins as the registry has
 them, plus the owner and the operator, become both the subnet's and the ACL's
 set. The canister is kept in `operatorCreations`, with the uploader it was
@@ -956,6 +973,14 @@ The controller's create is bounded-wait, so a create can fail after the subnet
 made the canister, which nothing then tracks. So the pass waits before it
 creates for that engine again: a minute after the first failure, doubling up to
 a day.
+
+**Inference.** `operatorInference` holds the IIG orchestrator canister and the
+inference providers every new operator is installed with (its `iig_canister`
+and `inference_providers`; see `../engine-operator/README.md`, "IIG
+registration" and "Inference"). The backend sets it from its config
+(`setOperatorInference`, platform-admin only), and this canister refuses
+settings the operator would trap its install on. Operators already installed
+keep theirs; the fleet upgrade passes the current settings.
 
 ### Who is on which engine
 
@@ -1767,7 +1792,8 @@ Schema evolution uses moc's **enhanced multi-migration** (built with
   funding at once, and ten cancels an hour) →
   `20261030_000200_MemberCache` (adds `memberCache`, empty: the members each
   engine's operator last reported and the member → engines index
-  `listMyEngines` reads).
+  `listMyEngines` reads) →
+  `20261103_000000_OperatorInference` (adds `operatorInference`, empty).
   Each step that a later migration consumes freezes the shape it wrote
   (`Init.V1Engine`, `Subscriptions.V2Engine` / `V1Subscription` /
   `V1Transition`, `EngineOperator.V3Engine`, `Marketplace.V1PriceEntry`,
