@@ -1,4 +1,5 @@
-/// NNS registry canister actor reference for subnet-node discovery.
+/// NNS registry canister actor reference for subnet-node discovery, and for
+/// a calling canister's subnet (`EngineCallers.mo`).
 ///
 /// The operator reads its own subnet's membership from the registry's
 /// candid `get_subnet` query. A TYPED actor call (not the protobuf
@@ -40,8 +41,18 @@ module {
 
 	public type GetSubnetResult = { #Ok : SubnetRecord; #Err : Text };
 
+	/// `get_subnet_for_canister`: the subnet the routing table places
+	/// `principal` on.
+	public type GetSubnetForCanisterArgs = { principal : ?Principal };
+
+	public type GetSubnetForCanisterResult = {
+		#Ok : { subnet_id : ?Principal };
+		#Err : Text;
+	};
+
 	public type Registry = actor {
 		get_subnet : GetSubnetArgs -> async GetSubnetResult;
+		get_subnet_for_canister : GetSubnetForCanisterArgs -> async GetSubnetForCanisterResult;
 	};
 
 	public let registry : Registry = actor (REGISTRY_CANISTER_ID);

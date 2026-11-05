@@ -215,12 +215,13 @@ module {
 		public func permissionsFor(role : Types.Role) : [Types.OpsPermission] {
 			switch (role) {
 				// Platform admin + engine owner: create canisters, manage
-				// protected canisters, delete non-protected canisters, and
-				// refresh the subnet node set (and, as the singleton owners,
-				// everything else added here later).
-				case (#PlatformAdmin or #EngineOwner) [#CreateCanister, #ManageProtectedCanisters, #DeleteCanisters, #RefreshSubnetNodes];
+				// protected canisters, delete non-protected canisters, refresh
+				// the subnet node set, and manage inference (providers on/off,
+				// the IIG API key); and, as the singleton owners, everything
+				// else added here later.
+				case (#PlatformAdmin or #EngineOwner) [#CreateCanister, #ManageProtectedCanisters, #DeleteCanisters, #RefreshSubnetNodes, #ManageInference];
 				// Engine admin: same operational set.
-				case (#EngineAdmin) [#CreateCanister, #ManageProtectedCanisters, #DeleteCanisters, #RefreshSubnetNodes];
+				case (#EngineAdmin) [#CreateCanister, #ManageProtectedCanisters, #DeleteCanisters, #RefreshSubnetNodes, #ManageInference];
 				// Engine developer: canister creation only.
 				case (#EngineDeveloper) [#CreateCanister];
 			};

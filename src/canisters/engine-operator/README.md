@@ -1,5 +1,10 @@
 # engine-operator (Motoko)
 
+> This folder is published as is, with every OpenCloud release, to
+> [dfinity/opencloud-public](https://github.com/dfinity/opencloud-public),
+> private for now and public later: write the code, its comments and this
+> README for its readers. Changes are made in OpenCloud's own repository.
+
 Per-engine operator canister. Lives on every engine alongside the
 engine's other canisters and hosts operator-facing functionality.
 
@@ -40,6 +45,13 @@ The operator has grown past the original skeleton. Today it hosts:
 9. **Member reports** (`MemberReports.mo` / `EngineCanister.mo`) — the
    whole member list, sent to the engine canister so it can list the engine
    for every member. See "Member reports" below.
+10. **IIG registration** (`Iig.mo`) — the engine's IIG account and its API
+    key, registered by the operator itself. See "IIG registration" below.
+11. **Inference** (`Inference.mo`) — `inference_request`, one endpoint for the
+    engine's canisters to call every OpenAI-style inference provider. See
+    "Inference" below.
+12. **Caffeine account** (`Caffeine.mo`) — the engine's Caffeine account: read
+    it and keep the inference key. See "Caffeine account" below.
 
 Everything else is future work: add methods to `main.mo` and mirror
 them in `engine-operator.did` as needs appear.
@@ -431,6 +443,141 @@ fails at runtime only (it compiles and installs fine). Same-subnet traffic is
 exempt, which is why `Management.mo`'s calls to `aaaaa-aa` (the management
 canister, same subnet) need no such treatment.
 
+## IIG registration
+
+Every engine gets an account on IIG (the Internet Intelligence Gateway)
+**without open-cloud calling IIG**: the operator registers its engine itself
+(`Iig.mo`), so engine creation never depends on IIG.
+
+- **Contract** — [`iig-engine-registration.did`](./iig-engine-registration.did),
+  which IIG's Orchestrator implements (mainnet `2yday-bqaaa-aaaa6-qabya-cai`).
+  Its Candid is fixed: a change is coordinated with the IIG team. IIG accepts
+  the caller only if the engine-canister's `getEngineOperatorBySubnet`
+  names it. [`mock-iig`](../mock-iig) implements the contract for the tests.
+- **Where** — `InitArgs.iig_canister`, re-applied on every install and upgrade
+  like `engine_canister`, or `setIigCanister` (platform admin only). Another
+  canister makes the operator register again, with the key it holds.
+- **When** — while unregistered, a timer (every 30 s) makes the call, with the
+  operator itself as the account's owner (IIG lets the owner read and rotate
+  the key, so it is never a person) and the subnet from `ic0.subnet_self`. A
+  refusal or reject backs off from 1 min, doubling up to 1 h. The call is
+  bounded-wait (see "Subnet nodes"), so one that timed out may still have
+  registered; the retry then answers `already_registered`, and the operator
+  pushes its key (`iig_set_engine_account_key`) before it counts as
+  registered.
+- **State** — the success (`iigRegistration`) is stable, so an upgrade never
+  registers again; the attempt bookkeeping starts over.
+- **API key** — minted by the operator in IIG's format (`sk-iig-v1-` plus
+  base64url of 24 `raw_rand` bytes) and stored (`iigApiKey`) before the first
+  attempt, so every retry sends the same key. `rotateIigApiKey` mints a new
+  one; `setIigApiKey` takes one in either IIG format (`sk-iig-v1-…`, or the
+  legacy `iig_sk_…` the IIG canister mints). Once registered, a new key goes to
+  IIG first and is stored only if IIG accepts it; a refusal keeps the old key
+  and is `#err(#Internal)`. Only `getIigApiKey` returns the key in full. All
+  three need `ManageInference` (engine owner, engine admin, platform admin).
+  Like the DNS API key, the engine's own replicas can read it.
+- **`getIigRegistration`** — any engine member: the IIG canister, the masked
+  key (`api_key_hint`), the account once registered, and the attempts, last
+  error and next attempt.
+
+## Inference
+
+`inference_request` (`Inference.mo`) lets the engine's canisters call AI models
+through any **inference provider**. Every provider speaks the OpenAI wire
+format, so a canister switches provider by changing the provider id and the
+model.
+
+- **Providers** — an id that canisters pass (`iig`; 1 to 32 lowercase letters,
+  digits and `-`), a name that people read (`IIG`; 1 to 64 characters) and an
+  OpenAI base URL with the API version (`https://host[:port][/path]`, e.g.
+  `https://host/v1`). The platform admin sets them as a whole:
+  `InitArgs.inference_providers` (re-applied on every install and upgrade) or
+  `setInferenceProviders`. A malformed entry fails the install, or is a
+  `#BadRequest`. `listInferenceProviders` (public) shows each with `enabled`
+  and `ready`.
+- **On and off** — `iig` starts on, since it bills the engine's own account;
+  every other provider starts off. `setInferenceProviderEnabled`
+  (`ManageInference`) turns one on or off, and a provider listed again keeps
+  its switch. Off stops calls at once, which is why canisters never get a key.
+- **Keys** — each provider's own: `iig`'s is the engine's IIG account key, once
+  IIG has accepted it (`providerInferenceKey` in `main.mo`). Every other provider's is
+  the inference key that the platform admin stores with `setInferenceProviderKeys`.
+  A provider without a key is not `ready`.
+- **Provider keys** — for each provider other than `iig`, the operator holds
+  an inference key, which it sends as `Authorization: Bearer`, and an account key,
+  which manages the provider account and never goes out on an inference call
+  (Caffeine: the engine's `cek_`, see "Caffeine account"). Both are platform
+  admin only.
+  - `setInferenceProviderKeys({ provider; inference_key; account_key })`: for each
+    key, `null` keeps it, `""` removes it, and other text sets it. A key is 1
+    to 512 visible ASCII characters (0x21 to 0x7E), so it has no whitespace.
+    `iig`, a bad provider id or a bad key is `#BadRequest`, and nothing
+    changes. The keys are kept for any valid id, because they can arrive
+    before the provider is listed.
+  - `getInferenceProviderKeys({ provider })`: the inference key's last 4 characters
+    (`inference_key_hint`) and the account key in full. A provider with no keys
+    reads as both `null`.
+- **The call** — only canisters on this engine: the caller must be a canister,
+  and the NNS registry's routing table (`get_subnet_for_canister`) must place
+  it on the operator's subnet; a yes is cached for 1 h (`EngineCallers.mo`).
+  The canister names the provider and a `path` (`/chat/completions`), which
+  must start with `/`. The operator sends it under the base URL with
+  `Authorization: Bearer <key>`, replacing any the caller sent, and for `iig`
+  with `x-iig-tags: canister=<caller>` for IIG's usage rows. `method` defaults
+  to POST with a body and GET without. The provider's answer comes back as it
+  is, any status included. An unknown provider is `#NotFound`; one off or
+  without a key, or a bad path, `#BadRequest`; a caller elsewhere
+  `#Unauthorized`; a failed outcall `#Internal`.
+- **Non-replicated** — one node makes the outcall, so the provider runs and
+  bills the request once; replicas could not agree on an LLM answer anyway.
+  Engine subnets charge no cycles, so it carries none.
+
+## Caffeine account
+
+The console manages the engine's Caffeine account through the operator, signed
+by the user, because the operator holds the keys
+([`caffeine-inference-keys.md`](../../../docs/ai/backend/caffeine-inference-keys.md)).
+The keys are the `caffeine` provider's: the account key (`cek_`) and the
+inference key (`cic_`). The backend mints only the `cek_`, because the `cmk_`
+lives there. The operator mints its own `cic_`.
+
+- **The API** — `setCaffeineAccountApi({ url })` (platform admin only) sets
+  where the operator calls Caffeine, `caffeineAccountApi`. The URL follows the
+  rule of a provider's base URL (`Inference.normalizeBaseUrl`). The backend sets
+  it before it stores an account key.
+- **Every call** — a non-replicated outcall under that URL to a fixed path, with
+  `Authorization: Bearer <cek_>` and at most 8192 response bytes. A POST carries
+  `content-type: application/json`. Without the account key or the URL the
+  method is `#BadRequest`. A failed outcall is `#Internal`. No message holds a
+  key.
+- **`getCaffeineAccount`** (`ManageInference`) — `GET /cloud-engines/v1/account`.
+  Caffeine's status and body as they came, and `inference_key_refused`.
+- **`renewCaffeineInferenceKey`** (`ManageInference`) — `POST
+/cloud-engines/v1/canister-keys` for the operator's own canister id. Caffeine
+  revokes the old `cic_` at once.
+  - On a 200 the operator stores the new `cic_` and answers the status. A 200
+    without a key it can store is `#Internal`, and the old key stays.
+  - Any other status comes back without the body. The body never leaves the
+    operator on this method, so a key can never reach a caller.
+  - A second call while one runs is `#BadRequest`, and so are
+    `setInferenceProviderKeys` for `caffeine` and a change of the URL: two replies
+    could leave a revoked key stored, a late reply could bring back a key that was
+    cleared, and it would come from the old URL. `caffeineKeyRenewing` is transient, and every path
+    clears it.
+- **The key timer** — once the operator holds a `cek_` and the URL and has no
+  `cic_`, a timer mints one through the same code as
+  `renewCaffeineInferenceKey`, under the same guard. It ticks every 30 s, backs
+  off from 1 min, doubling up to 1 h, like the IIG registration, and stops when
+  the key is in place. It is re-armed on every install and upgrade. It leaves a
+  refused key alone: a revoke on caffeine.ai is a deliberate stop, and only
+  `renewCaffeineInferenceKey` replaces that key.
+- **`inference_key_refused`** — `caffeineInferenceKeyRefused`, how the console learns that
+  someone revoked the `cic_` in Caffeine. A 401 on `inference_request` for
+  `caffeine` sets it. A 2xx, a renewal or a new key clears it. Any other status says nothing,
+  and a 402 is an account without credit. A late answer to a key that
+  is no longer stored changes nothing. It is transient, so it is `false` after
+  an upgrade, until the next inference call.
+
 ## API convention: wrap scalar args & payloads in nullable records
 
 In **this** canister, a public method's non-empty argument and its
@@ -515,7 +662,14 @@ enhanced-migration chain in `src/migrations/` (built with
   → `20260730_000000_AddGovernance` (adds the frozen governance stored
   fields: `storedProposals`, `storedPolicyOverrides`, `nextProposalId`)
   → `20260731_000000_AddProtectedCanisters` (adds `protectedCanisters`,
-  the `Set<Principal>` of protected canister ids).
+  the `Set<Principal>` of protected canister ids) → … →
+  `20261030_000000_AddEngineId` (adds `engineId`, see "Member reports") →
+  `20261103_000000_AddInference` (adds `iigCanister`, `iigRegistration`,
+  `iigApiKey` and `inferenceProviders`, see "IIG registration" and
+  "Inference") → `20261103_000100_AddInferenceProviderKeys` (adds
+  `inferenceProviderKeys`, see "Inference") →
+  `20261104_000000_AddCaffeineAccountApi` (adds `caffeineAccountApi`, see
+  "Caffeine account").
 - The migration chain only mints/evolves stable fields. Governance's
   heap⇄stored conversion additionally uses a `system func preupgrade`
   (serialize heap → stored) plus an actor-body rebuild (stored → heap);

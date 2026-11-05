@@ -10,7 +10,9 @@ import Error "mo:core/Error";
 import Int "mo:core/Int";
 import InternetComputer "mo:core/InternetComputer";
 import List "mo:core/List";
+import Option "mo:core/Option";
 import Principal "mo:core/Principal";
+import Runtime "mo:core/Runtime";
 import Text "mo:core/Text";
 import Time "mo:core/Time";
 import Timer "mo:core/Timer";
@@ -27,9 +29,12 @@ import Actions "./Actions";
 import Caffeine "./Caffeine";
 import DnsApi "./DnsApi";
 import Domains "./Domains";
+import EngineCallers "./EngineCallers";
 import EngineCanister "./EngineCanister";
 import Governance "./Governance";
 import Http "./Http";
+import Iig "./Iig";
+import Inference "./Inference";
 import Management "./Management";
 import MemberReports "./MemberReports";
 import Nodes "./Nodes";
@@ -118,6 +123,37 @@ shared actor class EngineOperator(
 	// `MemberReports.mo`).
 	transient let memberReports = MemberReports.initState();
 
+	// IIG registration and inference, from the `AddInference` migration (see
+	// `Iig.mo`, `Inference.mo`). `iigRegistration` is stable, so an upgrade
+	// never registers again; the attempt bookkeeping and the timer start over.
+	var iigCanister : ?Principal;
+	var iigRegistration : ?Iig.Registration;
+	// Minted before the first registration attempt, so every retry sends the
+	// same key. Only `getIigApiKey` returns it in full. Like the DNS API key,
+	// the engine's own replicas can read it (see `DnsApi.mo`).
+	var iigApiKey : ?Text;
+	let inferenceProviders : Inference.Providers;
+	// The keys of every provider but IIG, from the `AddInferenceProviderKeys`
+	// migration. Only the platform admin sets and reads them; the engine's own
+	// replicas can read them too, as with the IIG key.
+	let inferenceProviderKeys : Inference.ProviderKeys;
+	// Where the account methods call Caffeine, from the `AddCaffeineAccountApi`
+	// migration. The backend sets it before it stores an account key.
+	var caffeineAccountApi : ?Text;
+	// Whether Caffeine refused the `cic_`. An upgrade forgets it, and the next
+	// inference call tells again.
+	transient var caffeineInferenceKeyRefused : Bool = false;
+	// A renewal revokes the key before it, so two at once could leave a revoked
+	// key stored.
+	transient var caffeineKeyRenewing : Bool = false;
+	transient var caffeineKeyTimer : ?Timer.TimerId = null;
+	transient var caffeineKeyFailures : Nat = 0;
+	transient var caffeineKeyNextAttemptAt : Int = 0;
+	// Canisters verified to be on this engine (see `EngineCallers.mo`).
+	transient let engineCallers : EngineCallers.Cache = EngineCallers.emptyCache();
+	transient let iigProgress : Iig.State = Iig.initState();
+	transient var iigTimer : ?Timer.TimerId = null;
+
 	// HTTP asset-certification tree. Transient — a pure derivation of
 	// `domains` (and `selfId`, `baseDomains`), so persisting it would waste stable
 	// memory. Rebuilt from `domains` on every install/upgrade (see the
@@ -173,6 +209,21 @@ shared actor class EngineOperator(
 			};
 			switch (args.engine_id) {
 				case (?id) if (id != "") engineId := ?id;
+				case null ();
+			};
+			// Re-applied the same way; the registration timer is armed at the
+			// end of the actor body.
+			switch (args.iig_canister) {
+				case (?p) iigCanister := ?p;
+				case null ();
+			};
+			// A malformed entry fails the install rather than leave a provider
+			// at the wrong place.
+			switch (args.inference_providers) {
+				case (?configs) switch (Inference.configure(inferenceProviders, configs)) {
+					case (#ok) ();
+					case (#err(message)) Runtime.trap(message);
+				};
 				case null ();
 			};
 		};
@@ -343,8 +394,8 @@ shared actor class EngineOperator(
 	// caffeine-integration-canister. Authorization checks the Caffeine
 	// allow-list first (gated on the integration being enabled), then
 	// falls back to an engine member whose role grants the
-	// `#CreateCanister` permission (engine owner / engine admin — see the
-	// ACL above).
+	// `#CreateCanister` permission (every role, engine developer included —
+	// see the ACL above).
 
 	/// The current Caffeine settings.
 	public query func getCaffeineSettings() : async Caffeine.GetSettingsResult {
@@ -858,6 +909,473 @@ shared actor class EngineOperator(
 	func reportFailed(reason : Text) {
 		MemberReports.failed(memberReports, reason);
 		Debug.print("member report: " # reason);
+	};
+
+	// --- IIG registration -----------------------------------------------
+	//
+	// A recurring timer, armed while the engine is unregistered and an IIG
+	// canister is known, attempts with back-off and cancels itself on success
+	// (see `Iig.mo`).
+
+	/// Platform admin only, like `setEngineCanister`: it decides where the
+	/// engine gets an account. Another canister than the one registered with
+	/// makes the operator register again.
+	public shared ({ caller }) func setIigCanister(args : Types.SetIigCanisterArgs) : async Types.Result<()> {
+		if (not acl.isPlatformAdmin(members, caller)) {
+			return #err(#Unauthorized);
+		};
+		switch (args.iig_canister) {
+			case null #err(#BadRequest("iig_canister is required"));
+			case (?p) {
+				if (iigCanister != ?p) {
+					iigCanister := ?p;
+					Iig.reset(iigProgress);
+				};
+				armIigRegistration<system>();
+				#ok(());
+			};
+		};
+	};
+
+	public shared query ({ caller }) func getIigRegistration() : async Types.Result<Types.GetIigRegistrationResult> {
+		if (not acl.isMember(members, caller)) return #err(#Unauthorized);
+		let registration = if (Iig.isRegisteredWith(iigRegistration, iigCanister)) iigRegistration else null;
+		#ok({
+			iig_canister = iigCanister;
+			api_key_hint = switch (iigApiKey) { case (?k) ?Iig.apiKeyHint(k); case null null };
+			account_id = switch (registration) { case (?r) ?r.accountId; case null null };
+			registered_at = switch (registration) { case (?r) ?r.registeredAt; case null null };
+			attempts = ?iigProgress.attempts;
+			last_attempt_at = iigProgress.lastAttemptAt;
+			last_error = iigProgress.lastError;
+			next_attempt_at = if (iigTimer == null) null else ?iigProgress.nextAttemptAt;
+		});
+	};
+
+	func armIigRegistration<system>() {
+		if (iigTimer != null) return;
+		if (iigCanister == null or Iig.isRegisteredWith(iigRegistration, iigCanister)) return;
+		iigTimer := ?Timer.recurringTimer<system>(#nanoseconds(Iig.TICK_NS), iigTick);
+	};
+
+	func disarmIigRegistration() {
+		switch (iigTimer) {
+			case (?id) { Timer.cancelTimer(id); iigTimer := null };
+			case null ();
+		};
+	};
+
+	func iigTick() : async () {
+		let iigId = switch (iigCanister) {
+			case null { disarmIigRegistration(); return };
+			case (?id) id;
+		};
+		if (Iig.isRegisteredWith(iigRegistration, iigCanister)) {
+			disarmIigRegistration();
+			return;
+		};
+		if (Iig.busy(iigProgress) or Time.now() < iigProgress.nextAttemptAt) return;
+		iigProgress.inFlight := true;
+		Iig.recordAttempt(iigProgress);
+		// Stored before it is sent, so a retry after a lost reply sends the key
+		// IIG may already hold.
+		let apiKey = switch (iigApiKey) {
+			case (?k) k;
+			case null {
+				switch (await mintIigApiKey()) {
+					case (#ok(k)) { iigApiKey := ?k; k };
+					case (#err(reason)) {
+						iigProgress.inFlight := false;
+						Iig.recordFailure(iigProgress, reason);
+						return;
+					};
+				};
+			};
+		};
+		let subnetId = Prim.canisterSubnet();
+		// The operator owns the account, not the engine owner: IIG lets its
+		// owner read and rotate the key, and the engine owner's opencloud.org
+		// principal can call IIG directly.
+		var outcome = await Iig.register(iigId, { engineOwner = selfId; subnetId; apiKey });
+		// An existing account keeps its key, which may be older than ours (an
+		// IIG canister switched away from and back to), so push ours.
+		switch (outcome) {
+			case (#accepted({ status })) if (status == Iig.STATUS_ALREADY_REGISTERED and iigCanister == ?iigId) {
+				outcome := switch (await Iig.setKey(iigId, { subnetId; apiKey })) {
+					case (#accepted(_)) outcome;
+					case (#refused(reason)) #refused("the account exists but its key could not be updated: " # reason);
+					case (#unknown(reason)) #unknown("the account exists but its key update got no answer: " # reason);
+				};
+			};
+			case _ ();
+		};
+		iigProgress.inFlight := false;
+		// Repointed meanwhile: the outcome is the old canister's, so neither its
+		// success nor its back-off may stick to the new one.
+		if (iigCanister != ?iigId) return;
+		switch (outcome) {
+			case (#accepted({ accountId })) {
+				iigRegistration := ?{ iigCanister = iigId; accountId; registeredAt = Time.now() };
+				Iig.recordSuccess(iigProgress);
+				disarmIigRegistration();
+			};
+			// A retry also settles an unknown outcome: `already_registered`,
+			// then the key again.
+			case (#refused(reason) or #unknown(reason)) Iig.recordFailure(iigProgress, reason);
+		};
+	};
+
+	func mintIigApiKey() : async { #ok : Text; #err : Text } {
+		switch (await Management.rawRand()) {
+			case (#ok(entropy)) Iig.apiKeyFromEntropy(entropy);
+			case (#err(#Internal(message))) #err("raw_rand failed: " # message);
+			case (#err(_)) #err("raw_rand failed");
+		};
+	};
+
+	// --- IIG API key ----------------------------------------------------------
+	//
+	// `#ManageInference` (engine owner, engine admin, platform admin). Once the
+	// engine is registered a new key goes to IIG first and is stored only if
+	// IIG accepts it; a lost answer keeps the new key and registers again,
+	// which sends it until IIG confirms it. Before registration the key is just
+	// stored, and the registration sends it.
+
+	public shared ({ caller }) func rotateIigApiKey() : async Types.Result<()> {
+		if (not acl.hasPermission(members, caller, #ManageInference)) {
+			return #err(#Unauthorized);
+		};
+		if (Iig.busy(iigProgress)) return #err(iigBusyError());
+		iigProgress.keyChangeInFlight := true;
+		switch (await mintIigApiKey()) {
+			case (#ok(key)) await changeIigApiKey<system>(key);
+			case (#err(reason)) {
+				iigProgress.keyChangeInFlight := false;
+				#err(#Internal(reason));
+			};
+		};
+	};
+
+	/// E.g. a key rotated on IIG's side, brought back by the owner.
+	public shared ({ caller }) func setIigApiKey(args : Types.SetIigApiKeyArgs) : async Types.Result<()> {
+		if (not acl.hasPermission(members, caller, #ManageInference)) {
+			return #err(#Unauthorized);
+		};
+		let key = switch (args.api_key) {
+			case null return #err(#BadRequest("api_key is required"));
+			case (?k) k;
+		};
+		if (not Iig.isValidApiKey(key)) {
+			return #err(#BadRequest("api_key must be sk-iig-v1- followed by 32 base64url characters, or iig_sk_ followed by 48 lowercase hex characters"));
+		};
+		if (Iig.busy(iigProgress)) return #err(iigBusyError());
+		iigProgress.keyChangeInFlight := true;
+		await changeIigApiKey<system>(key);
+	};
+
+	/// Not for the engine's canisters: one holding the key could go on calling
+	/// IIG after the owner turned it off.
+	public shared query ({ caller }) func getIigApiKey() : async Types.Result<Types.GetIigApiKeyResult> {
+		if (not acl.hasPermission(members, caller, #ManageInference)) {
+			return #err(#Unauthorized);
+		};
+		#ok({ api_key = iigApiKey });
+	};
+
+	func iigBusyError() : Types.Error = #BadRequest("an IIG call is in progress; retry shortly");
+
+	/// The caller has set `keyChangeInFlight`; this clears it on every path.
+	/// `iigRegistration` means "that IIG canister holds our key", so a key it
+	/// may not hold drops the registration, and registering again brings IIG
+	/// to the key (`already_registered`, then `setKey`).
+	func changeIigApiKey<system>(key : Text) : async Types.Result<()> {
+		let target = if (Iig.isRegisteredWith(iigRegistration, iigCanister)) iigCanister else null;
+		let iigId = switch (target) {
+			case null {
+				// A registration with another IIG canister holds the old key.
+				iigApiKey := ?key;
+				iigRegistration := null;
+				iigProgress.keyChangeInFlight := false;
+				return #ok(());
+			};
+			case (?id) id;
+		};
+		let outcome = await Iig.setKey(iigId, { subnetId = Prim.canisterSubnet(); apiKey = key });
+		iigProgress.keyChangeInFlight := false;
+		switch (outcome) {
+			case (#refused(reason)) #err(#Internal("IIG did not accept the key: " # reason));
+			case (#unknown(reason)) {
+				// IIG holds the old key or the new one: keep the new one.
+				iigApiKey := ?key;
+				iigRegistration := null;
+				Iig.reset(iigProgress);
+				armIigRegistration<system>();
+				#err(#Internal("IIG's answer did not arrive, so the operator keeps the new key and sends it again until IIG confirms it (" # reason # ")"));
+			};
+			case (#accepted(_)) {
+				// Stored even if repointed meanwhile: the old canister holds this
+				// key now, and the new one gets it on registration.
+				iigApiKey := ?key;
+				#ok(());
+			};
+		};
+	};
+
+	// --- inference ------------------------------------------------------------
+	//
+	// `inference_request` serves canisters on this engine only (see
+	// `Inference.mo`, `EngineCallers.mo`).
+
+	/// IIG's key is the engine's IIG account key, once IIG has accepted it.
+	/// Every other provider's is the inference key the platform admin stored.
+	func providerInferenceKey(id : Text) : ?Text {
+		if (id == Inference.IIG) {
+			if (Iig.isRegisteredWith(iigRegistration, iigCanister)) iigApiKey else null;
+		} else Inference.getKeys(inferenceProviderKeys, id).inferenceKey;
+	};
+
+	/// The key, and for IIG the calling canister as its usage tag.
+	func inferenceHeaders(id : Text, caller : Principal, key : Text) : [Inference.HttpHeader] {
+		let auth = { name = "Authorization"; value = "Bearer " # key };
+		if (id == Inference.IIG) {
+			[auth, { name = Iig.TAGS_HEADER; value = "canister=" # Principal.toText(caller) }];
+		} else [auth];
+	};
+
+	/// Platform admin only: it decides where the engine's keys go.
+	public shared ({ caller }) func setInferenceProviders(args : Types.SetInferenceProvidersArgs) : async Types.Result<()> {
+		if (not acl.isPlatformAdmin(members, caller)) {
+			return #err(#Unauthorized);
+		};
+		let ?configs = args.providers else return #err(#BadRequest("providers is required"));
+		switch (Inference.configure(inferenceProviders, configs)) {
+			case (#ok) #ok(());
+			case (#err(message)) #err(#BadRequest(message));
+		};
+	};
+
+	/// Public: no key or account, and the engine's canisters read it to pick a
+	/// provider.
+	public query func listInferenceProviders() : async Types.ListInferenceProvidersResult {
+		{ providers = ?Inference.list(inferenceProviders, func(id) = providerInferenceKey(id) != null) };
+	};
+
+	public shared ({ caller }) func setInferenceProviderEnabled(args : Types.SetInferenceProviderEnabledArgs) : async Types.Result<()> {
+		if (not acl.hasPermission(members, caller, #ManageInference)) {
+			return #err(#Unauthorized);
+		};
+		let ?id = args.provider else return #err(#BadRequest("provider is required"));
+		let ?enabled = args.enabled else return #err(#BadRequest("enabled is required"));
+		if (Inference.setEnabled(inferenceProviders, id, enabled)) #ok(()) else #err(#NotFound);
+	};
+
+	/// Platform admin only: the backend gets the keys from the provider. Kept
+	/// for any valid id, since the keys can arrive before the provider is
+	/// listed.
+	public shared ({ caller }) func setInferenceProviderKeys(args : Types.SetInferenceProviderKeysArgs) : async Types.Result<()> {
+		if (not acl.isPlatformAdmin(members, caller)) {
+			return #err(#Unauthorized);
+		};
+		let ?id = args.provider else return #err(#BadRequest("provider is required"));
+		// A renewal's late reply would bring back a key cleared here.
+		if (id == Caffeine.PROVIDER and caffeineKeyRenewing) {
+			return #err(#BadRequest("a key renewal is running"));
+		};
+		let keyBefore = Inference.getKeys(inferenceProviderKeys, id).inferenceKey;
+		switch (Inference.setKeys(inferenceProviderKeys, id, args.inference_key, args.account_key)) {
+			case (#ok) {
+				// A new key has had no refusal yet.
+				if (id == Caffeine.PROVIDER and Inference.getKeys(inferenceProviderKeys, id).inferenceKey != keyBefore) {
+					caffeineInferenceKeyRefused := false;
+				};
+				armCaffeineKey<system>();
+				#ok(());
+			};
+			case (#err(message)) #err(#BadRequest(message));
+		};
+	};
+
+	/// Platform admin only. The account key in full, for the backend to manage
+	/// the provider account; the inference key only as a hint, since the operator is
+	/// the one that sends it.
+	public shared query ({ caller }) func getInferenceProviderKeys(args : Types.GetInferenceProviderKeysArgs) : async Types.Result<Types.InferenceProviderKeys> {
+		if (not acl.isPlatformAdmin(members, caller)) {
+			return #err(#Unauthorized);
+		};
+		let ?id = args.provider else return #err(#BadRequest("provider is required"));
+		let keys = Inference.getKeys(inferenceProviderKeys, id);
+		#ok({
+			inference_key_hint = Option.map(keys.inferenceKey, Inference.keyHint);
+			account_key = keys.accountKey;
+		});
+	};
+
+	/// Send `path` under the provider's base URL with the provider's key,
+	/// replacing any `Authorization` the caller sent. Non-replicated, so the
+	/// provider runs and bills it once; replicas could not agree on an LLM
+	/// answer anyway. The answer comes back as the provider gave it.
+	public shared ({ caller }) func inference_request(args : Inference.RequestArgs) : async Types.Result<Inference.Response> {
+		switch (await EngineCallers.verify(engineCallers, caller, Prim.canisterSubnet())) {
+			case (#sameEngine) ();
+			case (#other) return #err(#Unauthorized);
+			case (#unknown(message)) return #err(#Internal("could not verify the caller: " # message));
+		};
+		let ?id = args.provider else return #err(#BadRequest("provider is required"));
+		let ?provider = Inference.get(inferenceProviders, id) else return #err(#NotFound);
+		if (not provider.enabled) return #err(#BadRequest("inference provider " # id # " is off"));
+		let ?key = providerInferenceKey(id) else return #err(#BadRequest("inference provider " # id # " has no API key yet"));
+		let ?path = args.path else return #err(#BadRequest("path is required"));
+		if (not Inference.isValidPath(path)) {
+			return #err(#BadRequest("path must start with / and hold only URL path and query characters: " # path));
+		};
+		let method = switch (args.method, args.body) {
+			case (?m, _) m;
+			case (null, ?_) #post;
+			case (null, null) #get;
+		};
+		let headers = Inference.withHeaders(Option.get(args.headers, []), inferenceHeaders(id, caller, key));
+		try {
+			let reply = await Inference.outcall({
+				url = provider.baseUrl # path;
+				max_response_bytes = args.max_response_bytes;
+				method;
+				headers;
+				body = args.body;
+				is_replicated = ?false;
+			});
+			// A late answer to a key since replaced says nothing about the new one.
+			if (id == Caffeine.PROVIDER and providerInferenceKey(id) == ?key) {
+				caffeineInferenceKeyRefused := Caffeine.keyRefused(caffeineInferenceKeyRefused, reply.status);
+			};
+			#ok({ status = ?reply.status; headers = ?reply.headers; body = ?reply.body });
+		} catch (e) {
+			#err(#Internal("the outcall to " # id # " failed: " # Error.message(e)));
+		};
+	};
+
+	// --- the Caffeine account --------------------------------------------
+	//
+	// The console calls these signed by the user. The `cek_` stays here, and
+	// Caffeine's answer goes back as it came, except on a key renewal (see
+	// `Caffeine.mo` and the README, "Caffeine account").
+
+	/// Platform admin only: it decides where the engine's account key goes.
+	public shared ({ caller }) func setCaffeineAccountApi(args : Types.SetCaffeineAccountApiArgs) : async Types.Result<()> {
+		if (not acl.isPlatformAdmin(members, caller)) {
+			return #err(#Unauthorized);
+		};
+		let ?url = args.url else return #err(#BadRequest("url is required"));
+		switch (Inference.normalizeBaseUrl(url)) {
+			case (#ok(api)) {
+				// A running renewal stores what the origin it asked answers.
+				if (caffeineKeyRenewing and caffeineAccountApi != ?api) {
+					return #err(#BadRequest("a key renewal is running"));
+				};
+				caffeineAccountApi := ?api;
+				armCaffeineKey<system>();
+				#ok(());
+			};
+			case (#err(message)) #err(#BadRequest(message));
+		};
+	};
+
+	/// No message here holds a key: a reject comes from the IC, which never
+	/// quotes the request's headers or the answer.
+	func callCaffeineAccount(path : Text, body : ?Blob) : async* Types.Result<Inference.OutcallResult> {
+		let ?accountKey = Inference.getKeys(inferenceProviderKeys, Caffeine.PROVIDER).accountKey else {
+			return #err(#BadRequest("caffeine has no account key yet"));
+		};
+		let ?api = caffeineAccountApi else return #err(#BadRequest("caffeine has no account API yet"));
+		try {
+			#ok(await Inference.outcall(Caffeine.accountRequest(api, accountKey, path, body)));
+		} catch (e) {
+			#err(#Internal("the outcall to caffeine failed: " # Error.message(e)));
+		};
+	};
+
+	public shared ({ caller }) func getCaffeineAccount() : async Types.Result<Types.CaffeineAccountReply> {
+		if (not acl.hasPermission(members, caller, #ManageInference)) {
+			return #err(#Unauthorized);
+		};
+		switch (await* callCaffeineAccount(Caffeine.ACCOUNT_PATH, null)) {
+			case (#ok(reply)) #ok({
+				status = ?reply.status;
+				body = ?reply.body;
+				inference_key_refused = ?caffeineInferenceKeyRefused;
+			});
+			case (#err(e)) #err(e);
+		};
+	};
+
+	/// Mint a new `cic_` for this operator and store it. Caffeine's body stays
+	/// here, on every status, so the key can never reach a caller.
+	public shared ({ caller }) func renewCaffeineInferenceKey() : async Types.Result<Types.CaffeineReply> {
+		if (not acl.hasPermission(members, caller, #ManageInference)) {
+			return #err(#Unauthorized);
+		};
+		await* mintCaffeineKey();
+	};
+
+	/// The one path to a new `cic_`, for the renewal and the timer.
+	func mintCaffeineKey() : async* Types.Result<Types.CaffeineReply> {
+		if (caffeineKeyRenewing) return #err(#BadRequest("a key renewal is running"));
+		caffeineKeyRenewing := true;
+		try {
+			let reply = switch (await* callCaffeineAccount(Caffeine.CANISTER_KEYS_PATH, ?Caffeine.canisterKeysBody(selfId))) {
+				case (#ok(r)) r;
+				case (#err(e)) return #err(e);
+			};
+			if (reply.status != 200) return #ok({ status = ?reply.status; body = null });
+			let ?key = Caffeine.canisterKey(reply.body) else return #err(#Internal("caffeine answered 200 without a readable key"));
+			switch (Inference.setKeys(inferenceProviderKeys, Caffeine.PROVIDER, ?key, null)) {
+				case (#ok) ();
+				case (#err(message)) return #err(#Internal(message));
+			};
+			caffeineInferenceKeyRefused := false;
+			#ok({ status = ?200; body = null });
+		} finally {
+			caffeineKeyRenewing := false;
+		};
+	};
+
+	// The timer mints the `cic_` that the operator lacks. It backs off like the
+	// IIG registration. Its first tick comes after `Iig.TICK_NS`, so the console's
+	// own mint on the first "on" goes first and the tick finds nothing to do. It
+	// leaves a refused key alone: only `renewCaffeineInferenceKey` replaces one.
+
+	func caffeineKeyNeeded() : Bool {
+		let keys = Inference.getKeys(inferenceProviderKeys, Caffeine.PROVIDER);
+		Caffeine.keyNeeded(keys.accountKey, caffeineAccountApi, keys.inferenceKey);
+	};
+
+	func armCaffeineKey<system>() {
+		if (caffeineKeyTimer != null or not caffeineKeyNeeded()) return;
+		caffeineKeyFailures := 0;
+		caffeineKeyNextAttemptAt := 0;
+		caffeineKeyTimer := ?Timer.recurringTimer<system>(#nanoseconds(Iig.TICK_NS), caffeineKeyTick);
+	};
+
+	func disarmCaffeineKey() {
+		switch (caffeineKeyTimer) {
+			case (?id) { Timer.cancelTimer(id); caffeineKeyTimer := null };
+			case null ();
+		};
+	};
+
+	func caffeineKeyTick() : async () {
+		if (not caffeineKeyNeeded()) { disarmCaffeineKey(); return };
+		if (caffeineKeyRenewing or Time.now() < caffeineKeyNextAttemptAt) return;
+		let minted = switch (await* mintCaffeineKey()) {
+			case (#ok(reply)) reply.status == ?200;
+			case (#err(_)) false;
+		};
+		if (minted) {
+			caffeineKeyFailures := 0;
+			disarmCaffeineKey();
+		} else {
+			caffeineKeyFailures += 1;
+			caffeineKeyNextAttemptAt := Time.now() + Iig.retryDelayNs(caffeineKeyFailures);
+		};
 	};
 
 	// --- fleet inspection -----------------------------------------------
@@ -1835,4 +2353,14 @@ shared actor class EngineOperator(
 		#nanoseconds(MemberReports.PERIOD_NS),
 		func() : async () { await reportMembers() }
 	);
+
+	// --- IIG registration timer -------------------------------------------
+	//
+	// Re-armed on every install and upgrade until the engine is registered.
+	armIigRegistration<system>();
+
+	// --- Caffeine key timer -----------------------------------------------
+	//
+	// Re-armed on every install and upgrade while a `cic_` is missing.
+	armCaffeineKey<system>();
 };

@@ -15,6 +15,10 @@
 
 import Array "mo:core/Array";
 import Principal "mo:core/Principal";
+import Text "mo:core/Text";
+
+import Inference "./Inference";
+import Json "./Json";
 
 module {
 
@@ -73,6 +77,70 @@ module {
 	/// (future) fields via record spread.
 	public func withEnabled(s : Settings, enabled : Bool) : Settings {
 		{ s with enabled = ?enabled };
+	};
+
+	// --- The account API ---------------------------------------------------
+	//
+	// The engine's Caffeine account, called with its `cek_` (the provider's
+	// account key, see `Inference.mo`). The paths are fixed here, so a caller
+	// never chooses one. See the README, "Caffeine account".
+
+	/// The provider id, as in `APP__INTEGRATIONS__INFERENCE_PROVIDERS`.
+	public let PROVIDER : Text = "caffeine";
+
+	public let ACCOUNT_PATH : Text = "/cloud-engines/v1/account";
+	public let CANISTER_KEYS_PATH : Text = "/cloud-engines/v1/canister-keys";
+
+	let MAX_RESPONSE_BYTES : Nat64 = 8192;
+
+	let CANISTER_KEY_PREFIX : Text = "cic_";
+
+	/// A GET without a body, a JSON POST with one. Non-replicated, so Caffeine
+	/// gets each request once: a second `canister-keys` would revoke the key
+	/// the first one minted.
+	public func accountRequest(api : Text, accountKey : Text, path : Text, body : ?Blob) : Inference.OutcallArgs {
+		let auth = { name = "Authorization"; value = "Bearer " # accountKey };
+		let (method, headers) = switch (body) {
+			case null (#get, [auth]);
+			case (?_) (#post, [auth, { name = "content-type"; value = "application/json" }]);
+		};
+		{
+			url = api # path;
+			max_response_bytes = ?MAX_RESPONSE_BYTES;
+			method;
+			headers;
+			body;
+			is_replicated = ?false;
+		};
+	};
+
+	public func canisterKeysBody(canister : Principal) : Blob {
+		Text.encodeUtf8("{\"canisterId\":" # Json.quote(Principal.toText(canister)) # "}");
+	};
+
+	/// The `cic_` in a `canister-keys` answer, if it is one the operator can
+	/// store.
+	public func canisterKey(body : Blob) : ?Text {
+		let ?json = Text.decodeUtf8(body) else return null;
+		let ?key = Json.plainStringField(json, "key") else return null;
+		if (key.startsWith(#text CANISTER_KEY_PREFIX) and Inference.isValidKey(key)) ?key else null;
+	};
+
+	/// Whether the `cic_` stands refused after an inference reply with
+	/// `status`: a 401 refuses it, a 2xx clears that, and any other status says
+	/// nothing about the key. A 402 is an account without credit.
+	public func keyRefused(refused : Bool, status : Nat) : Bool {
+		if (status == 401) return true;
+		if (status >= 200 and status < 300) return false;
+		refused;
+	};
+
+	/// Whether the timer should mint a `cic_`: it can, with a `cek_` and the
+	/// account API, and the operator holds none. A refused key does not count:
+	/// a revoke on caffeine.ai is a deliberate stop, and Caffeine has no other
+	/// stop for a canister key.
+	public func keyNeeded(accountKey : ?Text, api : ?Text, inferenceKey : ?Text) : Bool {
+		accountKey != null and api != null and inferenceKey == null;
 	};
 
 	// --- Candid surface ----------------------------------------------------

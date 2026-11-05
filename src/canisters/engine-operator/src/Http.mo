@@ -18,10 +18,8 @@
 ///   visible origin).
 
 import Blob "mo:core/Blob";
-import Char "mo:core/Char";
 import CertifiedData "mo:core/CertifiedData";
 import Nat "mo:core/Nat";
-import Nat32 "mo:core/Nat32";
 import Principal "mo:core/Principal";
 import Text "mo:core/Text";
 
@@ -29,6 +27,8 @@ import Base64 "mo:base64";
 import CertTree "mo:ic-certification/CertTree";
 import Sha256 "mo:sha2/Sha256";
 import HttpTypes "mo:http-types";
+
+import Json "./Json";
 
 module {
 
@@ -179,10 +179,10 @@ module {
 			# "  \"version\": \"1.0.0\",\n"
 			# "  \"canisters\": [\n"
 			# "    {\n"
-			# "      \"id\": " # jsonString(id) # ",\n"
+			# "      \"id\": " # Json.quote(id) # ",\n"
 			# "      \"name\": \"engine-operator\",\n"
 			# "      \"role\": \"the engine operator\",\n"
-			# "      \"description\": " # jsonString(description) # "\n"
+			# "      \"description\": " # Json.quote(description) # "\n"
 			# "    }\n"
 			# "  ]\n"
 			# "}\n";
@@ -193,32 +193,6 @@ module {
 		public func iiDerivationOriginBody(d : Text) : Text = "https://" # d # "\n";
 
 		// --- helpers -----------------------------------------------------
-
-		/// Encode `t` as a quoted JSON string literal. Domains are
-		/// unvalidated `Text`, so escape quotes, backslashes and control
-		/// characters rather than trust them.
-		func jsonString(t : Text) : Text {
-			var out = "\"";
-			for (c in t.chars()) {
-				out #= switch (c) {
-					case ('\"') "\\\"";
-					case ('\\') "\\\\";
-					case ('\n') "\\n";
-					case ('\r') "\\r";
-					case ('\t') "\\t";
-					case _ {
-						let n = Char.toNat32(c);
-						if (n < 0x20) "\\u00" # hexDigit(n / 16) # hexDigit(n % 16) else Char.toText(c);
-					};
-				};
-			};
-			out # "\"";
-		};
-
-		/// Lowercase hex digit for `n` in `0..15` ('0' is 0x30, 'a' is 0x61).
-		func hexDigit(n : Nat32) : Text {
-			Char.toText(Nat32.toChar(if (n < 10) 0x30 + n else 0x57 + n));
-		};
 
 		/// Build a certified response for a served asset: hashes the
 		/// body path into a witness over the current certified tree and

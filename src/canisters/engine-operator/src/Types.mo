@@ -23,8 +23,8 @@ module {
 
 	/// Operational permissions a role may be granted. A role maps to many
 	/// permissions (see `Acl.mo`). Extend as new capabilities appear.
-	///   * `#CreateCanister` — create a canister via `create_canister`
-	///     (granted to `#EngineOwner` / `#EngineAdmin`).
+	///   * `#CreateCanister` — create a canister via `create_canister` or
+	///     `proxy` (granted to every role, `#EngineDeveloper` included).
 	///
 	/// This is a **wire-only** type: it is used in the candid interface
 	/// (`getPermissions` / `hasPermission`) and to drive the static
@@ -42,6 +42,7 @@ module {
 		#ManageProtectedCanisters;
 		#DeleteCanisters;
 		#RefreshSubnetNodes;
+		#ManageInference;
 	};
 
 	/// Install / upgrade arguments. The initial engine owner and
@@ -68,6 +69,77 @@ module {
 		/// is stored; an operator that has none asks the engine canister by
 		/// its subnet.
 		engine_id : ?Text;
+		/// The IIG orchestrator canister to register the engine with (see
+		/// `Iig.mo`). Re-applied like `engine_canister`; until one is set,
+		/// the operator does not register.
+		iig_canister : ?Principal;
+		/// The inference providers (see `Inference.mo`), as a whole.
+		/// Re-applied like `engine_canister`; a malformed entry fails the
+		/// install.
+		inference_providers : ?[InferenceProviderConfig];
+	};
+
+	/// `base_url` is OpenAI's style, the API version included
+	/// (`https://host/v1`).
+	public type InferenceProviderConfig = { id : Text; name : Text; base_url : Text };
+
+	/// Replaces the stored list as a whole.
+	public type SetInferenceProvidersArgs = { providers : ?[InferenceProviderConfig] };
+
+	public type SetInferenceProviderEnabledArgs = { provider : ?Text; enabled : ?Bool };
+
+	/// `ready`: the operator holds a key the provider accepts.
+	public type InferenceProviderView = {
+		id : ?Text;
+		name : ?Text;
+		base_url : ?Text;
+		enabled : ?Bool;
+		ready : ?Bool;
+	};
+
+	public type ListInferenceProvidersResult = {
+		providers : ?[InferenceProviderView];
+	};
+
+	/// A provider other than `iig`. For each key, `null` keeps it, `""` removes
+	/// it, and other text sets it (`Inference.isValidKey`).
+	public type SetInferenceProviderKeysArgs = {
+		provider : ?Text;
+		inference_key : ?Text;
+		account_key : ?Text;
+	};
+
+	public type GetInferenceProviderKeysArgs = { provider : ?Text };
+
+	/// `inference_key_hint`: the inference key's last 4 characters (`Inference.keyHint`).
+	/// `account_key` in full.
+	public type InferenceProviderKeys = {
+		inference_key_hint : ?Text;
+		account_key : ?Text;
+	};
+
+	/// `api_key` is null until the first registration attempt mints it.
+	public type GetIigApiKeyResult = { api_key : ?Text };
+
+	public type SetIigCanisterArgs = { iig_canister : ?Principal };
+
+	/// `api_key` in one of IIG's formats (`Iig.isValidApiKey`).
+	public type SetIigApiKeyArgs = { api_key : ?Text };
+
+	/// `account_id` / `registered_at` are set once the current `iig_canister`
+	/// has accepted the registration; the rest describes the attempts since
+	/// the last install or upgrade. `next_attempt_at` is null when none is
+	/// scheduled.
+	public type GetIigRegistrationResult = {
+		iig_canister : ?Principal;
+		/// IIG's masked form of the key (`Iig.apiKeyHint`).
+		api_key_hint : ?Text;
+		account_id : ?Text;
+		registered_at : ?Int;
+		attempts : ?Nat;
+		last_attempt_at : ?Int;
+		last_error : ?Text;
+		next_attempt_at : ?Int;
 	};
 
 	/// `setEngineCanister` argument — the platform-admin backfill for
@@ -161,6 +233,20 @@ module {
 
 	/// `setCaffeineEnabled` argument.
 	public type SetCaffeineEnabledArgs = { enabled : ?Bool };
+
+	/// `setCaffeineAccountApi` argument.
+	public type SetCaffeineAccountApiArgs = { url : ?Text };
+
+	/// Caffeine's answer. `renewCaffeineInferenceKey` never fills `body`.
+	public type CaffeineReply = { status : ?Nat; body : ?Blob };
+
+	/// `getCaffeineAccount` result. `inference_key_refused`: Caffeine answered the
+	/// last inference call that used the operator's `cic_` with a 401.
+	public type CaffeineAccountReply = {
+		status : ?Nat;
+		body : ?Blob;
+		inference_key_refused : ?Bool;
+	};
 
 	/// `addDomain` / `removeDomain` argument. A `null` `domain` is a bad
 	/// request.

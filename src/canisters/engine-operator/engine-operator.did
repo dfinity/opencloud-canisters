@@ -17,8 +17,8 @@ type Member = record {
 };
 
 // Operational permissions a role may be granted (one role -> many
-// permissions). CreateCanister is granted to EngineOwner / EngineAdmin
-// (see main.mo). Wire-only: permissions are derived from a static
+// permissions). Every role grants CreateCanister, EngineDeveloper
+// included (see Acl.mo). Wire-only: permissions are derived from a static
 // role->permission table and are NOT persisted, so this variant can grow
 // without a stable-memory incompatibility.
 type OpsPermission = variant {
@@ -30,6 +30,7 @@ type OpsPermission = variant {
 	ManageProtectedCanisters;
 	DeleteCanisters;
 	RefreshSubnetNodes;
+	ManageInference;
 };
 
 type Error = variant {
@@ -59,6 +60,13 @@ type InitArgs = record {
 	// every install; a null leaves whatever is stored, and an operator with
 	// none asks the engine canister by its subnet (getEngineBySubnet).
 	engine_id : opt text;
+	// The IIG orchestrator canister the operator registers the engine with
+	// (iig-engine-registration.did). Re-applied like engine_canister; until
+	// one is set, the operator does not register.
+	iig_canister : opt principal;
+	// The inference providers, as a whole. Re-applied like engine_canister;
+	// a malformed entry fails the install.
+	inference_providers : opt vec InferenceProviderConfig;
 };
 
 // --- Public-API argument / result wrappers ---
@@ -185,6 +193,110 @@ type GetEngineCanisterResult = record {
 	members_report_error : opt text;
 };
 type GetEngineCanisterResponse = variant { ok : GetEngineCanisterResult; err : Error };
+
+type SetIigCanisterArgs = record { iig_canister : opt principal };
+
+// api_key is null until the first registration attempt mints it.
+type GetIigApiKeyResult = record { api_key : opt text };
+type GetIigApiKeyResponse = variant { ok : GetIigApiKeyResult; err : Error };
+
+// id: 1 to 32 lowercase letters, digits and - ("iig"). name: 1 to 64
+// characters ("IIG"). base_url: OpenAI's style, the API version included,
+// https://host[:port][/path] ("https://host/v1").
+type InferenceProviderConfig = record { id : text; name : text; base_url : text };
+
+// The whole list: a provider still listed keeps its on/off switch.
+type SetInferenceProvidersArgs = record { providers : opt vec InferenceProviderConfig };
+
+type SetInferenceProviderEnabledArgs = record { provider : opt text; enabled : opt bool };
+
+// ready: the operator holds a key the provider accepts.
+type InferenceProvider = record {
+	id : opt text;
+	name : opt text;
+	base_url : opt text;
+	enabled : opt bool;
+	ready : opt bool;
+};
+type ListInferenceProvidersResult = record { providers : opt vec InferenceProvider };
+
+// provider: required, a valid provider id, not "iig". inference_key: the key the
+// operator sends as Authorization: Bearer for this provider. account_key: the
+// key that manages the provider account (Caffeine: the engine's cek_). For
+// each of the two: null = leave as is, "" = remove, any other text = set. A
+// set value must be 1..512 visible ASCII characters (0x21..0x7E), so no
+// whitespace and no CR/LF.
+type SetInferenceProviderKeysArgs = record {
+	provider : opt text;
+	inference_key : opt text;
+	account_key : opt text;
+};
+type GetInferenceProviderKeysArgs = record { provider : opt text };
+// inference_key_hint: the last 4 characters of the inference key, null when none.
+// account_key: the raw account key, null when none.
+type InferenceProviderKeys = record {
+	inference_key_hint : opt text;
+	account_key : opt text;
+};
+type GetInferenceProviderKeysResponse = variant { ok : InferenceProviderKeys; err : Error };
+
+type HttpHeader = record { name : text; value : text };
+
+// An OpenAI request to one provider. provider and path ("/chat/completions",
+// under the provider's base URL) are required; method defaults to post with a
+// body and get without.
+type InferenceRequestArgs = record {
+	provider : opt text;
+	method : opt variant { get; post };
+	path : opt text;
+	headers : opt vec HttpHeader;
+	body : opt blob;
+	max_response_bytes : opt nat64;
+};
+
+// The provider's answer as it came, any status included.
+type InferenceResponse = record {
+	status : opt nat;
+	headers : opt vec HttpHeader;
+	body : opt blob;
+};
+type InferenceResponseResult = variant { ok : InferenceResponse; err : Error };
+
+// Caffeine's answer as it came, any status included. renewCaffeineInferenceKey
+// never fills body.
+type CaffeineReply = record { status : opt nat; body : opt blob };
+type CaffeineReplyResult = variant { ok : CaffeineReply; err : Error };
+// inference_key_refused: Caffeine answered the last inference call that used the
+// operator's cic_ with a 401.
+type CaffeineAccountReply = record {
+	status : opt nat;
+	body : opt blob;
+	inference_key_refused : opt bool;
+};
+type CaffeineAccountResult = variant { ok : CaffeineAccountReply; err : Error };
+// url: https://host[:port][/path], Caffeine's API origin.
+type SetCaffeineAccountApiArgs = record { url : opt text };
+
+// api_key: sk-iig-v1- followed by 32 base64url characters, or iig_sk_
+// followed by 48 lowercase hex characters.
+type SetIigApiKeyArgs = record { api_key : opt text };
+
+// account_id / registered_at are set once the current iig_canister has
+// accepted the registration; the rest describes the attempts since the last
+// install or upgrade (times in ns since epoch). next_attempt_at is null when
+// none is scheduled.
+type GetIigRegistrationResult = record {
+	iig_canister : opt principal;
+	// The key masked: its first 10 characters, an ellipsis, the last 4.
+	api_key_hint : opt text;
+	account_id : opt text;
+	registered_at : opt int;
+	attempts : opt nat;
+	last_attempt_at : opt int;
+	last_error : opt text;
+	next_attempt_at : opt int;
+};
+type GetIigRegistrationResponse = variant { ok : GetIigRegistrationResult; err : Error };
 
 // getHttpGatewayConfig result — everything a node needs to serve the engine's
 // DNS in one call, API key included. Readable by the engine's own nodes and by
@@ -720,7 +832,7 @@ service : (opt InitArgs) -> {
 	// Caffeine integration: cycles-ledger-compatible create_canister.
 	// Authorized for either Caffeine's hard-coded allow-list (while the
 	// integration is enabled on this engine) OR an engine member whose
-	// role grants CreateCanister (EngineOwner / EngineAdmin).
+	// role grants CreateCanister (every role, EngineDeveloper included).
 	// setCaffeineEnabled is platform admin / engine owner only.
 	// create_canister is intentionally NOT wrapped — it stays
 	// byte-compatible with cycles-ledger.
@@ -774,6 +886,49 @@ service : (opt InitArgs) -> {
 	// sends its whole member list to the engine canister's reportMembers
 	// after every roster change, after every install or upgrade, and hourly.
 	getEngineCanister : () -> (GetEngineCanisterResponse) query;
+
+	// IIG registration: the operator registers the engine itself, retrying
+	// with back-off. setIigCanister: platform admin only. getIigRegistration:
+	// any engine member.
+	setIigCanister : (SetIigCanisterArgs) -> (UnitResult);
+	getIigRegistration : () -> (GetIigRegistrationResponse) query;
+	// The engine account's IIG API key, for ManageInference. Once the engine
+	// is registered, a new key is stored only if IIG accepts it; a refusal is
+	// err = Internal.
+	rotateIigApiKey : () -> (UnitResult);
+	setIigApiKey : (SetIigApiKeyArgs) -> (UnitResult);
+	getIigApiKey : () -> (GetIigApiKeyResponse) query;
+
+	// Inference, every provider speaking the OpenAI wire format. Only
+	// canisters on this engine may call inference_request, and only providers
+	// that are on and ready. The operator adds the provider's key and makes a
+	// non-replicated outcall. An unknown provider is err = NotFound, one off or
+	// without a key err = BadRequest, a failed outcall err = Internal.
+	inference_request : (InferenceRequestArgs) -> (InferenceResponseResult);
+	// Public.
+	listInferenceProviders : () -> (ListInferenceProvidersResult) query;
+	// ManageInference. iig starts on, every other provider off.
+	setInferenceProviderEnabled : (SetInferenceProviderEnabledArgs) -> (UnitResult);
+	// Platform admin only.
+	setInferenceProviders : (SetInferenceProvidersArgs) -> (UnitResult);
+	// The keys of a provider other than iig. Platform admin only, else err =
+	// Unauthorized; "iig" or a bad key is err = BadRequest. Kept even before
+	// the provider is listed. A provider with no keys reads as both null.
+	setInferenceProviderKeys : (SetInferenceProviderKeysArgs) -> (UnitResult);
+	getInferenceProviderKeys : (GetInferenceProviderKeysArgs) -> (GetInferenceProviderKeysResponse) query;
+
+	// The engine's Caffeine account, called with the caffeine provider's
+	// account key. Without that key or the account API, err = BadRequest; a
+	// failed outcall is err = Internal.
+	// ManageInference (owner, engine admin, platform admin), else Unauthorized.
+	getCaffeineAccount : () -> (CaffeineAccountResult);
+	// ManageInference. Mints a new cic_ for the operator and stores it, for a
+	// revoked key. A timer does the same only for a missing key. A second
+	// call while one runs is err = BadRequest. A 200 without a readable
+	// key is err = Internal.
+	renewCaffeineInferenceKey : () -> (CaffeineReplyResult);
+	// Platform admin only.
+	setCaffeineAccountApi : (SetCaffeineAccountApiArgs) -> (UnitResult);
 
 	// Public and unauthenticated — subnet membership is public registry
 	// data. Serves the timer-maintained cache; never errors (freshness is in

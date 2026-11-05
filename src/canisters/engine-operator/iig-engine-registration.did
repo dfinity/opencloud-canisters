@@ -1,0 +1,118 @@
+// The IIG (Internet Intelligence Gateway) engine-registration contract.
+//
+// This is the surface the IIG orchestrator canister exposes and the
+// engine-operator calls (see `src/Iig.mo`). IIG implements it on its
+// Orchestrator (mainnet `2yday-bqaaa-aaaa6-qabya-cai`, iig-ai
+// `canister/main.mo`, "Engine accounts - the doors"), and `mock-iig`
+// implements it for the tests (its unit test checks that the mock still
+// satisfies this file). The Candid is fixed: a change is coordinated with the
+// IIG team, and made here, in `mock-iig` and in `src/Iig.mo` together.
+//
+// Wire shape follows the IIG canister's convention (flat records, camelCase,
+// no variants): an `ok` flag plus a `status` code instead of a Result.
+//
+// ## API keys
+//
+// The engine-operator mints the engine account's API key itself and sends it
+// here; IIG stores it as the account's key (the bearer key its routers accept)
+// and never needs to return it. The operator keeps the key in its own stable
+// state. A key is one of IIG's two formats:
+//   * "sk-iig-v1-" + 32 base64url characters (24 random bytes) — what the
+//     operator mints;
+//   * "iig_sk_" + 48 lowercase hex characters — IIG's legacy format, which the
+//     IIG canister still mints on rotation, so an owner may hand it back.
+// Anything else is refused with "invalid_key".
+//
+// ## iig_register_engine_account
+//
+// Callable by ANYONE. The IIG canister:
+//   1. takes the calling canister id from `msg.caller`;
+//   2. if it already holds the account for `subnetId`, registered by this
+//      same caller, it answers `ok = true; status = "already_registered"`
+//      and leaves the account's key as it is (registration is idempotent, so
+//      a retry after a lost reply is safe; changing the key is
+//      `iig_set_engine_account_key`);
+//   3. otherwise it asks the engine-canister (the engine management
+//      canister) `getEngineOperatorBySubnet({ subnet_id = opt subnetId })`
+//      and accepts ONLY if the answer is the caller. That proves the caller
+//      is the engine-operator of a live cloud engine on `subnetId`;
+//   4. creates the engine's account with `engineOwner` as its owner and
+//      `apiKey` as its key, starting at IIG's opening credit (`acct_` and 10
+//      random hex characters, named `Engine <subnet>`). The owner is trusted
+//      because the caller is the verified operator. If the subnet already has
+//      an account, registered by an earlier operator, this caller TAKES IT
+//      OVER: same id, balance and history; operator, owner and key replaced.
+//
+// ## iig_set_engine_account_key
+//
+// Replaces the key of the engine's account (a rotation on the operator, or
+// a key the owner brings back from IIG). Accepted only from the account's
+// operator: the caller that registered it, or — if the engine's operator was
+// reinstalled since — whoever the engine-canister now names for `subnetId`
+// (which then becomes the account's operator). Setting the key the account
+// already has is a success. IIG's routers take up a new key on their next
+// config poll (every 15 s): until then it gets 401 and the old key still
+// works, after it the old key gets 401 `key_revoked`.
+//
+// ## Status codes
+//
+//   ok = true:
+//     "registered"           the account was created, or taken over, by
+//                            this call
+//     "already_registered"   the account already existed for this operator
+//     "key_updated"          the account's key is now `apiKey`
+//   ok = false (the operator retries registration on all of these; a key
+//   change is reported back to whoever asked for it):
+//     "not_engine_operator"  the engine-canister does not name the caller
+//                            as the operator of `subnetId` (yet: the
+//                            engine-canister records the operator right
+//                            after installing it). IIG answers a repeat
+//                            within 60 s from a cache
+//     "engine_lookup_failed" the call to the engine-canister failed
+//     "rate_limited"         IIG's lookup budget is spent (6 per caller,
+//                            refilled one per 100 s); no lookup was made
+//     "invalid_owner"        `engineOwner` is the anonymous principal
+//     "invalid_key"          `apiKey` is in neither format above
+//     "not_registered"       (key change) there is no account for `subnetId`
+//     "account_closed"       (key change) IIG closed the account
+//     "not_configured"       IIG has no engine-canister to ask
+//     "paused"               IIG paused engine registration
+//     "sealed"               IIG's key sealing (vetKD) is on
+//     anything else          an IIG-side refusal added later
+//
+// `accountId` is the IIG account id on success and "" on every refusal.
+
+type RegisterEngineAccountArgs = record {
+	// The account's owner on IIG: the engine-operator itself (the caller).
+	// IIG lets the owner read and rotate the key, so the operator never names
+	// a person.
+	engineOwner : principal;
+	// The engine's subnet (the operator's own subnet, `ic0.subnet_self`).
+	subnetId : principal;
+	// The account's initial API key, minted by the operator.
+	apiKey : text;
+};
+
+type RegisterEngineAccountReply = record {
+	ok : bool;
+	status : text;
+	accountId : text;
+};
+
+type SetEngineAccountKeyArgs = record {
+	// The engine's subnet, which identifies its account.
+	subnetId : principal;
+	// The account's new API key.
+	apiKey : text;
+};
+
+type SetEngineAccountKeyReply = record {
+	ok : bool;
+	status : text;
+	accountId : text;
+};
+
+service : {
+	iig_register_engine_account : (RegisterEngineAccountArgs) -> (RegisterEngineAccountReply);
+	iig_set_engine_account_key : (SetEngineAccountKeyArgs) -> (SetEngineAccountKeyReply);
+};
