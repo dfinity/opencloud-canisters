@@ -133,6 +133,7 @@ let args : Stripe.SessionArgs = {
 	promotion_code = null;
 	save_card = true;
 	free = false;
+	authorize = false;
 	expires_at = 1_700_000_000;
 };
 
@@ -158,6 +159,8 @@ do {
 	assert field(req.fields, "line_items[0][price_data][product_data][description]") == ?"Includes a fee of $3.45";
 	assert field(req.fields, "line_items[0][adjustable_quantity][enabled]") == null;
 	assert field(req.fields, "payment_intent_data[setup_future_usage]") == ?"off_session";
+	// The payment taken at once, as Stripe's default capture takes it.
+	assert field(req.fields, "payment_intent_data[capture_method]") == null;
 	assert field(req.fields, "invoice_creation[enabled]") == ?"true";
 	assert field(req.fields, "allow_promotion_codes") == null;
 	assert field(req.fields, "discounts[0][promotion_code]") == null;
@@ -180,10 +183,21 @@ do {
 	assert field(req.fields, "line_items[0][price_data][product_data][description]") == null;
 };
 
-// A page the code makes free: the line and the code as any page's, but no
-// payment intent to stamp and no card to save, as Stripe makes neither.
+// A processor that authorizes payments first: the card only authorized on
+// the page, its payment intent stamped and its card saved as any page's.
 do {
-	let req = Stripe.createSession(order, "dfinity", { args with promotion_code = ?"promo_100"; free = true });
+	let req = Stripe.createSession(order, "dfinity", { args with authorize = true });
+	assert field(req.fields, "payment_intent_data[capture_method]") == ?"manual";
+	assert field(req.fields, "payment_intent_data[setup_future_usage]") == ?"off_session";
+	assert field(req.fields, "payment_intent_data[metadata][order_id]") == ?orderId;
+};
+
+// A page the code makes free: the line and the code as any page's, but no
+// payment intent to stamp, no card to save and nothing to authorize, as
+// Stripe makes none of them.
+do {
+	let req = Stripe.createSession(order, "dfinity", { args with promotion_code = ?"promo_100"; free = true; authorize = true });
+	assert field(req.fields, "payment_intent_data[capture_method]") == null;
 	assert field(req.fields, "line_items[0][price_data][unit_amount]") == ?"12345";
 	assert field(req.fields, "discounts[0][promotion_code]") == ?"promo_100";
 	assert field(req.fields, "payment_intent_data[setup_future_usage]") == null;
@@ -288,6 +302,24 @@ do {
 	assert field(refund.fields, "payment_intent") == ?"pi_1";
 	assert field(refund.fields, "metadata[order_id]") == ?orderId;
 	assert field(refund.fields, "metadata[processor]") == ?"dfinity";
+};
+
+// An authorized page's payment taken, all of it, with its charge for the
+// receipt; or its card released. Each attempt under a key of its own, so a
+// server error Stripe saved under one does not answer the next.
+do {
+	let capture = Stripe.capturePaymentIntent(order, "pi_1", 0);
+	assert capture.method == #post;
+	assert capture.path == "/v1/payment_intents/pi_1/capture";
+	assert capture.idempotency_key == ?(orderId # ":capture:0");
+	assert field(capture.fields, "amount_to_capture") == null;
+	assert Form.encode(capture.fields) == "expand%5B%5D=latest_charge";
+	assert Stripe.capturePaymentIntent(order, "pi_1", 2).idempotency_key == ?(orderId # ":capture:2");
+	let cancel = Stripe.cancelPaymentIntent(order, "pi_1", 1);
+	assert cancel.method == #post;
+	assert cancel.path == "/v1/payment_intents/pi_1/cancel";
+	assert cancel.idempotency_key == ?(orderId # ":release:1");
+	assert cancel.fields.size() == 0;
 };
 
 // The customer read with its default expanded, which names and labels the

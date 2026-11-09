@@ -319,6 +319,37 @@ do {
 	assert Map.size(index) == 2;
 };
 
+// --- a name's own length is bounded, not only its slug's ---
+do {
+	let (engines, _, meta) = fresh();
+	// Punctuation collapses to one `-` in the slug, so only the raw count
+	// can refuse these.
+	let longest = repeatText("!", Engines.MAX_NAME_CHARS);
+	let past = repeatText("!", Engines.MAX_NAME_CHARS + 1);
+	let tooMany : Types.EngineError = #BadRequest("name is too long: an engine's name has at most 64 characters");
+
+	switch (engines.persistNew(owner, args("e1", past, "ab1"))) {
+		case (#err e) assert e == tooMany;
+		case (#ok _) Runtime.trap("a create past the name's length was taken");
+	};
+	assert engines.get("e1") == null;
+	seed(engines, "e1", longest, "ab1");
+
+	seed(engines, "e2", "My Engine", "ab2");
+	assert refused(engines.rename("e2", past)) == tooMany;
+	assert labelOf(meta, "e2") == ("my-engine", "ab2");
+	assert renamed(engines.rename("e2", longest)).name == longest;
+	// Counted in characters, not UTF-8 bytes: 64 two-byte ones fit.
+	let accented = repeatText("é", Engines.MAX_NAME_CHARS);
+	assert renamed(engines.rename("e2", accented)).name == accented;
+	assert refused(engines.rename("e2", accented # "é")) == tooMany;
+
+	// A name stored before the bound is read back cut, never whole.
+	assert Engines.truncateName(repeatText("é", 300), 256) == repeatText("é", 256);
+	assert Engines.truncateName("My Engine", 256) == "My Engine";
+	assert engines.nameOf("e1") == ?longest;
+};
+
 // --- two engines may share a name: the slur is what separates them ---
 do {
 	let (engines, index, meta) = fresh();

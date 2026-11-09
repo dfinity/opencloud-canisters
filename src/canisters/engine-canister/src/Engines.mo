@@ -39,6 +39,15 @@ module {
 	/// slur space of 36³ = 46,656 per name.
 	let MAX_SLUR_ATTEMPTS : Nat = 64;
 
+	/// The most characters a name may have when it is written (`checkNew`,
+	/// `rename`), the console's own cap. The DNS budget is measured on the
+	/// slug, which drops every run of other characters to one `-`, so it
+	/// bounds nothing of the name as stored.
+	public let MAX_NAME_CHARS : Nat = 64;
+
+	/// `name`'s first `chars` characters.
+	public func truncateName(name : Text, chars : Nat) : Text = Text.fromIter(Iter.take(name.chars(), chars));
+
 	/// `engine-` and a lowercase, hyphenated v4 UUID: the id the backend
 	/// mints for every engine, and the one shape a user reserving an engine
 	/// themselves may bring. Anything else is a platform admin's to make.
@@ -77,10 +86,11 @@ module {
 		/// metadata.
 		public func nameOf(id : Types.EngineId) : ?Text {
 			switch (metadata.get(id)) {
-				// Its first characters only: no write bounds a name's length, and
-				// the processor reads every position in one reply, which a name of
-				// any size could push past the inter-canister limit.
-				case (?m) ?Text.fromIter(Iter.take(m.name.chars(), POSITION_NAME_CHARS));
+				// Its first characters only: a name written before
+				// `MAX_NAME_CHARS` can be any size, and the processor reads every
+				// position in one reply, which one such name could push past the
+				// inter-canister limit.
+				case (?m) ?truncateName(m.name, POSITION_NAME_CHARS);
 				case null null;
 			};
 		};
@@ -166,19 +176,25 @@ module {
 			#ok(());
 		};
 
+		func tooManyChars() : Types.EngineError = #BadRequest(
+			"name is too long: an engine's name has at most " # Nat.toText(MAX_NAME_CHARS) # " characters"
+		);
+
 		func labelTooLong() : Types.EngineError = #BadRequest(
 			"name or slug too long: the name's DNS-safe form, \"--\" and the slug must fit "
 			# Nat.toText(Slug.MAX_DNS_LABEL_LEN) # " characters"
 		);
 
 		/// What `persistNew` refuses in a new engine's id and metadata: empty
-		/// fields, and a label the platform could not issue ([checkLabel]).
-		/// Public for a caller that has to know before it clears what an
-		/// earlier record left under the id (`main.mo::reserveEngine`).
+		/// fields, a name past `MAX_NAME_CHARS`, and a label the platform
+		/// could not issue ([checkLabel]). Public for a caller that has to
+		/// know before it clears what an earlier record left under the id
+		/// (`main.mo::reserveEngine`).
 		public func checkNew(id : Types.EngineId, metadata : Types.Metadata) : Types.Result<()> {
 			if (id.size() == 0) return #err(#BadRequest("id must not be empty"));
 			if (metadata.slug.size() == 0) return #err(#BadRequest("slug must not be empty"));
 			if (metadata.name.size() == 0) return #err(#BadRequest("name must not be empty"));
+			if (metadata.name.size() > MAX_NAME_CHARS) return #err(tooManyChars());
 			checkLabel(metadata.name, metadata.slug);
 		};
 
@@ -252,7 +268,9 @@ module {
 		/// `Slug.mo`). They are checked here because the canister owns the
 		/// label, and this is the only place they are checked for the
 		/// console's renames: each refusal is a `#BadRequest` that says which
-		/// rule the name broke.
+		/// rule the name broke. A name past `MAX_NAME_CHARS` is refused too:
+		/// the engine views copy it into replies that batch other owners'
+		/// engines.
 		/// The name is stored trimmed of surrounding whitespace, so a blank
 		/// one is empty.
 		///
@@ -277,6 +295,7 @@ module {
 
 			let name = Text.trim(requested, #predicate(Char.isWhitespace));
 			if (name.size() == 0) return #err(#BadRequest("name must not be empty"));
+			if (name.size() > MAX_NAME_CHARS) return #err(tooManyChars());
 			if (not Slug.fitsLabelBudget(name)) return #err(nameTooLong(name));
 
 			let current = switch (metadata.get(id)) {

@@ -4,8 +4,9 @@
 /// state — so a transfer in flight across the upgrade is sent again exactly as
 /// it was written, and the ledger deduplicates it if it landed. And what the
 /// later steps add: the processor API's settings, the top-up records with
-/// their attempts, the payers' customer discounts, and the settings and rate
-/// reading once the processor prices at the engine canister's rate. Driven by
+/// their attempts, the payers' customer discounts, the settings and rate
+/// reading once the processor prices at the engine canister's rate, and the
+/// settings once a page may only authorize the card. Driven by
 /// `payment_processor_rules_tests` through `moc -r`.
 
 import Debug "mo:core/Debug";
@@ -22,6 +23,7 @@ import ProcessorApi "../src/migrations/20261016_000000_ProcessorApi";
 import TopupAttempts "../src/migrations/20261020_000000_TopupAttempts";
 import CustomerDiscounts "../src/migrations/20261023_000000_CustomerDiscounts";
 import RateFromEngineCanister "../src/migrations/20261026_000000_RateFromEngineCanister";
+import AuthorizePayments "../src/migrations/20261109_000000_AuthorizePayments";
 
 let billing : { owner : Principal; subaccount : ?Blob } = {
 	owner = Principal.fromText("q6cfj-fyaaa-aaaar-qb77q-cai");
@@ -289,6 +291,95 @@ do {
 		var rateReading = null : ?ProcessorApi.V1RateReading;
 	});
 	assert none.rateReading == null;
+
+	// Every processor keeps taking a page's payment at once until a
+	// controller turns authorizing first on; every other setting is carried.
+	let paidOrder : Init.V1OrderRecord = {
+		id = "order-1";
+		kind = #purchase;
+		target = { engine_id = "eng-1"; subscription_id = 7 };
+		payer = Principal.fromText("aaaaa-aa");
+		request = #page({
+			order_id = "order-1";
+			kind = #purchase;
+			target = { engine_id = "eng-1"; subscription_id = 7 };
+			payer = Principal.fromText("aaaaa-aa");
+			email = null;
+			money = {
+				cycles = 71_000_000_000_000;
+				price_cents = 10_000;
+				cycles_per_usd = 710_000_000_000;
+			};
+			description = "OpenCloud engine eng-1";
+			promotion_code = null;
+			save_card = true;
+			success_url = "https://opencloud.org/ok";
+			cancel_url = "https://opencloud.org/back";
+			expires_at = ?(9_000 : Int64);
+		});
+		price_cents = 10_000;
+		fee_cents = 320;
+		discount_cents = 0;
+		total_cents = 10_320;
+		cycles = 71_000_000_000_000;
+		cycles_per_usd = 710_000_000_000;
+		memo = Orders.memo("order-1");
+		state = #paid;
+		opened_at = 1_000;
+		updated_at = 2_000;
+		stripe = {
+			customer = ?"cus_1";
+			session = ?"cs_1";
+			invoice = null;
+			payment_intent = ?"pi_1";
+			payment_method = ?"pm_1";
+		};
+		promotion_code_id = null;
+		code_allows_nano = false;
+		page_expires_at = ?(8_700 : Int64);
+		page_url = ?"https://checkout.stripe.com/c/pay/cs_1";
+		invoice_url = null;
+		receipt_url = null;
+		coupon = null;
+		card = ?"card-1";
+		card_saved = true;
+		payer_email = null;
+		card_brand = ?"visa";
+		card_last4 = ?"4242";
+		card_country = ?"CH";
+		decline = null;
+		invoice_stage = #none;
+		funded_block = null;
+		funded_at = null;
+		refunds = [];
+		dispute = null;
+		review_reason = null;
+	};
+	let oldOrders = Map.empty<Text, Init.V1OrderRecord>();
+	Map.add(oldOrders, Text.compare, paidOrder.id, paidOrder);
+	let oldJobs = Map.empty<Nat, Init.V1Job>();
+	Map.add(oldJobs, Nat.compare, 3, { id = 3; kind = #fundOrder({ order_id = "order-1" }); attempts = 2; next_at = 5_000 : Int64; created_at = 4_000 : Int64; last_error = ?"short" } : Init.V1Job);
+	let widened = AuthorizePayments.migration({
+		var settings = s;
+		var orders = oldOrders;
+		var jobs = oldJobs;
+	});
+	let authorizing = widened.settings;
+	assert not authorizing.authorize_payments;
+	// The orders and the jobs, each as it was, at the widened types.
+	assert Map.size(widened.orders) == 1 and Map.size(widened.jobs) == 1;
+	assert Map.get(widened.orders, Text.compare, "order-1") == ?{ paidOrder with state = #paid };
+	switch (Map.get(widened.jobs, Nat.compare, 3)) {
+		case (?job) assert job.kind == #fundOrder({ order_id = "order-1" }) and job.attempts == 2 and job.next_at == 5_000 and job.last_error == ?"short";
+		case null assert false;
+	};
+	assert authorizing.name == s.name and authorizing.processor_id == s.processor_id;
+	assert authorizing.cycles_ledger == s.cycles_ledger and authorizing.engine_canister == s.engine_canister;
+	assert authorizing.withdraw_account == s.withdraw_account and authorizing.return_origins == s.return_origins;
+	assert authorizing.stripe_api_base == s.stripe_api_base and authorizing.stripe_version == s.stripe_version;
+	assert authorizing.fee_bps == 290 and authorizing.fee_fixed_cents == 30;
+	assert authorizing.checkout_expiry_seconds == 3_600 and authorizing.webhook_tolerance_seconds == 300;
+	assert authorizing.emails;
 };
 
 Debug.print("PAYMENT PROCESSOR MIGRATIONS OK");

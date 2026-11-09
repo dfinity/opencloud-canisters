@@ -41,6 +41,8 @@ module {
 		#rate_read;
 		#proxy_reclaim;
 		#operator_install;
+		#operator_upgrade;
+		#operator_rollout;
 	};
 
 	public type Priority = { #error; #warning; #info };
@@ -56,7 +58,9 @@ module {
 		#registry_sync,
 		#rate_read,
 		#proxy_reclaim,
-		#operator_install
+		#operator_install,
+		#operator_upgrade,
+		#operator_rollout
 	];
 
 	public func kindText(kind : Kind) : Text {
@@ -71,16 +75,18 @@ module {
 			case (#rate_read) "rate_read";
 			case (#proxy_reclaim) "proxy_reclaim";
 			case (#operator_install) "operator_install";
+			case (#operator_upgrade) "operator_upgrade";
+			case (#operator_rollout) "operator_rollout";
 		};
 	};
 
 	/// Errors are what a person looks at: a tick, a balance read or a halt
-	/// that did not happen. Warnings are what a later pass retries or a
+	/// that did not happen, or an operator roll-out that stopped. Warnings are what a later pass retries or a
 	/// gauge already shows, or a cost the code accepts.
 	public func priorityOf(kind : Kind) : Priority {
 		switch (kind) {
-			case (#tick or #balance_read or #halt_line) #error;
-			case (#payment_intent or #registry_sync or #rate_read or #proxy_reclaim or #operator_install) #warning;
+			case (#tick or #balance_read or #halt_line or #operator_rollout) #error;
+			case (#payment_intent or #registry_sync or #rate_read or #proxy_reclaim or #operator_install or #operator_upgrade) #warning;
 			case (#tick_pass or #drain_pass) #info;
 		};
 	};

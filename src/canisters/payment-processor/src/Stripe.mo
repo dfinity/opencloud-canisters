@@ -343,6 +343,10 @@ module {
 		/// with no payment intent and collects no card, so neither is asked
 		/// for.
 		free : Bool;
+		/// The card is only authorized (`capture_method=manual`): the
+		/// processor takes the payment later (`capturePaymentIntent`), or
+		/// releases it (`cancelPaymentIntent`).
+		authorize : Bool;
 		/// Unix seconds.
 		expires_at : Int;
 	};
@@ -367,6 +371,7 @@ module {
 			case null {};
 		};
 		if (args.save_card and not args.free) fields := fields.concat([("payment_intent_data[setup_future_usage]", "off_session")]);
+		if (args.authorize and not args.free) fields := fields.concat([("payment_intent_data[capture_method]", "manual")]);
 		switch (args.promotion_code) {
 			case (?promo) fields := fields.concat([("discounts[0][promotion_code]", promo)]);
 			case null {};
@@ -524,6 +529,31 @@ module {
 		path = "/v1/payment_intents/" # id;
 		fields = [("expand[]", "latest_charge")];
 		idempotency_key = null;
+		max_response_bytes = LARGE;
+		shape = #paymentIntent;
+	};
+
+	/// Take an authorized page's payment, all of it, its charge expanded for
+	/// the receipt. `attempt` names the key: a capture refused for its state
+	/// (taken already, or released) is read back rather than sent again, and
+	/// a fresh key keeps a server error Stripe saved under the last one from
+	/// answering every retry.
+	public func capturePaymentIntent(order : Types.OrderRecord, id : Text, attempt : Nat) : Request = {
+		method = #post;
+		path = "/v1/payment_intents/" # id # "/capture";
+		fields = [("expand[]", "latest_charge")];
+		idempotency_key = ?Orders.idempotencyKey(order, "capture:" # Nat.toText(attempt));
+		max_response_bytes = LARGE;
+		shape = #paymentIntent;
+	};
+
+	/// Release an authorized page's card: Stripe cancels a Checkout
+	/// Session's payment intent directly only while it is `requires_capture`.
+	public func cancelPaymentIntent(order : Types.OrderRecord, id : Text, attempt : Nat) : Request = {
+		method = #post;
+		path = "/v1/payment_intents/" # id # "/cancel";
+		fields = [];
+		idempotency_key = ?Orders.idempotencyKey(order, "release:" # Nat.toText(attempt));
 		max_response_bytes = LARGE;
 		shape = #paymentIntent;
 	};

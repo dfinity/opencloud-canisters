@@ -297,12 +297,12 @@ module {
 	/// and the card it was tried on (`Stripe.attemptedMethod`).
 	func lastPaymentError(v : Json.Value) : [Field] = sub(v, "last_payment_error", func e = scalars(e, ["advice_code", "code", "decline_code", "message"]).concat(idOf(e, "payment_method")));
 
-	/// A payment intent as a session expands it: its id, the card and the
-	/// customer the card sits on, the charge's receipt and the card it was
-	/// taken on, and the decline an async payment failed with. Its `status` is
-	/// not read here and is not kept — it is one of the fields that moves
-	/// under a read.
-	func sessionIntent(v : Json.Value) : [Field] = scalars(v, ["id"]).concat(lastPaymentError(v)).concat(idOrSub(v, "payment_method", func pm = scalars(pm, ["id"]).concat(idOf(pm, "customer")))).concat(idOrSub(v, "latest_charge", func ch = scalars(ch, ["id", "receipt_url"]).concat(sub(ch, "payment_method_details", func d = sub(d, "card", func c = scalars(c, ["brand", "country", "last4"]))))));
+	/// A payment intent as a session expands it: its id and status (a card
+	/// only authorized reads `requires_capture`, which no session field
+	/// says), the card and the customer the card sits on, the charge's
+	/// receipt and the card it was taken on, and the decline an async payment
+	/// failed with.
+	func sessionIntent(v : Json.Value) : [Field] = scalars(v, ["id", "status"]).concat(lastPaymentError(v)).concat(idOrSub(v, "payment_method", func pm = scalars(pm, ["id"]).concat(idOf(pm, "customer")))).concat(idOrSub(v, "latest_charge", func ch = scalars(ch, ["id", "receipt_url"]).concat(sub(ch, "payment_method_details", func d = sub(d, "card", func c = scalars(c, ["brand", "country", "last4"]))))));
 
 	/// A Checkout session as `readSession` reads it.
 	func session(v : Json.Value) : [Field] = scalars(v, ["amount_subtotal", "amount_total", "currency", "id", "mode", "payment_status", "status"]).concat(sub(v, "total_details", func t = scalars(t, ["amount_discount"]))).concat(idOf(v, "customer")).concat(sub(v, "customer_details", func d = scalars(d, ["email"]))).concat(idOrSub(v, "invoice", func i = scalars(i, ["hosted_invoice_url", "id"]))).concat(idOrSub(v, "payment_intent", sessionIntent)).concat(discounts(v)).concat(metadata(v));
@@ -334,8 +334,9 @@ module {
 
 	/// A payment intent as a charge's answer or its read: whether it took the
 	/// money and how much, whose card it was, the order it is stamped with,
-	/// its charge's receipt and card, and the decline it failed with.
-	func paymentIntent(v : Json.Value) : [Field] = scalars(v, ["amount", "amount_received", "currency", "id", "status"]).concat(idOf(v, "customer")).concat(idOf(v, "payment_method")).concat(lastPaymentError(v)).concat(idOrSub(v, "latest_charge", func ch = scalars(ch, ["id", "receipt_url"]).concat(sub(ch, "payment_method_details", func d = sub(d, "card", func c = scalars(c, ["brand", "country", "last4"])))))).concat(metadata(v));
+	/// its charge's receipt, card and what was refunded of it, and the
+	/// decline it failed with.
+	func paymentIntent(v : Json.Value) : [Field] = scalars(v, ["amount", "amount_received", "currency", "id", "status"]).concat(idOf(v, "customer")).concat(idOf(v, "payment_method")).concat(lastPaymentError(v)).concat(idOrSub(v, "latest_charge", func ch = scalars(ch, ["amount_refunded", "id", "receipt_url"]).concat(sub(ch, "payment_method_details", func d = sub(d, "card", func c = scalars(c, ["brand", "country", "last4"])))))).concat(metadata(v));
 
 	/// A coupon's terms, as `Stripe.promotionCodeOf` reads them. Its
 	/// `times_redeemed` is not among them: it moves while other buyers use the

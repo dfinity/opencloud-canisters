@@ -15,7 +15,7 @@ import Hex "../src/Hex";
 import Orders "../src/Orders";
 import Types "../src/Types";
 
-let states : [Types.OrderState] = [#open, #requiresAction, #declined, #paid, #funded, #expired, #cancelled, #undeliverable, #refunded, #needsReview];
+let states : [Types.OrderState] = [#open, #requiresAction, #authorized, #declined, #paid, #funded, #expired, #cancelled, #undeliverable, #refunded, #needsReview];
 
 // The allowed edges, and only those.
 let allowed : [(Types.OrderState, Types.OrderState)] = [
@@ -25,6 +25,9 @@ let allowed : [(Types.OrderState, Types.OrderState)] = [
 	(#open, #needsReview),
 	(#open, #requiresAction),
 	(#open, #declined),
+	(#open, #authorized),
+	(#authorized, #paid),
+	(#authorized, #cancelled),
 	(#requiresAction, #paid),
 	(#requiresAction, #declined),
 	(#requiresAction, #expired),
@@ -62,10 +65,15 @@ assert not Orders.allowed(#funded, #open);
 assert not Orders.allowed(#cancelled, #funded);
 assert not Orders.allowed(#declined, #funded);
 assert not Orders.allowed(#open, #funded);
+// An authorization is taken (paid) or released (cancelled), and never sent to
+// review, where a person's `fund` would send cycles for a payment not taken;
+// a refused one is never authorized again.
+assert not Orders.allowed(#authorized, #needsReview) and not Orders.allowed(#authorized, #funded);
+assert not Orders.allowed(#cancelled, #authorized) and not Orders.allowed(#expired, #authorized);
 for (s in [#funded, #refunded, #cancelled, #expired, #declined].vals()) assert Orders.isTerminal(s);
-for (s in [#open, #requiresAction, #paid, #needsReview, #undeliverable].vals()) assert not Orders.isTerminal(s);
+for (s in [#open, #requiresAction, #authorized, #paid, #needsReview, #undeliverable].vals()) assert not Orders.isTerminal(s);
+assert not Orders.isOpen(#authorized);
 assert Orders.isOpen(#open) and Orders.isOpen(#requiresAction) and not Orders.isOpen(#paid);
-assert Orders.isPromised(#paid) and Orders.isPromised(#requiresAction) and not Orders.isPromised(#funded);
 
 // Order ids: what the backend mints, and nothing looser.
 assert Orders.isValidId("order-123e4567-e89b-42d3-a456-426614174000");
@@ -304,6 +312,72 @@ do {
 	assert rebuilt.committedCycles(0) == 750;
 	assert rebuilt.openOrders().size() == 1;
 	assert rebuilt.deliveryInFlight(9);
+};
+
+// A page holds nothing of the float until it is paid, unless pages hold it
+// (`pagesHold`, a processor that takes payments at once); a charge under
+// way, a paid order and an invoice waiting on its owner always do.
+do {
+	let charge = order("order-p0", #addFunds, 3, #open, 100);
+	let target = { engine_id = "eng-3"; subscription_id = 3 };
+	let page : Types.OrderRecord = {
+		charge with
+		id = "order-p1";
+		request = #page({
+			order_id = "order-p1";
+			kind = #addFunds;
+			target;
+			payer;
+			email = null;
+			money = { cycles = 400; price_cents = 100; cycles_per_usd = 1 };
+			description = "d";
+			promotion_code = null;
+			save_card = false;
+			success_url = "https://console.example/ok";
+			cancel_url = "https://console.example/back";
+			expires_at = null;
+		});
+		cycles = 400;
+	};
+	assert Orders.isUnpaidPage(page) and Orders.isUnpaidPage({ page with state = #requiresAction });
+	// A card only authorized is not paid yet either.
+	assert Orders.isUnpaidPage({ page with state = #authorized });
+	assert not Orders.isUnpaidPage({ page with state = #paid }) and not Orders.isUnpaidPage(charge);
+	for (pagesHold in [false, true].vals()) {
+		assert Orders.holdsCycles({ page with state = #paid }, pagesHold);
+		assert Orders.holdsCycles(charge, pagesHold) and Orders.holdsCycles({ charge with state = #requiresAction }, pagesHold);
+		assert not Orders.holdsCycles({ charge with state = #funded }, pagesHold);
+		assert not Orders.holdsCycles({ page with state = #expired }, pagesHold);
+		assert Orders.holdsCycles(page, pagesHold) == pagesHold;
+		assert Orders.holdsCycles({ page with state = #authorized }, pagesHold) == pagesHold;
+	};
+
+	let service = Orders.Service(Map.empty<Types.OrderId, Types.OrderRecord>(), Map.empty<Text, Types.OrderId>(), Map.empty<Text, Types.OrderId>());
+	service.put(charge);
+	service.put(page);
+	assert service.committedCycles(10) == 110;
+	assert service.unpaidPageCycles(10) == 410;
+	assert service.openOrders().size() == 2;
+	// Paid, the page's cycles are promised.
+	switch (service.transition(page, #paid, 1)) { case (?_) {}; case null assert false };
+	assert service.committedCycles(0) == 500 and service.unpaidPageCycles(0) == 0;
+	// One that ends unpaid is forgotten by both.
+	let other = { page with id = "order-p2" };
+	service.put(other);
+	assert service.unpaidPageCycles(0) == 400;
+	switch (service.transition(other, #expired, 2)) { case (?_) {}; case null assert false };
+	assert service.unpaidPageCycles(0) == 0 and service.committedCycles(0) == 500;
+	service.put({ other with id = "order-p3" });
+	service.remove("order-p3");
+	assert service.unpaidPageCycles(0) == 0;
+	// Authorized, a page is still unpaid, and no longer open: the confirmation
+	// pass leaves it to its capture job.
+	let authorized = { page with id = "order-p4"; state = #authorized };
+	service.put(authorized);
+	assert service.unpaidPageCycles(0) == 400 and service.committedCycles(0) == 500;
+	assert service.openOrders().size() == 1;
+	switch (service.transition(authorized, #paid, 3)) { case (?_) {}; case null assert false };
+	assert service.unpaidPageCycles(0) == 0 and service.committedCycles(0) == 900;
 };
 
 Debug.print("PAYMENT PROCESSOR ORDERS OK");

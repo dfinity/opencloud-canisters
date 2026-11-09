@@ -5,12 +5,17 @@
 
 module {
 
-	/// `#upgrade`'s options are left `null`: the proxy has no `pre_upgrade`
-	/// to skip and no Wasm memory to keep.
+	/// The proxy upgrades with `#upgrade(null)`: it has no `pre_upgrade` to
+	/// skip and no Wasm memory to keep. An engine-operator, a Motoko actor
+	/// with enhanced orthogonal persistence, upgrades only with its memory
+	/// kept (`wasm_memory_persistence = ?#keep`).
 	public type InstallMode = {
 		#install;
 		#reinstall;
-		#upgrade : ?{ skip_pre_upgrade : ?Bool };
+		#upgrade : ?{
+			skip_pre_upgrade : ?Bool;
+			wasm_memory_persistence : ?{ #keep; #replace };
+		};
 	};
 
 	public type InstallCodeArgs = {
@@ -24,6 +29,7 @@ module {
 	public type CanisterIdRecord = { canister_id : Principal };
 
 	public type CanisterStatus = {
+		status : { #running; #stopping; #stopped };
 		module_hash : ?Blob;
 		cycles : Nat;
 		reserved_cycles : Nat;

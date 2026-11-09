@@ -44,6 +44,7 @@ import NodeChanges "./NodeChanges";
 import NodeJoins "./NodeJoins";
 import Operator "./Operator";
 import Operators "./Operators";
+import OperatorUpgrades "./OperatorUpgrades";
 import Payments "./Payments";
 import Proxies "./Proxies";
 import Rates "./Rates";
@@ -177,6 +178,15 @@ shared ({ caller = installer }) actor class EngineCanister(
 	// `20261103_000000_OperatorInference` migration; the backend sets them.
 	var operatorInference : Operators.Inference;
 
+	// The roll-out of the operator wasm in place to the operators already
+	// installed (`OperatorUpgrades.mo`), and what each was last found running
+	// — supplied by the `20261109_000000_OperatorRollout` migration: off, so
+	// no operator is upgraded until a platform admin turns it on
+	// (`setOperatorRollout`). `operatorRollout` is reassigned, so it reaches
+	// the service as an accessor.
+	var operatorRollout : OperatorUpgrades.Rollout;
+	var operatorChecks : OperatorUpgrades.Checks;
+
 	// The cycles/USD rate and its history (`Rates.mo`), and the exchange-rate
 	// canister the canister reads it off — supplied by the
 	// `20261026_000000_Rates` migration: no rate, and no XRC until a platform
@@ -213,6 +223,15 @@ shared ({ caller = installer }) actor class EngineCanister(
 	// migration, empty: until a provider sets one, every node prices off the
 	// public table.
 	var customerPrices : Marketplace.CustomerPrices;
+
+	// Whether an unpaid engine reservation holds its nodes
+	// (`setReservationsHoldNodes`), the payment processors that may hold one
+	// while they take its payment (`setPaymentProcessors`), and until when
+	// each reservation is held for one (`holdNodesForPayment`) — supplied by
+	// the `20261109_000100_PaymentHolds` migration: on, none, none.
+	var reservationsHoldNodes : Bool;
+	var paymentProcessors : [Principal];
+	var paymentHolds : Billing.PaymentHolds;
 
 	// Services — each binds the state slice it owns once, here, so the
 	// endpoints below call `engineService.get(id)` rather than threading
@@ -251,7 +270,7 @@ shared ({ caller = installer }) actor class EngineCanister(
 		vettedProviders,
 		func() : Types.NetworkFee = networkFee
 	);
-	transient let billingService = Billing.Service(billingCycles, openBillingCycles, engineQuotes);
+	transient let billingService = Billing.Service(billingCycles, openBillingCycles, engineQuotes, paymentHolds);
 	transient let paymentService = Payments.Service(
 		paymentIntents,
 		paymentRecords,
@@ -287,8 +306,8 @@ shared ({ caller = installer }) actor class EngineCanister(
 	};
 
 	// The canister-managed lifecycle. `engineController`, `cyclesLedger`,
-	// `ledgerFee` and `featureFlags` are reassigned, so they reach it as
-	// accessors.
+	// `ledgerFee`, `featureFlags` and `reservationsHoldNodes` are reassigned,
+	// so they reach it as accessors.
 	transient let lifecycle = Lifecycle.Service(
 		engineService,
 		subscriptionService,
@@ -303,6 +322,7 @@ shared ({ caller = installer }) actor class EngineCanister(
 			ledger = requireLedger;
 			ledgerFee = func() : Types.CyclesAmount = ledgerFee;
 			flags = func() : Types.FeatureFlags = featureFlags;
+			reservationsHoldNodes = func() : Bool = reservationsHoldNodes;
 			self = func() : Principal = Principal.fromActor(self);
 			now = func() : Types.Timestamp = Int.toInt64(Time.now());
 		}
@@ -333,6 +353,37 @@ shared ({ caller = installer }) actor class EngineCanister(
 			inference = func() : Operators.Inference = operatorInference;
 			self = func() : Principal = Principal.fromActor(self);
 			now = func() : Int = Time.now();
+		}
+	);
+
+	// The SHA-256 of `operatorWasm`, worked out once per canister version and
+	// set with each upload: the roll-out holds every operator's module hash
+	// against it.
+	transient var operatorWasmHash : ?Blob = null;
+
+	func operatorUpload() : ?OperatorUpgrades.Upload {
+		let ?uploaded = operatorWasm else return null;
+		let hash = switch (operatorWasmHash) {
+			case (?hash) hash;
+			case null {
+				let hash = Sha256.fromBlob(#sha256, uploaded.wasm);
+				operatorWasmHash := ?hash;
+				hash;
+			};
+		};
+		?{ wasm = uploaded.wasm; hash };
+	};
+
+	transient let operatorUpgradeService = OperatorUpgrades.Service(
+		operatorChecks,
+		operatorCreations,
+		engineService,
+		{
+			upload = operatorUpload;
+			rollout = func() : OperatorUpgrades.Rollout = operatorRollout;
+			inference = func() : Operators.Inference = operatorInference;
+			self = func() : Principal = Principal.fromActor(self);
+			now = func() : Types.Timestamp = Int.toInt64(Time.now());
 		}
 	);
 
@@ -894,6 +945,13 @@ shared ({ caller = installer }) actor class EngineCanister(
 	/// engine of a dozen nodes.
 	transient let MAX_ENGINE_VIEWS = 100;
 
+	/// The most characters of a name one engine view carries. Names are
+	/// held to `Engines.MAX_NAME_CHARS` when written, but one written before
+	/// can be any size, and would fail every batch it lands in. The cut sits
+	/// well above the longest real names, since the console checks a domain
+	/// against the name it reads.
+	transient let VIEW_NAME_CHARS = 256;
+
 	/// Engines by id, to anyone who names them: each as `listVisibleEngines`
 	/// has it, with its name and slug, its subscription's state, and its
 	/// subnet off the registry copy (`null` while the copy can't say). Almost
@@ -942,7 +1000,10 @@ shared ({ caller = installer }) actor class EngineCanister(
 		{
 			engine with
 			platform_domain = platformDomain(meta);
-			name = switch (meta) { case (?m) m.name; case null "" };
+			name = switch (meta) {
+				case (?m) Engines.truncateName(m.name, VIEW_NAME_CHARS);
+				case null "";
+			};
 			slug = switch (meta) { case (?m) m.slug; case null "" };
 			subscription_state = switch (subscriptionService.forEngine(engine.id)) {
 				case (?sub) ?sub.state;
@@ -961,11 +1022,13 @@ shared ({ caller = installer }) actor class EngineCanister(
 	};
 
 	/// Whether the engine reads by id ([getEngineViews], [getEngineNodes])
-	/// keep it from `caller`: a reservation never built — waiting on its
-	/// funding (`#Pending`), or ended before its build (`#Terminated` with no
+	/// and the funding reads by subscription ([fundingHiddenFrom]) keep it
+	/// from `caller`: a reservation never built — waiting on its funding
+	/// (`#Pending`), or ended before its build (`#Terminated` with no
 	/// subnet) — is answered only to a caller with a role on it, platform
 	/// admins included. Nothing of an unpaid reservation is public anywhere
-	/// else. Every other engine is answered to anyone.
+	/// else but to whoever names its engine id (`getEngineFunding`). Every
+	/// other engine is answered to anyone.
 	private func hiddenFrom(caller : Principal, engine : Types.Engine) : Bool {
 		if (Option.isSome(authService.roleFor(caller, engine.id))) return false;
 		switch (subscriptionService.forEngine(engine.id)) {
@@ -2059,8 +2122,10 @@ shared ({ caller = installer }) actor class EngineCanister(
 						case (#err e) {
 							// A reservation its buyer has not paid for yet: the tick
 							// read the account and found the quote uncovered, which
-							// is what the tick is for. A direct caller is told so.
-							if (Lifecycle.isShortOfQuote(e)) {
+							// is what the tick is for. Or one paid for whose nodes
+							// were taken meanwhile, which waits for its buyer to
+							// reserve other nodes. A direct caller is told so.
+							if (Lifecycle.isShortOfQuote(e) or Lifecycle.isNodesTaken(e)) {
 								ticked += 1;
 								telemetry.tick(#ok);
 							} else {
@@ -2339,7 +2404,8 @@ shared ({ caller = installer }) actor class EngineCanister(
 	/// re-reserves under the order's own id. That is a record never built —
 	/// no subnet — whose row the lapse or the cancel has terminated
 	/// `#Cancelled` with no billing cycle, or one still `#Pending` on a quote
-	/// past its deadline, which the pass has not swept yet. Anything else
+	/// past its deadline, which the pass has not swept yet, and no payment
+	/// being taken for it (`holdNodesForPayment`). Anything else
 	/// stays: a live record, one with a subnet, a row still moving, a cycle's
 	/// history, a reservation an admin ended `#Deleted`, a record with no row
 	/// at all (a backfilled tombstone keeps its id and its labels) — and a row
@@ -2354,7 +2420,7 @@ shared ({ caller = installer }) actor class EngineCanister(
 			};
 			case (#Pending) {
 				switch (billingService.quote(sub.id)) {
-					case (?q) not Billing.isLive(q, now());
+					case (?q) not Billing.isLive(q, now()) and not lifecycle.paymentHeld(sub.id);
 					case null false;
 				};
 			};
@@ -2475,7 +2541,9 @@ shared ({ caller = installer }) actor class EngineCanister(
 	/// how soon they reserve again after cancelling many. A platform admin
 	/// reserves for the owner it names, unbounded, as the backend's checkout
 	/// does. An id another owner's record holds is refused, whatever became
-	/// of that record.
+	/// of that record. The owner's own pending reservation asked for on other
+	/// nodes moves onto them when [movableReservation] says it may, keeping
+	/// its subscription and so its account.
 	public shared ({ caller }) func reserveEngine(
 		owner : Principal,
 		args : Types.ReserveEngineArgs
@@ -2487,24 +2555,28 @@ shared ({ caller = installer }) actor class EngineCanister(
 		if (args.node_ids.size() < Billing.MIN_NODES) {
 			return #err(#BadRequest("an engine needs at least " # Nat.toText(Billing.MIN_NODES) # " nodes"));
 		};
-		// A standing reservation is its owner's: answered to them (a retry
-		// keeps its price and its hold), never to anyone else, who would read
-		// another user's quote off an id they guessed.
-		switch (standingReservationFor(args.id, effectiveOwner)) {
-			case (#err e) return #err(e);
-			case (#ok(?q)) return #ok(q);
-			case (#ok null) ();
+		let moving = movableReservation(args.id, effectiveOwner, args.node_ids);
+		if (Option.isNull(moving)) {
+			// A standing reservation is its owner's: answered to them (a retry
+			// keeps its price and its hold), never to anyone else, who would
+			// read another user's quote off an id they guessed.
+			switch (standingReservationFor(args.id, effectiveOwner)) {
+				case (#err e) return #err(e);
+				case (#ok(?q)) return #ok(q);
+				case (#ok null) ();
+			};
+			if (takenByAnother(args.id, effectiveOwner)) return #err(#AlreadyExists);
+			// Before anything under the id is cleared: a refusal after that
+			// would leave the id free for anyone.
+			switch (engineService.checkNew(args.id, args.metadata)) {
+				case (#err e) return #err(e);
+				case (#ok()) ();
+			};
 		};
-		if (takenByAnother(args.id, effectiveOwner)) return #err(#AlreadyExists);
-		// Before anything under the id is cleared: a refusal after that would
-		// leave the id free for anyone.
-		switch (engineService.checkNew(args.id, args.metadata)) {
-			case (#err e) return #err(e);
-			case (#ok()) ();
-		};
-		// A standing reservation was answered above; a new one counts
-		// against the user's limits, with their other reserves in flight, and
-		// joins those until it ends. Checked again where it is persisted.
+		// A standing reservation was answered above; a new one — or one
+		// moved, counted in place of the one it replaces — counts against the
+		// user's limits, with their other reserves in flight, and joins those
+		// until it ends. Checked again where it is persisted.
 		let ticket = if (admin) null else switch (reservationRefusal(caller, args.id, args.node_ids.size(), null)) {
 			case (?e) return #err(e);
 			case null {
@@ -2514,12 +2586,103 @@ shared ({ caller = installer }) actor class EngineCanister(
 				?t;
 			};
 		};
-		try { await* reserveChecked(effectiveOwner, args, caller, ticket) } finally {
+		try {
+			switch (moving) {
+				case (?sub) await* moveReservation(sub, effectiveOwner, args, ticket);
+				case null await* reserveChecked(effectiveOwner, args, caller, ticket);
+			};
+		} finally {
 			switch (ticket) {
 				case (?t) Map.remove(reservesInFlight, Nat.compare, t);
 				case null ();
 			};
 		};
+	};
+
+	/// `owner`'s reservation under `engineId` that a request for `nodeIds`
+	/// moves onto those nodes ([moveReservation]) rather than answering it
+	/// unchanged or deciding it: `#Pending`, its quote standing or ended and
+	/// not decided yet, on another node set, no payment being taken for it,
+	/// and either `reservationsHoldNodes` off — unpaid, it then holds
+	/// nothing, so moving it takes nothing from anyone — or some of its nodes
+	/// held by someone else, which it can never be built on. A reservation
+	/// paid for with cycles whose nodes were taken waits on exactly this: it
+	/// is not built, and its account covering it, it is not cancelled either.
+	private func movableReservation(engineId : Types.EngineId, owner : Principal, nodeIds : [Principal]) : ?Types.Subscription {
+		let ?engine = engineService.get(engineId) else return null;
+		if (not Principal.equal(engine.owner, owner) or Option.isSome(engine.deleted_at)) return null;
+		let ?sub = subscriptionService.forEngine(engineId) else return null;
+		switch (sub.state) {
+			case (#Pending) ();
+			case _ return null;
+		};
+		let ?quote = billingService.quote(sub.id) else return null;
+		if (lifecycle.sameNodeSet(quote.nodes, nodeIds) or lifecycle.paymentHeld(sub.id)) return null;
+		if (reservationsHoldNodes and lifecycle.takenFrom(sub, lifecycle.nodeIdsOf(quote)).size() == 0) return null;
+		?sub;
+	};
+
+	/// Move `sub`'s pending reservation onto `args.node_ids`: priced now and
+	/// held from every other engine as a new reservation's are, its quote
+	/// standing `Billing.RESERVATION_VALIDITY_NS` from now. The subscription
+	/// stays, and with it the billing account and whatever it holds; so do
+	/// the engine record, its name, and the quote's replica version and
+	/// subnet admins. The nodes are held from the free-node check, and the
+	/// row claimed, until the new quote holds them.
+	private func moveReservation(
+		sub : Types.Subscription,
+		owner : Principal,
+		args : Types.ReserveEngineArgs,
+		ticket : ?Nat
+	) : async* Types.Result<Types.Quote> {
+		switch (lifecycle.holdToMove(sub, args.node_ids)) {
+			case (#err e) return #err(e);
+			case _ ();
+		};
+		if (not writeClaims.claim(sub.id)) {
+			lifecycle.releaseHolds(args.node_ids);
+			return #err(Claims.BUSY);
+		};
+		try { await* moveHeld(sub, owner, args, ticket) } finally {
+			lifecycle.releaseHolds(args.node_ids);
+			writeClaims.release(sub.id);
+		};
+	};
+
+	/// The rest of a move, its nodes held and its row claimed.
+	private func moveHeld(
+		sub : Types.Subscription,
+		owner : Principal,
+		args : Types.ReserveEngineArgs,
+		ticket : ?Nat
+	) : async* Types.Result<Types.Quote> {
+		let quoted = switch (await* lifecycle.priceNodes(args.node_ids, owner)) {
+			case (#err e) return #err(e);
+			case (#ok q) q;
+		};
+		// Re-checked: the registry reads above are commit points. The claim
+		// kept every tick and cancel off the row; a payment hold takes none.
+		let old = switch (subscriptionService.get(sub.id), billingService.quote(sub.id)) {
+			case (?{ state = #Pending }, ?q) q;
+			case _ return #err(#BadRequest("the reservation ended meanwhile; reserve the engine again"));
+		};
+		if (lifecycle.paymentHeld(sub.id)) return #err(#BadRequest("a payment for the reservation is being taken; it cannot move to other nodes now"));
+		if (Option.isSome(ticket)) switch (reservationRefusal(owner, args.id, args.node_ids.size(), ticket)) {
+			case (?e) return #err(e);
+			case null ();
+		};
+		let at = now();
+		let quote : Types.Quote = {
+			old with
+			nodes = quoted;
+			required = lifecycle.daysCost(quoted, Billing.GUARANTEE_DAYS);
+			expires_at = at + Billing.RESERVATION_VALIDITY_NS;
+			created_at = at;
+		};
+		billingService.putQuote(quote);
+		let leaving = Array.filter<Principal>(lifecycle.nodeIdsOf(old), func(n) = not Array.any<Principal>(args.node_ids, func(m) = Principal.equal(m, n)));
+		ignore engineService.updateNodeIds(sub.engine_id, args.node_ids, leaving);
+		#ok(quote);
 	};
 
 	/// The rest of a reserve, its limits checked and its ticket held while it
@@ -2762,6 +2925,9 @@ shared ({ caller = installer }) actor class EngineCanister(
 			case (#Pending) {};
 			case _ return lifecycle.cancelReservation(sub);
 		};
+		// A payment processor is taking a payment for it: the cycles land
+		// within the hold, and the engine starts on them.
+		if (lifecycle.paymentHeld(sub.id)) return #err(Lifecycle.paymentBeingTaken());
 		// With no cycles ledger nothing can have landed on the account.
 		if (not lifecycle.ledgerConfigured()) return lifecycle.cancelReservation(sub);
 		// The money decides here too: an account that already covers the
@@ -2778,6 +2944,10 @@ shared ({ caller = installer }) actor class EngineCanister(
 			case (#ok balance) {
 				if (balance >= quote.required) {
 					#err(#BadRequest("the account already covers the reservation; the engine starts at its next tick"));
+				} else if (lifecycle.paymentHeld(sub.id)) {
+					// Held for a payment while the balance was read: the
+					// processor was told so, and may be taking the money now.
+					#err(Lifecycle.paymentBeingTaken());
 				} else switch (subscriptionService.get(sub.id)) {
 					case (?current) lifecycle.cancelReservation(current);
 					case null #err(#NotFound);
@@ -3403,6 +3573,62 @@ shared ({ caller = installer }) actor class EngineCanister(
 		reservationLimits;
 	};
 
+	// --- payment holds ---
+
+	/// Whether an unpaid engine reservation holds its nodes. On, the
+	/// default, its quote holds them from the moment it is made until a tick
+	/// starts the engine or lapses it. Off, it holds them only while a
+	/// payment processor takes a payment for it (`holdNodesForPayment`) or
+	/// once its account covers it: nodes stay on the market until someone
+	/// pays for them. An addition's reservation on a running engine holds
+	/// its nodes either way. Applies at once to every reservation standing.
+	/// Platform-admin only.
+	public shared ({ caller }) func setReservationsHoldNodes(on : Bool) : async Types.Result<()> {
+		if (not authService.isPlatformAdmin(caller)) return #err(#Unauthorized);
+		reservationsHoldNodes := on;
+		#ok(());
+	};
+
+	/// `setReservationsHoldNodes`' switch. Open to anyone, like the limits.
+	public query func getReservationsHoldNodes() : async Bool {
+		reservationsHoldNodes;
+	};
+
+	/// Name the payment processors that may call `holdNodesForPayment`,
+	/// replacing the list; empty, the default, lets none. Platform-admin
+	/// only.
+	public shared ({ caller }) func setPaymentProcessors(processors : [Principal]) : async Types.Result<()> {
+		if (not authService.isPlatformAdmin(caller)) return #err(#Unauthorized);
+		if (Array.any<Principal>(processors, Principal.isAnonymous)) return #err(#BadRequest("the anonymous principal is not a payment processor"));
+		paymentProcessors := processors;
+		#ok(());
+	};
+
+	/// The payment processors `setPaymentProcessors` named. Open to anyone:
+	/// they are canisters the architecture document lists.
+	public query func getPaymentProcessors() : async [Principal] {
+		paymentProcessors;
+	};
+
+	/// Hold a reserved engine's nodes while the payment processor calling
+	/// takes the card payment it authorized for it, so that the engine it
+	/// takes the money for can be built. The subscription has to be a
+	/// reservation still `#Pending`. `taken` lists its nodes someone else
+	/// holds — another engine, another reservation that holds them, a
+	/// payment hold of another, a call in flight claiming them — and changes
+	/// nothing: the processor releases the card. Otherwise `held`: no other
+	/// reservation, join or engine takes them until `expires_at`,
+	/// `Billing.PAYMENT_HOLD_NS` from now, and the tick does not lapse the
+	/// reservation meanwhile. Calling again extends the hold. Past it, the
+	/// nodes stay held once the account covers the quote, or as
+	/// `reservationsHoldNodes` says. Only a principal `setPaymentProcessors`
+	/// named.
+	public shared ({ caller }) func holdNodesForPayment(id : Types.SubscriptionId) : async Types.PaymentHoldResult {
+		if (not Array.any<Principal>(paymentProcessors, func(p) = Principal.equal(p, caller))) return #err(#Unauthorized);
+		let ?sub = subscriptionService.get(id) else return #err(#NotFound);
+		lifecycle.holdForPayment(sub);
+	};
+
 	// --- rollout switches ---
 
 	/// Flip the platform-wide switches (see `Types.FeatureFlags`).
@@ -3625,11 +3851,19 @@ shared ({ caller = installer }) actor class EngineCanister(
 	/// this canister installs from then on on every `#Active` engine that has
 	/// no operator (`installEngineOperator`). The caller becomes those
 	/// operators' platform admin and second controller: the backend, which
-	/// drives them. Operators already installed keep their code.
-	/// Platform-admin only.
+	/// drives them. Operators already installed keep their code until the
+	/// roll-out upgrades them (`setOperatorRollout`): operators running the
+	/// wasm this one replaces may be upgraded from then on. Platform-admin
+	/// only.
 	public shared ({ caller }) func setOperatorWasm(wasm : Blob) : async Types.Result<()> {
 		if (not authService.isPlatformAdmin(caller)) return #err(#Unauthorized);
+		let hash = Sha256.fromBlob(#sha256, wasm);
+		switch (operatorUpload()) {
+			case (?previous) if (previous.hash != hash) operatorRollout := OperatorUpgrades.replaced(operatorRollout, previous.hash);
+			case null ();
+		};
 		operatorWasm := ?{ wasm; platform_admin = caller };
+		operatorWasmHash := ?hash;
 		#ok(());
 	};
 
@@ -3676,6 +3910,54 @@ shared ({ caller = installer }) actor class EngineCanister(
 		Map.add(subnetAdminWriters, Text.compare, id, ());
 		try { await* operatorService.install(id) } finally {
 			Map.remove(subnetAdminWriters, Text.compare, id);
+		};
+	};
+
+	/// Turn the operator roll-out on or off, and name the engines it upgrades
+	/// first (see `OperatorUpgrades.mo`). Turning it on lifts a halt and
+	/// tries at once every operator a try left in an error. A canary must be
+	/// an engine this canister holds. Platform-admin only.
+	public shared ({ caller }) func setOperatorRollout(settings : OperatorUpgrades.Settings) : async Types.Result<()> {
+		if (not authService.isPlatformAdmin(caller)) return #err(#Unauthorized);
+		for (id in settings.canaries.vals()) {
+			if (engineService.get(id) == null) return #err(#BadRequest("no engine " # id));
+		};
+		if (settings.enabled) {
+			operatorRollout := { operatorRollout with settings; halted = null };
+			operatorUpgradeService.retryNow();
+		} else {
+			operatorRollout := { operatorRollout with settings };
+		};
+		#ok(());
+	};
+
+	/// Where the operator roll-out stands: its settings, why it halted, the
+	/// wasm in place and the ones it upgrades from, the live engines whose
+	/// operator is not known to run it, and what each operator was last found
+	/// running. Platform-admin only.
+	public shared query ({ caller }) func getOperatorRollout() : async Types.Result<OperatorUpgrades.Report> {
+		if (not authService.isPlatformAdmin(caller)) return #err(#Unauthorized);
+		#ok({
+			settings = operatorRollout.settings;
+			halted = operatorRollout.halted;
+			upgrade_from = operatorRollout.upgrade_from;
+			target = Option.map<OperatorUpgrades.Upload, Blob>(operatorUpload(), func(upload) = upload.hash);
+			left = operatorUpgradeService.left();
+			operators = operatorUpgradeService.list();
+		});
+	};
+
+	/// Bring `id`'s operator to the wasm in place now, as the roll-out's pass
+	/// does, whether the roll-out is on, halted or waiting on its canaries,
+	/// and answer what it runs. A failure does not halt the roll-out. Also
+	/// starts an operator a failed try left stopped. Platform-admin only.
+	public shared ({ caller }) func upgradeEngineOperator(id : Types.EngineId) : async Types.Result<OperatorUpgrades.Check> {
+		if (not authService.isPlatformAdmin(caller)) return #err(#Unauthorized);
+		switch (await* operatorUpgradeService.upgrade(id)) {
+			case (#ok check) #ok(check);
+			case (#retry message) #err(#ControllerError(message));
+			case (#halt message) #err(#ControllerError(message));
+			case (#refused e) #err(e);
 		};
 	};
 
@@ -3780,11 +4062,13 @@ shared ({ caller = installer }) actor class EngineCanister(
 	/// row the canister neither bills nor has parked — the pass does not
 	/// track it, so a reading left from before would only grow stale — and
 	/// while nothing has read the account: just after an upgrade, until the
-	/// first pass lands.
-	public query func getFundingPosition(
+	/// first pass lands. A reservation never built is `#NotFound` to a
+	/// caller with no role on it ([fundingHiddenFrom]).
+	public shared query ({ caller }) func getFundingPosition(
 		id : Types.SubscriptionId
 	) : async Types.Result<Types.FundingPosition> {
 		let ?sub = subscriptionService.get(id) else return #err(#NotFound);
+		if (fundingHiddenFrom(caller, sub.engine_id)) return #err(#NotFound);
 		// A row that ended — its reservation cancelled or lapsed, its engine
 		// deleted — has no position: not found, as a row never made. A payment
 		// processor reads that as gone and refunds a payment that lands late,
@@ -3805,9 +4089,26 @@ shared ({ caller = installer }) actor class EngineCanister(
 
 	/// `getFundingPosition` of every engine the canister bills or has parked,
 	/// in one call; one the readings pass has not read yet is left out until
-	/// it has. Open to anyone, like `getFundingPosition`.
-	public query func listFundingPositions() : async [Types.FundingPosition] {
-		lifecycle.trackedSnapshots();
+	/// it has, as is a reservation never built the caller has no role on.
+	/// Open to anyone, like `getFundingPosition`.
+	public shared query ({ caller }) func listFundingPositions() : async [Types.FundingPosition] {
+		Array.filter<Types.FundingPosition>(
+			lifecycle.trackedSnapshots(),
+			func(p) = switch (p.engine_id) {
+				case (?engineId) not fundingHiddenFrom(caller, engineId);
+				case null true;
+			}
+		);
+	};
+
+	/// Whether the subscription-keyed funding reads keep `engineId`'s row
+	/// from `caller`, as the engine reads keep the engine ([hiddenFrom]): a
+	/// subscription id is sequential, where an engine id is a random
+	/// string. `getEngineFunding`, keyed by the engine id, still
+	/// answers a reservation: a payment processor funds it knowing only that.
+	private func fundingHiddenFrom(caller : Principal, engineId : Types.EngineId) : Bool {
+		let ?engine = engineService.get(engineId) else return false;
+		hiddenFrom(caller, engine);
 	};
 
 	/// Whether `who` manages the subscription's engine — its `#Owner` or an
@@ -3825,11 +4126,13 @@ shared ({ caller = installer }) actor class EngineCanister(
 
 	/// The engine a subscription is for, as a payment processor checks the
 	/// engine it was asked to fund against the subscription it delivers to.
-	/// Open to anyone: a reservation's engine id is a random string, and a
-	/// billed engine's is on `listFundingPositions` already.
-	public query func engineOfSubscription(id : Types.SubscriptionId) : async ?Types.EngineId {
+	/// Open to anyone: a billed engine's id is on `listFundingPositions`
+	/// already. A reservation never built is `null` to a caller with no role
+	/// on it ([fundingHiddenFrom]): its engine id is the random string that
+	/// keeps it private.
+	public shared query ({ caller }) func engineOfSubscription(id : Types.SubscriptionId) : async ?Types.EngineId {
 		switch (subscriptionService.get(id)) {
-			case (?sub) ?sub.engine_id;
+			case (?sub) if (fundingHiddenFrom(caller, sub.engine_id)) null else ?sub.engine_id;
 			case null null;
 		};
 	};
@@ -4107,6 +4410,47 @@ shared ({ caller = installer }) actor class EngineCanister(
 			installed;
 		} finally {
 			operatorPassRunning := false;
+		};
+	};
+
+	transient let OPERATOR_ROLLOUT_PERIOD_NS : Nat = 60_000_000_000;
+
+	// Set while a roll-out pass runs: a pass the timer finds still running is
+	// left to finish rather than doubled.
+	transient var operatorRolloutRunning = false;
+
+	/// The operator roll-out's pass: the operators due an upgrade
+	/// (`OperatorUpgrades.select`), one at a time, until one halts the
+	/// roll-out. Answers how many it upgraded or found on the wasm in place.
+	private func rollOutOperators() : async Nat {
+		if (operatorRolloutRunning) return 0;
+		operatorRolloutRunning := true;
+		try {
+			operatorUpgradeService.forgetGone();
+			var done = 0;
+			label pass for (id in operatorUpgradeService.due().vals()) {
+				// Still due: a new wasm, other canaries or a canary just
+				// upgraded may have changed what goes while the upgrade before
+				// it awaited, and a new wasm goes to its canaries first.
+				if (not Array.contains(operatorUpgradeService.due(), Text.equal, id)) continue pass;
+				let before = Option.chain<OperatorUpgrades.Check, Text>(operatorUpgradeService.get(id), func(check) = check.error);
+				switch (await* operatorUpgradeService.upgrade(id)) {
+					case (#ok _) done += 1;
+					// Logged when the reason changes, not each hour it stays.
+					case (#retry message) if (before != ?message) telemetry.log(#operator_upgrade, "engine-canister: operator not upgraded for engine " # id # ": " # message);
+					case (#halt message) {
+						operatorRollout := { operatorRollout with halted = ?("engine " # id # ": " # message) };
+						telemetry.log(#operator_rollout, "engine-canister: operator roll-out halted at engine " # id # ": " # message);
+					};
+					// The engine moved while the pass awaited.
+					case (#refused _) ();
+				};
+				// Halted, or turned off while the upgrade awaited.
+				if (not operatorRollout.settings.enabled or operatorRollout.halted != null) break pass;
+			};
+			done;
+		} finally {
+			operatorRolloutRunning := false;
 		};
 	};
 
@@ -4396,6 +4740,13 @@ shared ({ caller = installer }) actor class EngineCanister(
 	transient let _operatorTimer = Timer.recurringTimer<system>(
 		#nanoseconds(OPERATOR_PERIOD_NS),
 		func() : async () { ignore await installOperators() }
+	);
+	transient let _operatorRolloutTimer = Timer.recurringTimer<system>(
+		#nanoseconds(OPERATOR_ROLLOUT_PERIOD_NS),
+		func() : async () {
+			// No message to itself while the roll-out is off or halted.
+			if (operatorRollout.settings.enabled and operatorRollout.halted == null) ignore await rollOutOperators();
+		}
 	);
 	transient let _registryTimer = Timer.recurringTimer<system>(
 		#nanoseconds(REGISTRY_SYNC_PERIOD_NS),

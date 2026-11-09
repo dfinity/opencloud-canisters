@@ -178,6 +178,43 @@ type OperatorInference = record {
 	providers : vec InferenceProvider;
 };
 
+// Whether the operator roll-out runs, and the engines it upgrades first.
+type OperatorRolloutSettings = record {
+	enabled : bool;
+	canaries : vec EngineId;
+};
+
+// What an engine's operator was last found running. module_hash is null when
+// it could not be read or an install's outcome is not known; upgraded_at is
+// when this canister upgraded it to module_hash, null when it found it there;
+// error is why it does not run the wasm in place, null once it does.
+type OperatorCheck = record {
+	operator : principal;
+	module_hash : opt blob;
+	checked_at : Timestamp;
+	upgraded_at : opt Timestamp;
+	error : opt text;
+};
+
+type OperatorCheckRow = record { engine_id : EngineId; check : OperatorCheck };
+
+// Where the operator roll-out stands. halted: why the pass stopped, until a
+// platform admin turns it on again. upgrade_from: the module hashes an
+// operator may run to be upgraded, the latest last. target: the SHA-256 of
+// the wasm in place. left: the live engines whose operator is not known to
+// run it.
+type OperatorRollout = record {
+	settings : OperatorRolloutSettings;
+	halted : opt text;
+	upgrade_from : vec blob;
+	target : opt blob;
+	left : vec EngineId;
+	operators : vec OperatorCheckRow;
+};
+
+type OperatorRolloutResult = variant { ok : OperatorRollout; err : EngineError };
+type OperatorCheckResult = variant { ok : OperatorCheck; err : EngineError };
+
 // reportMembers's report: every member the engine's operator holds.
 type ReportMembersArgs = record {
 	engine_id : EngineId;
@@ -580,7 +617,10 @@ type BilledEnginesPage = record {
 // parameters; an Active subscription's quote reserves the nodes of a pending
 // addition (reserveNodes), with the two build fields empty. The activation
 // consumes the engine's quote, a join consumes the addition's, and a lapsed
-// quote holds nothing from the instant it lapses.
+// quote holds nothing from the instant it lapses. With
+// getReservationsHoldNodes false, an engine's quote holds its nodes only
+// while a payment for it is being taken (holdNodesForPayment) or once its
+// account covers it; an addition's holds them either way.
 type Quote = record {
 	subscription_id : SubscriptionId;
 	engine_id : EngineId;
@@ -598,6 +638,15 @@ type Quote = record {
 	// Empty on an addition's reservation.
 	replica_version : text;
 	extra_subnet_admins : vec principal;
+};
+
+// holdNodesForPayment's answer: the reservation's nodes held until
+// expires_at; or taken, the ones someone else already holds, nothing changed;
+// or why the call was refused.
+type PaymentHoldResult = variant {
+	held : record { expires_at : Timestamp };
+	taken : vec principal;
+	err : EngineError;
 };
 
 type ReserveEngineArgs = record {
@@ -1324,7 +1373,8 @@ service : (InitArgs) -> {
 	// the owner. Anyone else is Unauthorized. The name is half of the
 	// platform domain the backend issues for the engine, so it is trimmed
 	// of surrounding whitespace and refused as a BadRequest naming the rule
-	// when empty, when its DNS-safe form exceeds the label budget, or when
+	// when empty, when longer than 64 characters (as on create and
+	// reserve), when its DNS-safe form exceeds the label budget, or when
 	// that form, "--" and the engine's slug do not fit one DNS label. A
 	// deleted engine is NotFound. The previous (name, slug) pair is
 	// retained, keeping the old domain unclaimable. Idempotent; returns
@@ -1517,8 +1567,18 @@ service : (InitArgs) -> {
 	// the quote's required amount (GUARANTEE_DAYS of every quoted node's
 	// gross - the guarantee floor, no more) starts the engine, even past
 	// expires_at: it builds the subnet, opens cycle 0 and prepays its first
-	// day. Only an account still short after expires_at lapses. The quote
-	// holds its nodes until then.
+	// day. Only an account still short after expires_at lapses, and not while
+	// a payment for it is being taken (holdNodesForPayment). The quote holds
+	// its nodes until then (with getReservationsHoldNodes false, see Quote).
+	// A covered quote some of whose nodes someone else holds is not built:
+	// the tick answers BadRequest opening "nodes_taken: " with those nodes,
+	// and the reservation waits, Pending, for its owner to move it.
+	// Re-requesting the owner's Pending reservation on another node set moves
+	// it onto those nodes - priced now, standing an hour from now, on the same
+	// subscription and so the same billing account, its name, replica version
+	// and subnet admins unchanged - when getReservationsHoldNodes is false or
+	// some of its nodes are taken, and no payment for it is being taken;
+	// otherwise a live quote is answered unchanged.
 	// reserveEngine: any signed-in principal, for themselves - the owner is
 	// then the caller whatever the argument says, the id has to be the
 	// console's engine-<uuid v4>, and their reservations are held to
@@ -1546,7 +1606,9 @@ service : (InitArgs) -> {
 	// terminated Cancelled (UserCanceled on the log), the nodes free at
 	// once; a running engine's addition is simply released. A funded engine
 	// waiting on its build is refused: its build is owed, so delete the
-	// engine instead. NotFound when nothing is reserved.
+	// engine instead. So is a pending engine whose account covers the quote,
+	// or a payment for which is being taken (holdNodesForPayment). NotFound
+	// when nothing is reserved.
 	cancelReservation : (EngineId) -> (QuoteResult);
 	// forceTerminateManagedSubscription is the platform-admin teardown: the
 	// subnet is deleted, every guarantee still running is paid at once, the
@@ -1636,6 +1698,32 @@ service : (InitArgs) -> {
 	// BadRequest). A lower limit ends no reservation that stands.
 	setReservationLimits : (ReservationLimits) -> (UnitResult);
 	getReservationLimits : () -> (ReservationLimits) query;
+	// Whether an unpaid engine reservation holds its nodes (platform admin to
+	// set; open to read). true, the default: from the moment it is made until
+	// a tick starts or lapses it. false: only while a payment processor takes
+	// a payment for it (holdNodesForPayment) or once its account covers it,
+	// so listHeldNodeIds and listAvailableNodes leave unpaid reservations'
+	// nodes free. An addition's reservation holds its nodes either way.
+	setReservationsHoldNodes : (bool) -> (UnitResult);
+	getReservationsHoldNodes : () -> (bool) query;
+	// The payment processors allowed to call holdNodesForPayment, the list
+	// replaced whole (platform admin to set; open to read). Empty by default.
+	setPaymentProcessors : (vec principal) -> (UnitResult);
+	getPaymentProcessors : () -> (vec principal) query;
+	// A payment processor that has a card payment authorized for a reserved
+	// engine holds its nodes before it takes the payment. The subscription has
+	// to be a reservation still Pending (else err). taken lists the quote's
+	// nodes someone else holds - another engine, another reservation that
+	// holds them, another payment hold, a call in flight claiming them - and
+	// changes nothing: the processor releases the card. Otherwise held: no
+	// other reservation, join or engine takes them until expires_at, 5 minutes
+	// on, no tick lapses the reservation meanwhile, and only
+	// forceTerminateManagedSubscription ends it (cancelReservation and
+	// deleteEngine are refused); calling again extends the hold. Past it they
+	// stay held once the account covers the quote, or
+	// as getReservationsHoldNodes says. Unauthorized for a caller not on
+	// getPaymentProcessors.
+	holdNodesForPayment : (SubscriptionId) -> (PaymentHoldResult);
 	// Every parked engine - drained under deferred_delete, or a build
 	// fence's orphan the controller refused: which subnet, why, and since
 	// when (platform admin).
@@ -1657,7 +1745,10 @@ service : (InitArgs) -> {
 	// payout takes what it paid off it. A query, open to anyone; BadRequest
 	// for a row the canister neither bills nor has parked, and while nothing
 	// has read the account yet. listFundingPositions is every such engine's
-	// position in one call (one not read yet is left out).
+	// position in one call (one not read yet is left out). A reservation
+	// never built is answered only to a caller with a role on it, as
+	// getEngineViews answers it: NotFound, and no row in the list, to anyone
+	// else.
 	getFundingPosition : (SubscriptionId) -> (FundingPositionResult) query;
 	listFundingPositions : () -> (vec FundingPosition) query;
 	// Whether the principal manages the subscription's engine (its Owner or
@@ -1668,7 +1759,8 @@ service : (InitArgs) -> {
 	canManagePayments : (SubscriptionId, principal) -> (bool) query;
 	// The engine a subscription is for, as a payment processor checks the
 	// engine it was asked to fund against the subscription it delivers to.
-	// A query, open to anyone.
+	// A query, open to anyone; null for a reservation never built to a
+	// caller with no role on it.
 	engineOfSubscription : (SubscriptionId) -> (opt EngineId) query;
 	// Where a payment processor sends the cycles for an engine it knows only
 	// by id: its subscription, billing account (billingAccount), state, and
@@ -1761,8 +1853,9 @@ service : (InitArgs) -> {
 	getProxyWasmHash : () -> (opt blob) query;
 	// The engine-operator wasm this canister installs on every #Active engine
 	// with no operator, and its SHA-256. The uploader becomes those
-	// operators' platform admin and second controller. Upload: platform-admin
-	// only.
+	// operators' platform admin and second controller. Operators running the
+	// wasm an upload replaces may be upgraded by the roll-out from then on.
+	// Upload: platform-admin only.
 	setOperatorWasm : (blob) -> (UnitResult);
 	getOperatorWasmHash : () -> (opt blob) query;
 	// Who uploaded it: new operators' platform admin and second controller.
@@ -1779,6 +1872,18 @@ service : (InitArgs) -> {
 	// one-minute pass does this for every engine due one. Platform admin, or
 	// this canister.
 	installEngineOperator : (EngineId) -> (PrincipalResult);
+	// The operator roll-out: a one-minute pass upgrades the operators already
+	// installed to the wasm in place, a few at a time, the canaries first and
+	// the others once every canary has run it for 30 minutes. Only an
+	// operator running a wasm this canister held before is upgraded; it is
+	// stopped, upgraded with its memory kept and started again. A failed
+	// install or an operator left stopped halts it. Off until turned on;
+	// turning it on lifts a halt. Platform-admin only.
+	setOperatorRollout : (OperatorRolloutSettings) -> (UnitResult);
+	getOperatorRollout : () -> (OperatorRolloutResult) query;
+	// Bring the engine's operator to the wasm in place now, whatever the
+	// roll-out's state; a failure does not halt it. Platform-admin only.
+	upgradeEngineOperator : (EngineId) -> (OperatorCheckResult);
 	// The ordinary subnet createProxy creates new proxies on; null lets the CMC
 	// choose. Proxies already made stay where they are. Platform-admin only.
 	setProxySubnet : (opt principal) -> (UnitResult);

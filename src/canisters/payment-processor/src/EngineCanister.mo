@@ -4,11 +4,12 @@
 /// which the top-up pass walks; and an engine's subscription, billing account,
 /// state and a principal's role on it (`getEngineFunding`, slim payments §5),
 /// which is where a direct funding's cycles go and who may act for a running
-/// engine; and the cycles/USD rate every processor sells at (`rate`). One
-/// update: `tickSubscription`, asked once a delivery lands, so
-/// the engine starts or shows the deposit at once. Only the fields read are
-/// declared; candid
-/// skips the rest of a record, so this stays decodable as the canister grows.
+/// engine; and the cycles/USD rate every processor sells at (`rate`). Two
+/// updates: `tickSubscription`, asked once a delivery lands, so the engine
+/// starts or shows the deposit at once; and `holdNodesForPayment`, asked
+/// before an authorized purchase's payment is taken. Only the fields read are
+/// declared; candid skips the rest of a record, so this stays decodable as
+/// the canister grows.
 /// Errors and states are declared `opt`, so a tag added on the engine
 /// canister decodes as `null` rather than failing the call.
 
@@ -127,6 +128,29 @@ module {
 		source : ?RateSource;
 	};
 
+	/// The engine canister's refusals of a node hold, as its `EngineError`
+	/// declares them; a tag added later decodes as `null`.
+	public type HoldError = {
+		#NotFound;
+		#Unauthorized;
+		#NotVetted;
+		#AlreadyExists;
+		#SlugConflict : Text;
+		#BadRequest : Text;
+		#ControllerError : Text;
+		#InvalidTransition : Text;
+		#Internal : Text;
+	};
+
+	/// What `holdNodesForPayment` answers: the reservation's nodes held
+	/// until `expires_at` (asked again, the hold is extended), the nodes
+	/// someone else holds (nothing held), or a refusal.
+	public type PaymentHoldResult = {
+		#held : { expires_at : Types.Timestamp };
+		#taken : [Principal];
+		#err : ?HoldError;
+	};
+
 	public type Engine = actor {
 		getFundingPosition : shared query Types.SubscriptionId -> async PositionResult;
 		getEngineFunding : shared query FundingArgs -> async FundingResult;
@@ -134,6 +158,29 @@ module {
 		/// The rate in force; `null` until the engine canister's first.
 		rate : shared query () -> async ?Rate;
 		tickSubscription : shared Types.SubscriptionId -> async TickResult;
+		/// Hold a reservation's nodes for a few minutes while its payment is
+		/// taken: only for the payment processors the engine canister lists.
+		holdNodesForPayment : shared Types.SubscriptionId -> async PaymentHoldResult;
+	};
+
+	/// How a hold answer reads for the payment it was asked for.
+	public type Hold = {
+		#held;
+		/// Someone else holds these of the reservation's nodes.
+		#taken : [Principal];
+		/// No reservation waiting on its payment to hold nodes for.
+		#ended : Text;
+		/// Not answered, or not for this processor yet: asked again later.
+		#unavailable : Text;
+	};
+
+	public func holdOf(result : PaymentHoldResult) : Hold {
+		switch (result) {
+			case (#held _) #held;
+			case (#taken nodes) #taken(nodes);
+			case (#err(?(#NotFound or #BadRequest _ or #InvalidTransition _))) #ended(debug_show (result));
+			case (#err e) #unavailable("the engine canister refused the hold: " # debug_show (e));
+		};
 	};
 
 	/// How long the processor waits on a tick: a bounded-wait call, so an
