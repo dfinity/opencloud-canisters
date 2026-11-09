@@ -13,9 +13,9 @@
 ///   the ICP MCP App Operator Terms.
 /// - `/.well-known/ii-derivation-origin` — the Internet Identity origin
 ///   agents derive a user's principal for: the engine's platform domain
-///   `https://<engine-name>--<slug>.opencloud.org`. Served only while the
-///   engine has one; otherwise a certified 404 (agents then derive for the
-///   visible origin).
+///   `https://<engine-name>--<slug>.<zone>`, see `platformDomain`. Served
+///   only while the engine has one; otherwise a certified 404 (agents then
+///   derive for the visible origin).
 
 import Blob "mo:core/Blob";
 import CertifiedData "mo:core/CertifiedData";
@@ -44,35 +44,41 @@ module {
 	/// Internet Identity delegations for.
 	public let II_DERIVATION_ORIGIN_PATH : Text = "/.well-known/ii-derivation-origin";
 
-	/// Zone of the backend-assigned platform domains
-	/// (`<engine-name>--<slug>.opencloud.org`, see
-	/// `docs/ai/backend/custom-domains.md`). A copy of the backend's
-	/// `APP__CUSTOM_DOMAINS__BASE_DOMAIN` (default
-	/// `custom_domains::DEFAULT_BASE_DOMAIN`): under any other zone no
-	/// platform domain is found and `ii-derivation-origin` is a 404.
-	public let PLATFORM_DOMAIN_SUFFIX : Text = ".opencloud.org";
+	/// Zones of the backend-assigned platform domains
+	/// (`<engine-name>--<slug>.<zone>`, see
+	/// `docs/ai/backend/custom-domains.md`), most preferred first. Copies of
+	/// the backend's `APP__CUSTOM_DOMAINS__BASE_DOMAIN` and
+	/// `APP__CUSTOM_DOMAINS__LEGACY_BASE_DOMAINS`. The current zone comes
+	/// first, so agent principals do not depend on the legacy zone; the legacy
+	/// zone only serves engines without a current-zone domain. Under any other
+	/// zone no platform domain is found and `ii-derivation-origin` is a 404.
+	public let PLATFORM_DOMAIN_SUFFIXES : [Text] = [".opencloud.me", ".opencloud.org"];
 
 	/// Body of every 404, certified for `ii-derivation-origin`.
 	let NOT_FOUND_BODY : Text = "Not Found";
 
 	/// The engine's platform domain among its claimed `domains`: a single
-	/// `<engine-name>--<slug>` label directly under
-	/// `PLATFORM_DOMAIN_SUFFIX`. User-supplied domains never match. During
-	/// a rename both the old and new domain are claimed until the old one
-	/// retires; the last in sorted order wins. `null` when there is none.
+	/// `<engine-name>--<slug>` label directly under the first of
+	/// `PLATFORM_DOMAIN_SUFFIXES` that has one. User-supplied domains never
+	/// match. During a rename both the old and new domain are claimed until
+	/// the old one retires; within a zone the last in sorted order wins.
+	/// `null` when there is none.
 	public func platformDomain(domains : [Text]) : ?Text {
-		var found : ?Text = null;
-		for (d in domains.values()) {
-			switch (Text.stripEnd(d, #text PLATFORM_DOMAIN_SUFFIX)) {
-				case (?name) {
-					if (Text.contains(name, #text "--") and not Text.contains(name, #char '.')) {
-						found := ?d;
+		for (suffix in PLATFORM_DOMAIN_SUFFIXES.values()) {
+			var found : ?Text = null;
+			for (d in domains.values()) {
+				switch (Text.stripEnd(d, #text suffix)) {
+					case (?name) {
+						if (Text.contains(name, #text "--") and not Text.contains(name, #char '.')) {
+							found := ?d;
+						};
 					};
+					case null ();
 				};
-				case null ();
 			};
+			if (found != null) { return found };
 		};
-		found;
+		null;
 	};
 
 	public class Api() {
