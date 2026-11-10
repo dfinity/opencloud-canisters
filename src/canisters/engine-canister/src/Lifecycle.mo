@@ -101,9 +101,6 @@ module {
 		ledger : () -> Types.Result<Ledger.Ledger>;
 		ledgerFee : () -> Types.CyclesAmount;
 		flags : () -> Types.FeatureFlags;
-		/// Whether an unpaid engine reservation holds its nodes
-		/// (`setReservationsHoldNodes`).
-		reservationsHoldNodes : () -> Bool;
 		self : () -> Principal;
 		now : () -> Types.Timestamp;
 	};
@@ -124,30 +121,6 @@ module {
 	/// so an unpaid reservation raises no error for the hour it stands.
 	public func isShortOfQuote(e : Types.EngineError) : Bool = switch (e) {
 		case (#BadRequest message) Text.startsWith(message, #text SHORT_OF_QUOTE);
-		case _ false;
-	};
-
-	let NODES_TAKEN = "nodes_taken: ";
-
-	/// A reservation's tick while its account covers the quote but some of
-	/// its nodes are held by someone else ([awaitFunding]): it is not built,
-	/// and its buyer reserves the engine again on other nodes. Opens with
-	/// `nodes_taken:`, then the nodes, so a caller can name them.
-	func nodesTaken(nodes : [Principal]) : Types.EngineError {
-		let ids = List.empty<Text>();
-		for (n in nodes.vals()) List.add(ids, Principal.toText(n));
-		#BadRequest(NODES_TAKEN # Text.join(List.values(ids), ", ") # " are held by another engine; reserve the engine again on other nodes");
-	};
-
-	/// Why a reservation a payment is being taken for (`holdNodesForPayment`)
-	/// is not ended by its owner's cancel or delete.
-	public func paymentBeingTaken() : Types.EngineError = #BadRequest("a payment for the reservation is being taken; the engine starts once it lands");
-
-	/// Whether a tick answered [nodesTaken]: like [isShortOfQuote], a
-	/// reservation waiting on its buyer, which the tick pass counts as gone
-	/// through rather than failed.
-	public func isNodesTaken(e : Types.EngineError) : Bool = switch (e) {
-		case (#BadRequest message) Text.startsWith(message, #text NODES_TAKEN);
 		case _ false;
 	};
 
@@ -281,33 +254,23 @@ module {
 
 		/// `#Pending`: the money decides. The balance is read first: an
 		/// account that covers the quote starts the engine, even past
-		/// `expires_at`, and only one still short after it lapses — and not
-		/// while a payment for it is being taken ([paymentHeld]), whose cycles
-		/// are on their way. A quote that holds its nodes holds them until
-		/// this decides it, however late the tick
+		/// `expires_at`, and only one still short after it lapses. The quote
+		/// holds its nodes until this decides it, however late the tick
 		/// ([Billing.heldNodeIdsExcept]), so a late start takes nothing
-		/// another engine was quoted. One that did not hold them — unpaid
-		/// with `reservationsHoldNodes` off — may find some taken
-		/// ([takenFrom]: by an engine, or by a reservation a payment is being
-		/// taken for): it is not built, and waits [nodesTaken] for its buyer
-		/// to move it onto other nodes. Checked whichever way the switch is
-		/// set, so a reservation made while it was off is not built on taken
-		/// nodes after it is turned back on. A failed read decides nothing:
-		/// the next tick reads again. With no cycles ledger configured nothing
-		/// can have landed on the account, so the clock alone decides.
+		/// another engine was quoted. A failed read decides nothing: the next
+		/// tick reads again. With no cycles ledger configured nothing can have
+		/// landed on the account, so the clock alone decides.
 		func awaitFunding(sub : Types.Subscription) : async* Types.Result<Types.Subscription> {
 			let ?quote = billing.quote(sub.id) else return #err(#BadRequest("no quote to activate"));
-			if (not ledgerConfigured() and env.now() > quote.expires_at and not paymentHeld(sub.id)) return lapse(sub);
+			if (not ledgerConfigured() and env.now() > quote.expires_at) return lapse(sub);
 			let balance = switch (await* balanceOf(sub.id)) {
 				case (#err e) return #err(e);
 				case (#ok b) b;
 			};
 			if (balance >= quote.required) {
-				let taken = takenFrom(sub, nodeIdsOf(quote));
-				if (taken.size() > 0) return #err(nodesTaken(taken));
 				return subscriptions.move(sub, #ReadyToCreate, #PaymentReceived, env.self(), env.now());
 			};
-			if (env.now() > quote.expires_at and not paymentHeld(sub.id)) return lapse(sub);
+			if (env.now() > quote.expires_at) return lapse(sub);
 			#err(shortOfQuote(quote.required, balance));
 		};
 
@@ -562,25 +525,16 @@ module {
 				case (#Deleting { cause = #Forced }, _) #ok(sub);
 				case (#Deleting _, #Forced) takeOver(sub, #Forced, #AdminOverride);
 				case (#Deleting _, _) #ok(sub);
-				// A reservation held for a payment: the processor holding it was
-				// told the engine can be built and may be taking the money now,
-				// so only an admin's force ends it.
-				case (#Pending, #Deleted or #Canceled or #Drained) {
-					if (paymentHeld(sub.id)) #err(paymentBeingTaken()) else endPending(sub, cause);
+				case (#Pending, _) {
+					let at = env.now();
+					billing.dropQuote(sub.id);
+					ignore engines.softDelete(sub.engine_id);
+					subscriptions.move(sub, #Terminated({ reason = terminalReason(cause); at }), logReason(cause), env.self(), at);
 				};
-				case (#Pending, #Forced) endPending(sub, cause);
 				case (#ReadyToCreate or #Active or #Frozen or #Canceling, _) {
 					subscriptions.move(sub, #Deleting({ cause }), logReason(cause), env.self(), env.now());
 				};
 			};
-		};
-
-		/// A reservation nothing was built for ends here and now.
-		func endPending(sub : Types.Subscription, cause : Types.DeletionCause) : Types.Result<Types.Subscription> {
-			let at = env.now();
-			billing.dropQuote(sub.id);
-			ignore engines.softDelete(sub.engine_id);
-			subscriptions.move(sub, #Terminated({ reason = terminalReason(cause); at }), logReason(cause), env.self(), at);
 		};
 
 		/// Record an admin's force over a row already on its way out: on the
@@ -1098,7 +1052,7 @@ module {
 
 		/// Whether `nodeIds`, which holds no duplicate, names exactly the nodes
 		/// on `quoted`.
-		public func sameNodeSet(quoted : [Types.QuotedNode], nodeIds : [Principal]) : Bool {
+		func sameNodeSet(quoted : [Types.QuotedNode], nodeIds : [Principal]) : Bool {
 			if (quoted.size() != nodeIds.size()) return false;
 			for (n in nodeIds.vals()) { if (Option.isNull(quotedFor(quoted, n))) return false };
 			true;
@@ -1346,9 +1300,8 @@ module {
 		/// Refuse a node another engine holds ([heldList]) — and one a call in
 		/// flight is claiming ([hold]), with a refusal of its own, since that
 		/// call may yet let it go. Duplicates are refused too.
-		public func refuseHeldNodes(nodeIds : [Principal], rejoining : ?Types.SubscriptionId) : Types.Result<()> = refuseHeld(nodeIds, heldList(rejoining, null, engineReservationHolds));
-
-		func refuseHeld(nodeIds : [Principal], held : List.List<Principal>) : Types.Result<()> {
+		public func refuseHeldNodes(nodeIds : [Principal], rejoining : ?Types.SubscriptionId) : Types.Result<()> {
+			let held = heldList(rejoining);
 			let seen = List.empty<Principal>();
 			for (n in nodeIds.vals()) {
 				if (listContains(seen, n)) {
@@ -1373,7 +1326,7 @@ module {
 		/// be refused until that call ends.
 		public func heldNodeIds(rejoining : ?Types.SubscriptionId) : [Principal] {
 			let unique = Map.empty<Principal, ()>();
-			for (n in List.values(heldList(rejoining, null, engineReservationHolds))) Map.add(unique, Principal.compare, n, ());
+			for (n in List.values(heldList(rejoining))) Map.add(unique, Principal.compare, n, ());
 			for (n in Map.keys(pendingHolds)) Map.add(unique, Principal.compare, n, ());
 			let out = List.empty<Principal>();
 			for (n in Map.keys(unique)) List.add(out, n);
@@ -1381,28 +1334,20 @@ module {
 		};
 
 		/// The nodes another engine holds: listed on a live engine record that
-		/// holds them ([recordHolds]), on an engine's quote `engineHolds` says
-		/// holds them, on an addition's quote that stands, in a managed subnet,
-		/// or reserved for the engine that removed it. What `rejoining`'s own
-		/// engine holds for itself is not held against it: a node reserved on a
-		/// line it removed, which it may bring back, and a node on its own
-		/// quote, which its join is about to take. Nor is the record of
-		/// `reserving`, an engine whose own pending reservation is asked about.
-		/// A lapsed quote holds nothing. A node may be listed more than once.
-		func heldList(
-			rejoining : ?Types.SubscriptionId,
-			reserving : ?Types.EngineId,
-			engineHolds : Types.Quote -> Bool
-		) : List.List<Principal> {
+		/// holds them ([recordHolds]), on a quote that stands, in a managed
+		/// subnet, or reserved for the engine that removed it. What
+		/// `rejoining`'s own engine holds for itself is not held against it: a
+		/// node reserved on a line it removed, which it may bring back, and a
+		/// node on its own quote, which its join is about to take. A lapsed
+		/// quote holds nothing. A node may be listed more than once.
+		func heldList(rejoining : ?Types.SubscriptionId) : List.List<Principal> {
 			let held = List.empty<Principal>();
 			for (engine in engines.all().vals()) {
-				if (reserving != ?engine.id and Option.isNull(engine.deleted_at) and recordHolds(engine, engineHolds)) {
+				if (Option.isNull(engine.deleted_at) and recordHolds(engine)) {
 					for (n in engine.node_ids.vals()) { List.add(held, n) };
 				};
 			};
-			for (n in billing.heldNodeIdsExcept(rejoining, env.now(), engineHolds).vals()) {
-				List.add(held, n);
-			};
+			for (n in billing.heldNodeIdsExcept(rejoining, env.now()).vals()) { List.add(held, n) };
 			held;
 		};
 
@@ -1411,108 +1356,14 @@ module {
 		/// (`#ReadyToCreate`: funds proven, `create_engine` retried until it
 		/// lands, however long that takes). A record a reservation made —
 		/// `#Pending`, never built — holds them only through its quote, while
-		/// that stands and `engineHolds` says it holds them: lapsed, it holds
-		/// nothing, whether or not the pass has swept it yet.
-		func recordHolds(engine : Types.Engine, engineHolds : Types.Quote -> Bool) : Bool {
+		/// that stands: lapsed, it holds nothing, whether or not the pass has
+		/// swept it yet.
+		func recordHolds(engine : Types.Engine) : Bool {
 			if (Option.isSome(engine.subnet_id)) return true;
 			switch (subscriptions.forEngine(engine.id)) {
-				case (?{ state = #Pending; id }) {
-					switch (reservation(id)) {
-						case (?q) engineHolds(q);
-						case null false;
-					};
-				};
+				case (?{ state = #Pending; id }) Option.isSome(reservation(id));
 				case _ true;
 			};
-		};
-
-		/// Whether an engine's quote holds its nodes: a `#Pending` row's as
-		/// [Billing.engineQuoteHolds] rules, off the switch, its payment hold
-		/// and its account's last reading; any other row's — a
-		/// `#ReadyToCreate` row's, its funds proven and its build owed —
-		/// always.
-		func engineReservationHolds(q : Types.Quote) : Bool {
-			switch (subscriptions.get(q.subscription_id)) {
-				case (?{ state = #Pending }) ();
-				case _ return true;
-			};
-			let balance = switch (readings.get(q.subscription_id)) {
-				case (?r) ?r.balance;
-				case null null;
-			};
-			Billing.engineQuoteHolds(q, env.reservationsHoldNodes(), billing.paymentHeldUntil(q.subscription_id), balance, env.now());
-		};
-
-		/// Whether an engine's quote stands in the way of another reservation's
-		/// build: a `#Pending` row's only while a payment for it is being
-		/// taken ([paymentHeld]); any other row's always. Two reservations on
-		/// one node can both be paid for only if one did not hold it — unpaid
-		/// with `reservationsHoldNodes` off — and the first whose tick sees its
-		/// money, or that holds the node for a payment first, is built.
-		func blocksBuild(q : Types.Quote) : Bool {
-			switch (subscriptions.get(q.subscription_id)) {
-				case (?{ state = #Pending }) paymentHeld(q.subscription_id);
-				case _ true;
-			};
-		};
-
-		/// Whether a payment for the reservation is being taken: it is held
-		/// for one ([holdForPayment]) until an instant not past yet.
-		public func paymentHeld(id : Types.SubscriptionId) : Bool {
-			switch (billing.paymentHeldUntil(id)) {
-				case (?until) env.now() <= until;
-				case null false;
-			};
-		};
-
-		/// The nodes of `nodeIds` held by anyone but `sub`'s own reservation —
-		/// its quote and its record — that `sub` could not be built on: another
-		/// engine's record or subnet, another reservation a payment is being
-		/// taken for ([blocksBuild]), an addition's quote, a line reserved for
-		/// its engine, or a call in flight claiming them. What an activation
-		/// waits on ([awaitFunding]).
-		public func takenFrom(sub : Types.Subscription, nodeIds : [Principal]) : [Principal] = takenBy(sub, nodeIds, blocksBuild);
-
-		/// [takenFrom], counting every reservation that holds its nodes
-		/// ([engineReservationHolds]): one whose account covers it included,
-		/// paid first. What a payment hold is refused for ([holdForPayment]).
-		func takenFromHold(sub : Types.Subscription, nodeIds : [Principal]) : [Principal] = takenBy(sub, nodeIds, engineReservationHolds);
-
-		func takenBy(sub : Types.Subscription, nodeIds : [Principal], engineHolds : Types.Quote -> Bool) : [Principal] {
-			let held = heldList(?sub.id, ?sub.engine_id, engineHolds);
-			let out = List.empty<Principal>();
-			for (n in nodeIds.vals()) {
-				if (listContains(held, n) or Map.containsKey(pendingHolds, Principal.compare, n)) List.add(out, n);
-			};
-			List.toArray(out);
-		};
-
-		/// Hold a `#Pending` reservation's nodes for [Billing.PAYMENT_HOLD_NS]
-		/// while a payment processor takes a card payment it authorized for
-		/// it (`holdNodesForPayment`): `#taken` with the nodes someone else
-		/// holds ([takenFromHold]), changing nothing, so the processor releases
-		/// the card rather than take money for an engine that cannot be built;
-		/// else `#held` until the instant it answers. Holding again extends
-		/// the hold. Past `expires_at` too: the money decides a quote, and the
-		/// tick does not lapse one while its hold lasts. Its nodes are held
-		/// whatever `reservationsHoldNodes` says; once the hold ends, as the
-		/// switch says.
-		public func holdForPayment(sub : Types.Subscription) : Types.PaymentHoldResult {
-			switch (sub.state) {
-				case (#Pending) ();
-				case _ return #err(#BadRequest("the subscription is not a reservation waiting on its funding"));
-			};
-			let ?quote = billing.quote(sub.id) else return #err(#BadRequest("no quote to hold"));
-			// A live hold kept every other claim off the nodes; only a
-			// reservation paid since, which its build would not wait for, can
-			// hold them now, and it must not cut the payment window short.
-			if (not paymentHeld(sub.id)) {
-				let taken = takenFromHold(sub, nodeIdsOf(quote));
-				if (taken.size() > 0) return #taken(taken);
-			};
-			let until = env.now() + Billing.PAYMENT_HOLD_NS;
-			billing.holdForPayment(sub.id, until);
-			#held({ expires_at = until });
 		};
 
 		/// Hold `nodeIds` for the length of a call that has to await before it
@@ -1520,27 +1371,13 @@ module {
 		/// one message, so two such calls racing over a node cannot both pass.
 		/// Release with [releaseHolds] in a `finally` — once the quote or the
 		/// cycle line is persisted, that is what holds the node.
-		public func hold(nodeIds : [Principal], rejoining : ?Types.SubscriptionId) : Types.Result<()> = holdAgainst(nodeIds, heldList(rejoining, null, engineReservationHolds));
-
-		/// [hold], for `sub` moving its own `#Pending` reservation onto
-		/// `nodeIds` (`reserveEngine`): what that reservation holds, its quote
-		/// and its record, is not held against it.
-		public func holdToMove(sub : Types.Subscription, nodeIds : [Principal]) : Types.Result<()> = holdAgainst(nodeIds, heldList(?sub.id, ?sub.engine_id, engineReservationHolds));
-
-		func holdAgainst(nodeIds : [Principal], held : List.List<Principal>) : Types.Result<()> {
-			switch (refuseHeld(nodeIds, held)) {
+		public func hold(nodeIds : [Principal], rejoining : ?Types.SubscriptionId) : Types.Result<()> {
+			switch (refuseHeldNodes(nodeIds, rejoining)) {
 				case (#err e) return #err(e);
 				case (#ok()) ();
 			};
 			for (n in nodeIds.vals()) { Map.add(pendingHolds, Principal.compare, n, ()) };
 			#ok(());
-		};
-
-		/// The quote's nodes, in its order.
-		public func nodeIdsOf(quote : Types.Quote) : [Principal] {
-			let out = List.empty<Principal>();
-			for (n in quote.nodes.vals()) List.add(out, n.node_id);
-			List.toArray(out);
 		};
 
 		public func releaseHolds(nodeIds : [Principal]) {

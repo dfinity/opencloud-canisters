@@ -24,6 +24,7 @@ import TopupAttempts "../src/migrations/20261020_000000_TopupAttempts";
 import CustomerDiscounts "../src/migrations/20261023_000000_CustomerDiscounts";
 import RateFromEngineCanister "../src/migrations/20261026_000000_RateFromEngineCanister";
 import AuthorizePayments "../src/migrations/20261109_000000_AuthorizePayments";
+import NoAuthorizePayments "../src/migrations/20261110_000000_NoAuthorizePayments";
 
 let billing : { owner : Principal; subaccount : ?Blob } = {
 	owner = Principal.fromText("q6cfj-fyaaa-aaaar-qb77q-cai");
@@ -380,6 +381,29 @@ do {
 	assert authorizing.fee_bps == 290 and authorizing.fee_fixed_cents == 30;
 	assert authorizing.checkout_expiry_seconds == 3_600 and authorizing.webhook_tolerance_seconds == 300;
 	assert authorizing.emails;
+
+	// --- the step that withdraws authorizing first ---------------------------------
+
+	// Back to v0.29.6's shapes: the settings as they were before the setting
+	// came, every order and job as it was, an authorized order cancelled, and
+	// the capture and release jobs dropped.
+	Map.add(widened.orders, Text.compare, "order-2", { paidOrder with id = "order-2"; state = #authorized });
+	Map.add(widened.jobs, Nat.compare, 4, { id = 4; kind = #capture({ order_id = "order-2" }); attempts = 0; next_at = 6_000 : Int64; created_at = 6_000 : Int64; last_error = null } : AuthorizePayments.V2Job);
+	Map.add(widened.jobs, Nat.compare, 5, { id = 5; kind = #releaseAuthorization({ order_id = "order-2" }); attempts = 1; next_at = 7_000 : Int64; created_at = 6_500 : Int64; last_error = null } : AuthorizePayments.V2Job);
+	let narrowed = NoAuthorizePayments.migration({
+		var settings = { authorizing with authorize_payments = true };
+		var orders = widened.orders;
+		var jobs = widened.jobs;
+	});
+	assert narrowed.settings == s;
+	assert Map.size(narrowed.orders) == 2;
+	assert Map.get(narrowed.orders, Text.compare, "order-1") == ?paidOrder;
+	assert Map.get(narrowed.orders, Text.compare, "order-2") == ?{
+		paidOrder with id = "order-2";
+		state = #cancelled;
+	};
+	assert Map.size(narrowed.jobs) == 1;
+	assert Map.get(narrowed.jobs, Nat.compare, 3) == Map.get(oldJobs, Nat.compare, 3);
 };
 
 Debug.print("PAYMENT PROCESSOR MIGRATIONS OK");

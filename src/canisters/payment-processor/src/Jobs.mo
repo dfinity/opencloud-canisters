@@ -38,11 +38,6 @@ module {
 		#refund : { order_id : Types.OrderId };
 		/// After a page saved a card: the customer's default, when it has none.
 		#setDefaultIfNone : { order_id : Types.OrderId };
-		/// Take an authorized page's payment once its purchase's nodes are
-		/// held and the account can send its cycles, or release it.
-		#capture : { order_id : Types.OrderId };
-		/// Release a card authorized for an order that will not take it.
-		#releaseAuthorization : { order_id : Types.OrderId };
 	};
 
 	public type Job = {
@@ -98,7 +93,7 @@ module {
 	/// person.
 	public func orderOf(kind : Kind) : ?Types.OrderId {
 		switch (kind) {
-			case (#collectInvoice { order_id } or #voidInvoice { order_id } or #fundOrder { order_id } or #refund { order_id } or #setDefaultIfNone { order_id } or #capture { order_id } or #releaseAuthorization { order_id }) ?order_id;
+			case (#collectInvoice { order_id } or #voidInvoice { order_id } or #fundOrder { order_id } or #refund { order_id } or #setDefaultIfNone { order_id }) ?order_id;
 			case (#confirmEvent _ or #transfer _) null;
 		};
 	};
@@ -112,8 +107,6 @@ module {
 			case (#fundOrder { order_id }) "fund " # order_id;
 			case (#refund { order_id }) "refund " # order_id;
 			case (#setDefaultIfNone { order_id }) "default card of " # order_id;
-			case (#capture { order_id }) "capture " # order_id;
-			case (#releaseAuthorization { order_id }) "release the authorization of " # order_id;
 		};
 	};
 

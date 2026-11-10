@@ -783,15 +783,6 @@ module {
 		extra_subnet_admins : [Principal];
 	};
 
-	/// `holdNodesForPayment`'s answer: the reservation's nodes held until
-	/// `expires_at`, or the ones someone else already holds (nothing was
-	/// changed), or why the call was refused.
-	public type PaymentHoldResult = {
-		#held : { expires_at : Timestamp };
-		#taken : [Principal];
-		#err : EngineError;
-	};
-
 	public type ReserveEngineArgs = {
 		id : EngineId;
 		metadata : Metadata;

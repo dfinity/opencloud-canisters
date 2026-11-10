@@ -327,10 +327,7 @@ module {
 	/// The hosted page: one line at the subtotal (the cycles' price and the
 	/// processor's fee), the promotion code the backend quoted applied, the card saved for
 	/// off-session charges when asked, an invoice made, the order's metadata
-	/// on the session, its payment intent and its invoice. A page that only
-	/// authorizes the card has no invoice of Stripe's: Stripe makes none for
-	/// a payment it does not take at once, so the processor makes it after the
-	/// capture, as a record (`createRecordInvoice`).
+	/// on the session, its payment intent and its invoice.
 	public type SessionArgs = {
 		success_url : Text;
 		cancel_url : Text;
@@ -346,10 +343,6 @@ module {
 		/// with no payment intent and collects no card, so neither is asked
 		/// for.
 		free : Bool;
-		/// The card is only authorized (`capture_method=manual`): the
-		/// processor takes the payment later (`capturePaymentIntent`), or
-		/// releases it (`cancelPaymentIntent`).
-		authorize : Bool;
 		/// Unix seconds.
 		expires_at : Int;
 	};
@@ -366,23 +359,21 @@ module {
 			("line_items[0][quantity]", "1"),
 			("line_items[0][price_data][currency]", "usd"),
 			("line_items[0][price_data][unit_amount]", Nat.toText(args.subtotal_cents)),
-			("line_items[0][price_data][product_data][name]", args.name)
+			("line_items[0][price_data][product_data][name]", args.name),
+			("invoice_creation[enabled]", "true")
 		];
-		let authorizeOnly = args.authorize and not args.free;
-		if (not authorizeOnly) fields := fields.concat([("invoice_creation[enabled]", "true")]);
 		switch (args.detail) {
 			case (?d) fields := fields.concat([("line_items[0][price_data][product_data][description]", d)]);
 			case null {};
 		};
 		if (args.save_card and not args.free) fields := fields.concat([("payment_intent_data[setup_future_usage]", "off_session")]);
-		if (authorizeOnly) fields := fields.concat([("payment_intent_data[capture_method]", "manual")]);
 		switch (args.promotion_code) {
 			case (?promo) fields := fields.concat([("discounts[0][promotion_code]", promo)]);
 			case null {};
 		};
 		fields := fields.concat(metadataFields([], meta));
 		if (not args.free) fields := fields.concat(metadataFields(["payment_intent_data"], meta));
-		if (not authorizeOnly) fields := fields.concat(metadataFields(["invoice_creation", "invoice_data"], meta));
+		fields := fields.concat(metadataFields(["invoice_creation", "invoice_data"], meta));
 		{
 			method = #post;
 			path = "/v1/checkout/sessions";
@@ -537,31 +528,6 @@ module {
 		shape = #paymentIntent;
 	};
 
-	/// Take an authorized page's payment, all of it, its charge expanded for
-	/// the receipt. `attempt` names the key: a capture refused for its state
-	/// (taken already, or released) is read back rather than sent again, and
-	/// a fresh key keeps a server error Stripe saved under the last one from
-	/// answering every retry.
-	public func capturePaymentIntent(order : Types.OrderRecord, id : Text, attempt : Nat) : Request = {
-		method = #post;
-		path = "/v1/payment_intents/" # id # "/capture";
-		fields = [("expand[]", "latest_charge")];
-		idempotency_key = ?Orders.idempotencyKey(order, "capture:" # Nat.toText(attempt));
-		max_response_bytes = LARGE;
-		shape = #paymentIntent;
-	};
-
-	/// Release an authorized page's card: Stripe cancels a Checkout
-	/// Session's payment intent directly only while it is `requires_capture`.
-	public func cancelPaymentIntent(order : Types.OrderRecord, id : Text, attempt : Nat) : Request = {
-		method = #post;
-		path = "/v1/payment_intents/" # id # "/cancel";
-		fields = [];
-		idempotency_key = ?Orders.idempotencyKey(order, "release:" # Nat.toText(attempt));
-		max_response_bytes = LARGE;
-		shape = #paymentIntent;
-	};
-
 	// --- charges on a saved card, through an invoice ------------------------------
 
 	/// A charge's invoice: a draft advanced by nothing but our own calls, so
@@ -672,10 +638,7 @@ module {
 	public let META_RECORD : Text = "record";
 
 	/// A draft no one but these calls advances, charged automatically so
-	/// Stripe sends no payment request for it, with the order's metadata. It
-	/// takes none of the customer's discounts (`discounts` empty): it states
-	/// what the payment took, and a coupon meant for top-ups took nothing off
-	/// it.
+	/// Stripe sends no payment request for it, with the order's metadata.
 	public func createRecordInvoice(order : Types.OrderRecord, processor : Text, customer : Text, description : Text) : Request = {
 		method = #post;
 		path = "/v1/invoices";
@@ -684,8 +647,7 @@ module {
 			("auto_advance", "false"),
 			("collection_method", "charge_automatically"),
 			("pending_invoice_items_behavior", "exclude"),
-			("description", description),
-			("discounts", "")
+			("description", description)
 		].concat(metadataFields([], orderMetadata(order, processor).concat([(META_RECORD, "true")])));
 		idempotency_key = ?Orders.idempotencyKey(order, "record");
 		max_response_bytes = LARGE;
@@ -704,23 +666,6 @@ module {
 			("description", description)
 		].concat(metadataFields([], orderMetadata(order, processor)));
 		idempotency_key = ?Orders.idempotencyKey(order, "record-line");
-		max_response_bytes = SMALL;
-		shape = #ack;
-	};
-
-	/// What a page's code took off, as a line of its own below the price:
-	/// the record then comes to what the payment took.
-	public func createRecordDiscountLine(order : Types.OrderRecord, processor : Text, invoice : Text, customer : Text, cents : Nat) : Request = {
-		method = #post;
-		path = "/v1/invoiceitems";
-		fields = [
-			("customer", customer),
-			("invoice", invoice),
-			("amount", "-" # Nat.toText(cents)),
-			("currency", "usd"),
-			("description", "Discount")
-		].concat(metadataFields([], orderMetadata(order, processor)));
-		idempotency_key = ?Orders.idempotencyKey(order, "record-discount");
 		max_response_bytes = SMALL;
 		shape = #ack;
 	};

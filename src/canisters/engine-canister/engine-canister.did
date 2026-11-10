@@ -617,10 +617,7 @@ type BilledEnginesPage = record {
 // parameters; an Active subscription's quote reserves the nodes of a pending
 // addition (reserveNodes), with the two build fields empty. The activation
 // consumes the engine's quote, a join consumes the addition's, and a lapsed
-// quote holds nothing from the instant it lapses. With
-// getReservationsHoldNodes false, an engine's quote holds its nodes only
-// while a payment for it is being taken (holdNodesForPayment) or once its
-// account covers it; an addition's holds them either way.
+// quote holds nothing from the instant it lapses.
 type Quote = record {
 	subscription_id : SubscriptionId;
 	engine_id : EngineId;
@@ -638,15 +635,6 @@ type Quote = record {
 	// Empty on an addition's reservation.
 	replica_version : text;
 	extra_subnet_admins : vec principal;
-};
-
-// holdNodesForPayment's answer: the reservation's nodes held until
-// expires_at; or taken, the ones someone else already holds, nothing changed;
-// or why the call was refused.
-type PaymentHoldResult = variant {
-	held : record { expires_at : Timestamp };
-	taken : vec principal;
-	err : EngineError;
 };
 
 type ReserveEngineArgs = record {
@@ -1567,18 +1555,8 @@ service : (InitArgs) -> {
 	// the quote's required amount (GUARANTEE_DAYS of every quoted node's
 	// gross - the guarantee floor, no more) starts the engine, even past
 	// expires_at: it builds the subnet, opens cycle 0 and prepays its first
-	// day. Only an account still short after expires_at lapses, and not while
-	// a payment for it is being taken (holdNodesForPayment). The quote holds
-	// its nodes until then (with getReservationsHoldNodes false, see Quote).
-	// A covered quote some of whose nodes someone else holds is not built:
-	// the tick answers BadRequest opening "nodes_taken: " with those nodes,
-	// and the reservation waits, Pending, for its owner to move it.
-	// Re-requesting the owner's Pending reservation on another node set moves
-	// it onto those nodes - priced now, standing an hour from now, on the same
-	// subscription and so the same billing account, its name, replica version
-	// and subnet admins unchanged - when getReservationsHoldNodes is false or
-	// some of its nodes are taken, and no payment for it is being taken;
-	// otherwise a live quote is answered unchanged.
+	// day. Only an account still short after expires_at lapses. The quote
+	// holds its nodes until then.
 	// reserveEngine: any signed-in principal, for themselves - the owner is
 	// then the caller whatever the argument says, the id has to be the
 	// console's engine-<uuid v4>, and their reservations are held to
@@ -1606,9 +1584,7 @@ service : (InitArgs) -> {
 	// terminated Cancelled (UserCanceled on the log), the nodes free at
 	// once; a running engine's addition is simply released. A funded engine
 	// waiting on its build is refused: its build is owed, so delete the
-	// engine instead. So is a pending engine whose account covers the quote,
-	// or a payment for which is being taken (holdNodesForPayment). NotFound
-	// when nothing is reserved.
+	// engine instead. NotFound when nothing is reserved.
 	cancelReservation : (EngineId) -> (QuoteResult);
 	// forceTerminateManagedSubscription is the platform-admin teardown: the
 	// subnet is deleted, every guarantee still running is paid at once, the
@@ -1698,32 +1674,6 @@ service : (InitArgs) -> {
 	// BadRequest). A lower limit ends no reservation that stands.
 	setReservationLimits : (ReservationLimits) -> (UnitResult);
 	getReservationLimits : () -> (ReservationLimits) query;
-	// Whether an unpaid engine reservation holds its nodes (platform admin to
-	// set; open to read). true, the default: from the moment it is made until
-	// a tick starts or lapses it. false: only while a payment processor takes
-	// a payment for it (holdNodesForPayment) or once its account covers it,
-	// so listHeldNodeIds and listAvailableNodes leave unpaid reservations'
-	// nodes free. An addition's reservation holds its nodes either way.
-	setReservationsHoldNodes : (bool) -> (UnitResult);
-	getReservationsHoldNodes : () -> (bool) query;
-	// The payment processors allowed to call holdNodesForPayment, the list
-	// replaced whole (platform admin to set; open to read). Empty by default.
-	setPaymentProcessors : (vec principal) -> (UnitResult);
-	getPaymentProcessors : () -> (vec principal) query;
-	// A payment processor that has a card payment authorized for a reserved
-	// engine holds its nodes before it takes the payment. The subscription has
-	// to be a reservation still Pending (else err). taken lists the quote's
-	// nodes someone else holds - another engine, another reservation that
-	// holds them, another payment hold, a call in flight claiming them - and
-	// changes nothing: the processor releases the card. Otherwise held: no
-	// other reservation, join or engine takes them until expires_at, 5 minutes
-	// on, no tick lapses the reservation meanwhile, and only
-	// forceTerminateManagedSubscription ends it (cancelReservation and
-	// deleteEngine are refused); calling again extends the hold. Past it they
-	// stay held once the account covers the quote, or
-	// as getReservationsHoldNodes says. Unauthorized for a caller not on
-	// getPaymentProcessors.
-	holdNodesForPayment : (SubscriptionId) -> (PaymentHoldResult);
 	// Every parked engine - drained under deferred_delete, or a build
 	// fence's orphan the controller refused: which subnet, why, and since
 	// when (platform admin).

@@ -160,19 +160,6 @@ do {
 		case (#failed { code }) assert code == #canceled;
 		case _ assert false;
 	};
-	// A card authorized is on its way while the processor secures what it
-	// pays for; released, it says why when the payer can act on it, and that
-	// nothing was charged.
-	assert Api.fundingOf(order(#authorized, #purchase), false, 0, 0).state == #pending;
-	switch (Api.fundingOf({ order(#cancelled, #purchase) with decline = ?{ code = Api.NODES_TAKEN; next_step = #retryLater } }, false, 0, 0).state) {
-		case (#failed { code; refunded }) assert code == #nodes_taken and not refunded;
-		case _ assert false;
-	};
-	switch (Api.fundingOf({ order(#cancelled, #addFunds) with decline = ?{ code = Api.NOT_ACCEPTING; next_step = #retryLater } }, false, 0, 0).state) {
-		case (#failed { code; refunded }) assert code == #not_accepting and not refunded;
-		case _ assert false;
-	};
-	assert not Api.tookMoney(#authorized);
 	// Paid and undeliverable: refunded once the refund is recorded.
 	switch (Api.fundingOf(order(#undeliverable, #purchase), false, 0, 0).state) {
 		case (#failed { code; refunded }) assert code == #not_delivered and not refunded;

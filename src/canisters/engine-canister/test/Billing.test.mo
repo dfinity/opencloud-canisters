@@ -42,12 +42,8 @@ let type4 = { node("rdmx6-jaaaa-aaaaa-aaadq-cai") with node_type = #type4 };
 func fresh() : Billing.Service = Billing.Service(
 	Map.empty<Billing.Key, Types.BillingCycle>(),
 	Map.empty<Types.SubscriptionId, Nat>(),
-	Map.empty<Types.SubscriptionId, Types.Quote>(),
-	Map.empty<Types.SubscriptionId, Types.Timestamp>()
+	Map.empty<Types.SubscriptionId, Types.Quote>()
 );
-
-/// Every engine's quote holds its nodes: `reservationsHoldNodes` on.
-func always(_ : Types.Quote) : Bool = true;
 
 func lineOf(billing : Billing.Service, cycle : Types.BillingCycle, q : Types.QuotedNode) : Types.BilledNode {
 	let ?n = billing.billedNode(cycle, q.node_id) else Runtime.trap("no line for " # Principal.toText(q.node_id));
@@ -200,8 +196,8 @@ do {
 	assert not Billing.isPaidAhead(removed, aLine);
 	assert billing.subnetSize(removed, []) == 3;
 	// Held for this engine alone: no other engine may quote it, and its own may take it back.
-	assert holds(billing.heldNodeIdsExcept(null, T0, always), a) and not holds(billing.heldNodeIdsExcept(?1, T0, always), a);
-	assert holds(billing.heldNodeIdsExcept(?2, T0, always), a);
+	assert holds(billing.heldNodeIdsExcept(null, T0), a) and not holds(billing.heldNodeIdsExcept(?1, T0), a);
+	assert holds(billing.heldNodeIdsExcept(?2, T0), a);
 	// The guarantee is reserved as before, so the drain date is the one the lump
 	// sum left: 280 pays six guaranteed checks of 40, then one of the three at 30.
 	assert billing.guaranteeLiability(removed) == billing.guaranteeLiability(c0);
@@ -220,12 +216,12 @@ do {
 	assert paid.guaranteed_until == Billing.currentDayStart(cycle) and not Billing.isPaidAhead(cycle, paid);
 	// ...then stop, and the node is free.
 	cycle := check(billing, cycle);
-	assert lineOf(billing, cycle, a).days == G and not holds(billing.heldNodeIdsExcept(null, T0, always), a);
+	assert lineOf(billing, cycle, a).days == G and not holds(billing.heldNodeIdsExcept(null, T0), a);
 	// Past its guarantee a node owes nothing on the way out and is free at once.
 	assert lineOf(billing, cycle, b).guaranteed_days_left == 0 and lineOf(billing, cycle, b).days == 8;
 	let gone = billing.removeNodes(cycle, [b.node_id], cycle.next_check_at - DAY / 2);
 	assert lineOf(billing, gone, b).days == 8 and lineOf(billing, gone, b).left_at != null;
-	assert not Billing.isReserved(lineOf(billing, gone, b)) and not holds(billing.heldNodeIdsExcept(null, T0, always), b);
+	assert not Billing.isReserved(lineOf(billing, gone, b)) and not holds(billing.heldNodeIdsExcept(null, T0), b);
 	assert not Billing.isPaidAhead(gone, lineOf(billing, gone, b));
 };
 
@@ -302,7 +298,7 @@ do {
 	let leftAt = cycle.next_check_at - DAY / 2;
 	cycle := billing.removeNodes(cycle, [a.node_id], leftAt);
 	assert lineOf(billing, cycle, a).days == 8 and not Billing.isReserved(lineOf(billing, cycle, a));
-	assert not holds(billing.heldNodeIdsExcept(null, T0, always), a);
+	assert not holds(billing.heldNodeIdsExcept(null, T0), a);
 	// Back on the day it left: that day was paid.
 	assert billing.joinCost(cycle, [a]) == 0;
 	assert lineOf(billing, billing.withJoins(cycle, [a], leftAt + DAY / 4), a).days == 8;
@@ -326,7 +322,7 @@ do {
 	for (q in [b, c, d].vals()) {
 		assert lineOf(billing, released, q).days == G and lineOf(billing, released, q).left_at == ?(T0 + DAY);
 	};
-	assert billing.guaranteeLiability(released) == 0 and billing.heldNodeIdsExcept(null, T0, always) == [];
+	assert billing.guaranteeLiability(released) == 0 and billing.heldNodeIdsExcept(null, T0) == [];
 };
 
 // --- a reserved line crosses the boundary and is charged there until paid ---
@@ -348,7 +344,7 @@ do {
 	// The boundary check and the three after it pay the rest; then it is free.
 	var next = checks(billing, c1, 4);
 	assert lineOf(billing, next, f).days == 4 and lineOf(billing, next, f).guaranteed_days_left == 0;
-	assert lineOf(billing, next, a).days == 4 and not holds(billing.heldNodeIdsExcept(null, T0, always), f);
+	assert lineOf(billing, next, a).days == 4 and not holds(billing.heldNodeIdsExcept(null, T0), f);
 	next := check(billing, next);
 	assert lineOf(billing, next, f).days == 4;
 };
@@ -410,7 +406,7 @@ do {
 		assert n.days == G and n.guaranteed_days_left == 0 and n.left_at == ?(T0 + DAY / 2);
 	};
 	assert billing.guaranteeLiability(released) == 0 and billing.dailyGross(released) == 0;
-	assert billing.heldNodeIdsExcept(null, T0, always) == [];
+	assert billing.heldNodeIdsExcept(null, T0) == [];
 };
 
 // --- a dense node accrues its provider nothing ---
@@ -479,77 +475,29 @@ do {
 	billing.putQuote(engine);
 	assert Billing.isLive(engine, T0) and Billing.isLive(engine, engine.expires_at);
 	assert not Billing.isLive(engine, engine.expires_at + 1);
-	assert holds(billing.heldNodeIdsExcept(null, T0, always), a) and holds(billing.heldNodeIdsExcept(null, engine.expires_at, always), d);
+	assert holds(billing.heldNodeIdsExcept(null, T0), a) and holds(billing.heldNodeIdsExcept(null, engine.expires_at), d);
 	// Past its hour an engine's quote keeps its nodes until a tick decides
 	// it and drops the record: the money decides.
-	assert holds(billing.heldNodeIdsExcept(null, engine.expires_at + 1, always), a);
+	assert holds(billing.heldNodeIdsExcept(null, engine.expires_at + 1), a);
 	assert billing.quote(1) == ?engine;
 	billing.dropQuote(1);
-	assert billing.heldNodeIdsExcept(null, engine.expires_at + 1, always) == [];
+	assert billing.heldNodeIdsExcept(null, engine.expires_at + 1) == [];
 	// An addition's reservation beside an open cycle: held from every other
 	// engine, never from the engine it is reserved for.
 	let c0 = billing.openFirstCycle(2, [a, b, c, d], T0 + DAY);
 	let addition = quoteFor(2, [f], T0 + DAY);
 	billing.putQuote(addition);
 	let at = addition.expires_at;
-	assert holds(billing.heldNodeIdsExcept(null, at, always), f) and holds(billing.heldNodeIdsExcept(?1, at, always), f);
-	assert not holds(billing.heldNodeIdsExcept(?2, at, always), f);
+	assert holds(billing.heldNodeIdsExcept(null, at), f) and holds(billing.heldNodeIdsExcept(?1, at), f);
+	assert not holds(billing.heldNodeIdsExcept(?2, at), f);
 	// The subnet's own nodes stay held for everyone, its own engine included.
-	assert holds(billing.heldNodeIdsExcept(?2, at, always), a) and holds(billing.heldNodeIdsExcept(null, at, always), b);
-	assert not holds(billing.heldNodeIdsExcept(null, at + 1, always), f) and holds(billing.heldNodeIdsExcept(null, at + 1, always), c);
+	assert holds(billing.heldNodeIdsExcept(?2, at), a) and holds(billing.heldNodeIdsExcept(null, at), b);
+	assert not holds(billing.heldNodeIdsExcept(null, at + 1), f) and holds(billing.heldNodeIdsExcept(null, at + 1), c);
 	// Consumed by the join: the line holds the node from then on.
 	billing.dropQuote(2);
-	assert not holds(billing.heldNodeIdsExcept(null, at, always), f);
+	assert not holds(billing.heldNodeIdsExcept(null, at), f);
 	let joined = billing.addNodes(c0, [f], at);
-	assert Billing.isInSubnet(lineOf(billing, joined, f)) and holds(billing.heldNodeIdsExcept(null, at, always), f);
-};
-
-// --- with the switch off, an unpaid engine reservation holds nothing; a payment hold or a covering balance holds it ---
-do {
-	let billing = fresh();
-	let engine : Types.Quote = {
-		subscription_id = 1;
-		engine_id = "engine-1";
-		nodes = [a, b, c, d];
-		account = { owner = Principal.fromText("aaaaa-aa"); subaccount = "" };
-		required = 280;
-		expires_at = T0 + Billing.RESERVATION_VALIDITY_NS;
-		created_at = T0;
-		replica_version = "";
-		extra_subnet_admins = [];
-	};
-	let until = T0 + Billing.PAYMENT_HOLD_NS;
-	assert Billing.PAYMENT_HOLD_NS == Billing.RESERVATION_VALIDITY_NS / 12;
-	// On: held whatever was paid, as before the switch.
-	assert Billing.engineQuoteHolds(engine, true, null, null, T0);
-	assert Billing.engineQuoteHolds(engine, true, null, ?0, engine.expires_at + 1);
-	// Off: nothing paid, nothing held.
-	assert not Billing.engineQuoteHolds(engine, false, null, null, T0);
-	assert not Billing.engineQuoteHolds(engine, false, null, ?279, T0);
-	// A payment hold holds it to the instant it ends, past the quote's hour too.
-	assert Billing.engineQuoteHolds(engine, false, ?until, null, until);
-	assert not Billing.engineQuoteHolds(engine, false, ?until, ?279, until + 1);
-	assert Billing.engineQuoteHolds(engine, false, ?(engine.expires_at + 10), null, engine.expires_at + 5);
-	// An account that covers the quote holds it, the hold over or never made.
-	assert Billing.engineQuoteHolds(engine, false, ?until, ?280, until + 1);
-	assert Billing.engineQuoteHolds(engine, false, null, ?281, engine.expires_at + 1);
-
-	// The rule as the held list applies it: to an engine's quote only.
-	billing.putQuote(engine);
-	let off = func(q : Types.Quote) : Bool = Billing.engineQuoteHolds(q, false, billing.paymentHeldUntil(q.subscription_id), null, T0);
-	assert not holds(billing.heldNodeIdsExcept(null, T0, off), a);
-	billing.holdForPayment(1, until);
-	assert billing.paymentHeldUntil(1) == ?until;
-	assert holds(billing.heldNodeIdsExcept(null, T0, off), a) and not holds(billing.heldNodeIdsExcept(?1, T0, off), a);
-	// An addition's quote beside an open cycle holds its nodes while it
-	// stands, whatever the rule says of engines' quotes.
-	ignore billing.openFirstCycle(2, [b, c, d, dense], T0);
-	billing.putQuote({ engine with subscription_id = 2; engine_id = "engine-2"; nodes = [f] });
-	let never = func(_ : Types.Quote) : Bool = false;
-	assert holds(billing.heldNodeIdsExcept(null, T0, never), f) and not holds(billing.heldNodeIdsExcept(null, T0, never), a);
-	// The hold goes with its quote.
-	billing.dropQuote(1);
-	assert billing.paymentHeldUntil(1) == null;
+	assert Billing.isInSubnet(lineOf(billing, joined, f)) and holds(billing.heldNodeIdsExcept(null, at), f);
 };
 
 // --- the nodes by type count the subnet's nodes only, in the registry's order of types ---

@@ -4,10 +4,8 @@
 /// `getFundingPosition` — with positions a test sets (their reading stamped
 /// when set), engines it knows but does not bill yet (a reservation, with the
 /// end its quote stands until), engines being deleted, and who manages
-/// each; `rate`, the cycles/USD rate a test sets (none until it does); `tickSubscription`, which only
-/// records who it was asked for (or refuses, as a test sets); and
-/// `holdNodesForPayment`, which holds a reservation's nodes for five minutes
-/// or answers as a test sets, recording each ask. The subaccount derivation is the real module's, so the
+/// each; `rate`, the cycles/USD rate a test sets (none until it does); and `tickSubscription`, which only
+/// records who it was asked for (or refuses, as a test sets). The subaccount derivation is the real module's, so the
 /// suite checks the processor against the engine canister's own arithmetic.
 /// Compiled at test time by `common::motoko::compile_actor`; not part of any
 /// build.
@@ -189,46 +187,6 @@ persistent actor self {
 
 	public query func ticked() : async [Types.SubscriptionId] {
 		ticks;
-	};
-
-	/// What `holdNodesForPayment` answers, as the engine canister's
-	/// interface declares it.
-	public type PaymentHoldResult = {
-		#held : { expires_at : Types.Timestamp };
-		#taken : [Principal];
-		#err : Types.EngineError;
-	};
-
-	/// How a test has the next holds answered: held for five minutes (a
-	/// reservation's, as the real canister holds one), its nodes taken by
-	/// another, a refusal, or a trap.
-	public type HoldAnswer = { #held; #taken : [Principal]; #refused : Types.EngineError; #trap };
-
-	/// Every `holdNodesForPayment` asked, in order, whatever it answered.
-	var holds : [Types.SubscriptionId] = [];
-	var holdAnswer : HoldAnswer = #held;
-
-	public func answerHolds(answer : HoldAnswer) : async () {
-		holdAnswer := answer;
-	};
-
-	/// A reservation's nodes held for the payment being taken; anything not
-	/// a reservation waiting on its funding is refused, as the real canister
-	/// refuses it.
-	public func holdNodesForPayment(id : Types.SubscriptionId) : async PaymentHoldResult {
-		holds := Array.concat(holds, [id]);
-		switch (holdAnswer) {
-			case (#trap) Runtime.trap("holdNodesForPayment fails");
-			case (#taken nodes) return #taken(nodes);
-			case (#refused e) return #err(e);
-			case (#held) {};
-		};
-		if (Array.find<Types.SubscriptionId>(reserved, func r = r == id) == null) return #err(#BadRequest("subscription " # debug_show (id) # " is not a reservation waiting on its payment"));
-		#held({ expires_at = Int.toInt64(Time.now() + 5 * 60_000_000_000) });
-	};
-
-	public query func held() : async [Types.SubscriptionId] {
-		holds;
 	};
 
 	/// Replace the rate `rate` answers; null answers none.

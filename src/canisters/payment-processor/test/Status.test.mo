@@ -13,7 +13,6 @@ let figures : Status.Figures = {
 	balance = 2_900 * T;
 	pending = 100 * T;
 	committed = 50 * T;
-	unpaid = 0;
 	fee = 0;
 };
 
@@ -23,7 +22,7 @@ assert not Status.canCover(figures, 2_750 * T + 1);
 
 // A balance already spoken for promises nothing.
 do {
-	let short : Status.Figures = { balance = 100; pending = 80; committed = 30; unpaid = 0; fee = 0 };
+	let short : Status.Figures = { balance = 100; pending = 80; committed = 30; fee = 0 };
 	assert Status.available(short) == 0;
 	assert not Status.canCover(short, 1);
 	assert Status.canCover(short, 0);
@@ -33,13 +32,7 @@ do {
 // cycle, a cycle short — and short only because of what is already committed,
 // which is what a balance alone would miss.
 do {
-	let free : Status.Figures = {
-		balance = 1_000 * T;
-		pending = 0;
-		committed = 0;
-		unpaid = 0;
-		fee = 0;
-	};
+	let free : Status.Figures = { balance = 1_000 * T; pending = 0; committed = 0; fee = 0 };
 	assert Status.canCover(free, 400 * T);
 	assert Status.canCover(free, 1_000 * T);
 	assert not Status.canCover(free, 1_000 * T + 1);
@@ -57,7 +50,7 @@ do {
 // transfers they already owe.
 do {
 	let fee = 100_000_000;
-	let exact : Status.Figures = { balance = 500 * T; pending = 0; committed = 0; unpaid = 0; fee };
+	let exact : Status.Figures = { balance = 500 * T; pending = 0; committed = 0; fee };
 	assert not Status.canCover(exact, 500 * T);
 	assert Status.canCover(exact, 500 * T - fee);
 	assert not Status.canCover(exact, 500 * T - fee + 1);
@@ -71,7 +64,7 @@ do {
 // transfer owes the ledger. Nothing promised to an order is ever in it.
 do {
 	let fee = 100_000_000;
-	let idle : Status.Figures = { balance = 500 * T; pending = 0; committed = 0; unpaid = 0; fee };
+	let idle : Status.Figures = { balance = 500 * T; pending = 0; committed = 0; fee };
 	let allButTheFee : Nat = 500 * T - fee;
 	assert Status.withdrawable(idle) == allButTheFee;
 	assert Status.canCover(idle, Status.withdrawable(idle));
@@ -97,47 +90,9 @@ do {
 
 	// A fee larger than what is free leaves nothing: a withdrawal that cannot
 	// pay for itself is not one.
-	let dust : Status.Figures = { balance = fee; pending = 0; committed = 0; unpaid = 0; fee };
+	let dust : Status.Figures = { balance = fee; pending = 0; committed = 0; fee };
 	assert Status.available(dust) == fee;
 	assert Status.withdrawable(dust) == 0;
-};
-
-// An unpaid page is promised to nobody: buyers are admitted past it, and a
-// paid order is sent past it, but a withdrawal leaves it.
-do {
-	let fee = 100_000_000;
-	let open : Status.Figures = {
-		balance = 500 * T;
-		pending = 0;
-		committed = 0;
-		unpaid = 400 * T + fee;
-		fee;
-	};
-	assert Status.available(open) == 500 * T;
-	assert Status.canCover(open, 500 * T - fee);
-	let kept : Nat = 100 * T - fee;
-	let withdrawn : Nat = kept - fee;
-	assert Status.withdrawable(open) == withdrawn;
-	assert Status.available(Status.forWithdrawal(open)) == kept;
-	assert Status.forWithdrawal(open).unpaid == 0;
-};
-
-// What a paid order's delivery asks: the balance past the transfers already
-// journaled, and the fee its own transfer costs. What is promised to other
-// orders does not come first, nor do the pages.
-do {
-	let fee = 100_000_000;
-	let paid : Status.Figures = {
-		balance = 300 * T;
-		pending = 100 * T + fee;
-		committed = 500 * T;
-		unpaid = 50 * T;
-		fee;
-	};
-	assert Status.canSend(paid, 200 * T - 2 * fee);
-	assert not Status.canSend(paid, 200 * T - 2 * fee + 1);
-	assert not Status.canCover(paid, 1);
-	assert not Status.canSend({ paid with balance = 0; pending = 0 }, 1);
 };
 
 Debug.print("PAYMENT PROCESSOR STATUS OK");

@@ -442,13 +442,10 @@ or a commit point of its own.
    smallest quoted node by `ResourceLimits.mo`),
    opens cycle 0 and prepays its first day, even
    past `expires_at`. Only an account still short after
-   `expires_at` lapses: terminated on the spot (no subnet was built), unless
-   a payment for it is being taken (see **Holding nodes for a payment**). The
+   `expires_at` lapses: terminated on the spot (no subnet was built). The
    quote holds its nodes until a tick decides it, however late, so cycles
-   that landed within the hour always find them — with
-   `reservationsHoldNodes` off, only once paid for, and a covered quote some
-   of whose nodes were taken meanwhile waits, unbuilt, for its owner to move
-   it; a failed balance read decides nothing. `tickSubscription` on a reservation that ended — lapsed
+   that landed within the hour always find them; a failed balance read
+   decides nothing. `tickSubscription` on a reservation that ended — lapsed
    or cancelled — is refused with that reason, so the buyer's console knows
    to reserve again. Once funds are proven the build is owed: a refused
    `create_engine` is retried by the periodic pass, and the nodes stay held
@@ -1546,47 +1543,6 @@ cooldowns are: an upgrade forgets them. A platform admin reserving for an
 owner is not bound, and its cancels count for nobody. `ReservationLimits.mo`
 holds the rules; `test/ReservationLimits.test.mo` pins them.
 
-**Holding nodes for a payment.** Whether an unpaid engine reservation holds
-its nodes is a platform admin's switch, `reservationsHoldNodes`
-(`setReservationsHoldNodes`, `getReservationsHoldNodes`, open to anyone),
-minted on by migration 25: every reservation holds its nodes from the moment
-it is made, as above. Off, an engine's `#Pending` quote holds them only while
-a payment for it is being taken or once its account covers the quote (its
-last reading, `Billing.engineQuoteHolds`), so `listHeldNodeIds`,
-`listAvailableNodes` and the free-node check of a reserve or a join leave
-unpaid reservations' nodes free; an addition's reservation on a running
-engine holds its nodes either way. A payment processor named by
-`setPaymentProcessors` (`getPaymentProcessors`; none by default) that has a
-card payment authorized for a reservation calls
-`holdNodesForPayment(subscription_id)` before it takes the money: `taken`
-with the quote's nodes someone else holds (another engine, a reservation
-that holds them, another payment hold, a call in flight claiming them),
-nothing changed, so it releases the card; otherwise `held`, until
-`expires_at`, `Billing.PAYMENT_HOLD_NS` (5 minutes) on, and called again it
-extends the hold. While a hold lasts the reservation holds its nodes whatever
-the switch says, no tick lapses it, and neither `cancelReservation` nor an
-ordinary `deleteEngine` ends it (a platform admin's
-`forceTerminateManagedSubscription` still does); the hold goes with the
-quote. A covered quote some of whose nodes are taken — by an
-engine, an addition's reservation, or another reservation a payment is being
-taken for (`Lifecycle.takenFrom`) — is not built: possible only for a
-reservation that did not hold them, made while the switch was off. Its tick
-answers `#BadRequest` opening `nodes_taken: ` with those nodes; the check runs
-whichever way the switch is set and the tick pass counts the answer as gone
-through. Another reservation still `#Pending` stands in the way of a build
-only while a payment for it is being taken, so of two paid for on one node
-the first that holds it for a payment, or whose tick sees its money, is
-built, never neither. Such a reservation
-cannot be cancelled (its account covers it): its owner calls `reserveEngine`
-again under the same id on other nodes, which moves the reservation onto them
-— priced now, standing an hour from now, on the same subscription and so the
-same billing account, the record's name and the quote's replica version and
-subnet admins unchanged. A re-request on another node set moves a `#Pending`
-reservation whenever the switch is off or some of its nodes are taken, and
-no payment for it is being taken; otherwise a live quote is answered
-unchanged, as before. The payment holds are stable state (migration 25); the
-switch and the processor list too.
-
 The registry client has no row: it is internal (see
 [Registry client](#registry-client)), so each endpoint that calls it sets
 the gate — remembering that a registry read is an outbound call spending
@@ -1882,7 +1838,10 @@ Schema evolution uses moc's **enhanced multi-migration** (built with
   `20261109_000000_OperatorRollout` (adds `operatorRollout`, off with no
   canary and nothing to upgrade from, and `operatorChecks`, empty) →
   `20261109_000100_PaymentHolds` (adds `reservationsHoldNodes`, minted on,
-  `paymentProcessors`, empty, and `paymentHolds`, empty).
+  `paymentProcessors`, empty, and `paymentHolds`, empty) →
+  `20261110_000000_NoPaymentHolds` (drops those three again: the flow they
+  served was withdrawn, and every unpaid reservation holds its nodes, as it
+  always did; dev ran the step before, prod runs both in one upgrade).
   Each step that a later migration consumes freezes the shape it wrote
   (`Init.V1Engine`, `Subscriptions.V2Engine` / `V1Subscription` /
   `V1Transition`, `EngineOperator.V3Engine`, `Marketplace.V1PriceEntry`,

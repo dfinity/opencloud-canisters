@@ -121,19 +121,8 @@ module {
 		#not_delivered;
 		#expired_method;
 		#no_payment_method;
-		/// The card was authorized, but another buyer took the purchase's
-		/// nodes first: released, nothing charged. Pick other nodes.
-		#nodes_taken;
-		/// The card was authorized, but the processor could not send the
-		/// cycles: released, nothing charged. Try again later.
-		#not_accepting;
 		#other;
 	};
-
-	/// The decline code an order records when the processor released an
-	/// authorized card itself, as `fundingOf` reports it.
-	public let NODES_TAKEN : Text = "nodes_taken";
-	public let NOT_ACCEPTING : Text = "not_accepting";
 
 	public type FundingState = {
 		/// Pay or confirm on this page.
@@ -435,9 +424,8 @@ module {
 				case (?url) #awaiting_owner({ url });
 				case null #pending;
 			};
-			// Paid, its cycles on their way; or held for a person; or a card
-			// authorized while the processor secures what it pays for.
-			case (#paid or #needsReview or #authorized) #pending;
+			// Paid, its cycles on their way; or held for a person.
+			case (#paid or #needsReview) #pending;
 			case (#funded) switch (order.funded_block) {
 				case (?block) #done({ block });
 				case null #pending;
@@ -454,23 +442,11 @@ module {
 				message = if (automatic) "the payment was never confirmed" else "the page expired unpaid";
 				refunded = false;
 			});
-			case (#cancelled) switch (order.decline) {
-				case (?{ code = "nodes_taken" }) #failed({
-					code = #nodes_taken;
-					message = "another buyer took these nodes first; the card was not charged";
-					refunded = false;
-				});
-				case (?{ code = "not_accepting" }) #failed({
-					code = #not_accepting;
-					message = "the processor cannot take this payment now; the card was not charged";
-					refunded = false;
-				});
-				case _ #failed({
-					code = #canceled;
-					message = "the payment was cancelled";
-					refunded = false;
-				});
-			};
+			case (#cancelled) #failed({
+				code = #canceled;
+				message = "the payment was cancelled";
+				refunded = false;
+			});
 			case (#undeliverable) #failed({
 				code = #not_delivered;
 				message = "the cycles could not be delivered; the payment is being refunded";
