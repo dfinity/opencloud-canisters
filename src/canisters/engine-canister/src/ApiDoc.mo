@@ -274,8 +274,8 @@ module {
 	# "  minutes, so the domain keeps failing for you after it is live.\n"
 	# "  GET https://icp.net/custom-domains/v1/<platform_domain> answers\n"
 	# "  `registration_status` `registered` once the domain serves.\n"
-	# "- The operator's `/.well-known/ii-derivation-origin` names the platform\n"
-	# "  domain on both hosts once the operator holds it. Until then it is a\n"
-	# "  404, and a principal derived meanwhile is the one for the icp.net\n"
-	# "  host, not the engine's. Wait for the file before you sign in.\n";
+	# "- Sign in for the origin the operator's\n"
+	# "  `/.well-known/ii-derivation-origin` names,\n"
+	# "  `https://<engine_operator_id>.icp.net`. Renaming the engine does not\n"
+	# "  change it.\n";
 };

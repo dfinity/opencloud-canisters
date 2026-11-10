@@ -70,6 +70,11 @@ held until a card is authorized:
   Stripe only **authorizes** the card, and an open or authorized page holds
   nothing of the float (it is still kept from a withdrawal). A page a code
   makes free has no card to authorize.
+- Such a page asks Stripe for no invoice: Stripe refuses
+  `invoice_creation` on a payment it does not take at once. The processor
+  makes the invoice itself once it took the payment, as a record (see _The
+  invoice after a charge_), with a page's discount on a line of its own, so
+  `payments` links an invoice as for any page; Stripe's receipt meanwhile.
 - Once the processor's own read of the session finds its payment intent
   `requires_capture`, the order is `#authorized` and the processor secures
   what the payment buys before it takes it (`captureClaimed`): the engine is
@@ -368,10 +373,12 @@ waiting on its owner): that one keeps showing until it is paid or voided.
 whatever the mode, and answers the day's funding (the open invoice when that
 was paid again).
 
-**The invoice after a charge.** Only for a charge paid by a payment intent
-alone, made between 2026-10-19 and the invoice charge: once its cycles are
-sent, a pass on the worker tick makes its invoice as a record (migration 8 `RecordInvoices`): a
-draft stamped `metadata.record`, its line, paid out of band straight from the
+**The invoice after a charge.** For a charge paid by a payment intent
+alone, made between 2026-10-19 and the invoice charge, once its cycles are
+sent, and for a page whose card was only authorized, once its payment is
+captured (unless it is refunded in full first), a pass on the worker tick
+makes its invoice as a record (migration 8 `RecordInvoices`): a
+draft stamped `metadata.record`, its line (and a page's discount below it), paid out of band straight from the
 draft, so it is never open and never payable. `payments` links its page; the
 webhook ignores its `invoice.paid`. A failure only leaves the document late:
 the pass resumes where it stopped, and leaves a record after ten failed tries,
@@ -436,7 +443,7 @@ site has one kind, and each kind one priority:
 | `funding_deferred`       | warning  | a paid order's funding waits on the engine canister                                                                                                         |
 | `mismatch`               | warning  | a session, payment intent or invoice that is not the order's                                                                                                |
 | `rate_unusable`          | warning  | the engine canister has no rate, or a rate of zero                                                                                                          |
-| `record_invoice_failed`  | warning  | a charge's record invoice left after its tries                                                                                                              |
+| `record_invoice_failed`  | warning  | a charge's or an authorized page's record invoice left after its tries                                                                                      |
 | `stripe_failed`          | warning  | a Stripe call a flow tries again or works around: no page yet, a charge or a payment again not answered, a read of the confirmation pass, the codes, a void |
 | `tick_refused`           | warning  | the engine canister refused a tick                                                                                                                          |
 | `transfer_held`          | warning  | a transfer held until the account covers it                                                                                                                 |

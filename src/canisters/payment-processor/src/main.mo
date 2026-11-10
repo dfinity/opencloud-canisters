@@ -952,7 +952,9 @@ shared actor class PaymentProcessor(initArgs : ?Types.InitArgs) = self {
 	type JobResult = { #done; #retry : Text; #failed : Text };
 
 	/// What a charge is described as on Stripe: on its invoice and its line.
-	func chargeDescription(order : Types.OrderRecord, args : Types.ChargeArgs) : Text = args.description # (if (order.fee_cents == 0) "" else " (includes a fee of " # Pricing.dollars(order.fee_cents) # ")");
+	func chargeDescription(order : Types.OrderRecord, args : Types.ChargeArgs) : Text = describedWithFee(order, args.description);
+
+	func describedWithFee(order : Types.OrderRecord, description : Text) : Text = description # (if (order.fee_cents == 0) "" else " (includes a fee of " # Pricing.dollars(order.fee_cents) # ")");
 
 	/// Charge the order through its invoice (slim payments §14): a draft, its
 	/// line, finalized, then paid off-session on the card read for it, each
@@ -3931,6 +3933,12 @@ shared actor class PaymentProcessor(initArgs : ?Types.InitArgs) = self {
 			case null {};
 		};
 		if (paid.card_saved) ignore jobQueue.add(#setDefaultIfNone({ order_id = paid.id }), now(), 0);
+		// Stripe makes no invoice for a payment it did not take at once: the
+		// processor makes it now that it took it, as a record.
+		let taken = switch (p) { case (?_) true; case null false };
+		if (taken and paid.stripe.invoice == null and Map.get(records, Text.compare, orderId) == null) {
+			Map.add(records, Text.compare, orderId, { invoice = null; stage = #due; attempts = 0; updated_at = now() });
+		};
 		await* fundOrDefer(paid);
 		#done;
 	};
@@ -4335,7 +4343,8 @@ shared actor class PaymentProcessor(initArgs : ?Types.InitArgs) = self {
 		};
 		// A charge paid by a payment intent alone, before invoices, gets its
 		// invoice after it, as a record; a page's and an invoice charge's
-		// Stripe made.
+		// Stripe made, but for a page whose card was only authorized, queued
+		// when its payment was taken (`captured`).
 		switch (funded.request) {
 			case (#charge _) if (funded.stripe.invoice == null and Map.get(records, Text.compare, order_id) == null) {
 				Map.add(records, Text.compare, order_id, { invoice = null; stage = #due; attempts = 0; updated_at = now() });
@@ -4395,10 +4404,11 @@ shared actor class PaymentProcessor(initArgs : ?Types.InitArgs) = self {
 		due;
 	};
 
-	/// Make the invoice of each charge whose cycles were sent, as a record
-	/// (slim payments §12): a draft, its line, marked paid out of band. It
-	/// never takes money, so a failure only leaves the document late, and the
-	/// next tick goes on where this one stopped.
+	/// Make the invoice of each charge whose cycles were sent, and of each
+	/// authorized page whose payment was taken, as a record (slim payments
+	/// §12): a draft, its line (and a page's discount below it), marked paid
+	/// out of band. It never takes money, so a failure only leaves the
+	/// document late, and the next tick goes on where this one stopped.
 	func recordsPass() : async* () {
 		if (recordsRunning) return;
 		let #ok config = stripeConfig() else return;
@@ -4424,23 +4434,40 @@ shared actor class PaymentProcessor(initArgs : ?Types.InitArgs) = self {
 			Map.remove(records, Text.compare, orderId);
 			return;
 		};
-		let #charge args = order.request else {
+		// Refunded in full before its record was made (a purchase whose
+		// cycles could not be sent): there is no payment left to invoice.
+		if (order.total_cents > 0 and Orders.refundedCents(order) >= order.total_cents) {
 			Map.remove(records, Text.compare, orderId);
 			return;
 		};
+		let description = switch (order.request) {
+			case (#charge args) chargeDescription(order, args);
+			case (#page args) describedWithFee(order, args.description);
+		};
+		// A page's code: what it took off is a line of its own, so the record
+		// comes to what the payment took.
+		let subtotal = order.price_cents + order.fee_cents;
+		let discount : Nat = if (subtotal > order.total_cents) subtotal - order.total_cents else 0;
 		let ?customer = order.stripe.customer else return leaveRecord(orderId, "the order has no customer");
 		if (not claim(orderId)) return;
 		try {
 			label steps loop {
 				let ?r = Map.get(records, Text.compare, orderId) else return;
 				let request = switch (r.stage, r.invoice) {
-					case (#due, _) Stripe.createRecordInvoice(order, processor, customer, chargeDescription(order, args));
-					case (#created, ?invoice) Stripe.createRecordLine(order, processor, invoice, customer, chargeDescription(order, args));
+					case (#due, _) Stripe.createRecordInvoice(order, processor, customer, description);
+					case (#created, ?invoice) Stripe.createRecordLine(order, processor, invoice, customer, description);
 					case (#lined, ?invoice) Stripe.payRecordOutOfBand(order, invoice);
 					case ((#paid or #failed _), _) return;
 					case (_, null) return leaveRecord(orderId, "no invoice id");
 				};
-				switch (await* sendRounds(config, request)) {
+				var answer = await* sendRounds(config, request);
+				switch (answer, r.stage, r.invoice) {
+					case (#ok _, #created, ?invoice) if (discount > 0) {
+						answer := await* sendRounds(config, Stripe.createRecordDiscountLine(order, processor, invoice, customer, discount));
+					};
+					case _ {};
+				};
+				switch (answer) {
 					case (#ok json) {
 						let next = switch (r.stage) {
 							case (#due) {

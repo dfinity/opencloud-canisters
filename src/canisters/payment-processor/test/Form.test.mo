@@ -184,12 +184,16 @@ do {
 };
 
 // A processor that authorizes payments first: the card only authorized on
-// the page, its payment intent stamped and its card saved as any page's.
+// the page, its payment intent stamped and its card saved as any page's. No
+// invoice of Stripe's, which refuses one for a payment it does not take at
+// once: the processor makes it after the capture, as a record.
 do {
 	let req = Stripe.createSession(order, "dfinity", { args with authorize = true });
 	assert field(req.fields, "payment_intent_data[capture_method]") == ?"manual";
 	assert field(req.fields, "payment_intent_data[setup_future_usage]") == ?"off_session";
 	assert field(req.fields, "payment_intent_data[metadata][order_id]") == ?orderId;
+	assert field(req.fields, "invoice_creation[enabled]") == null;
+	assert field(req.fields, "invoice_creation[invoice_data][metadata][order_id]") == null;
 };
 
 // A page the code makes free: the line and the code as any page's, but no
@@ -268,8 +272,8 @@ do {
 };
 
 // Its invoice after it, as a record: a draft no one advances, stamped as a
-// record; its line at the price and the fee; paid out of band from the
-// draft. Three keys, each the order's own.
+// record; its line at the price and the fee, a page's discount on a line
+// below it; paid out of band from the draft. Each key the order's own.
 do {
 	let charge = { order with kind = #addFunds };
 	let invoice = Stripe.createRecordInvoice(charge, "dfinity", "cus_123", "funds");
@@ -282,11 +286,18 @@ do {
 	assert field(invoice.fields, "metadata[kind]") == ?"deposit";
 	assert field(invoice.fields, "metadata[order_id]") == ?orderId;
 	assert field(invoice.fields, "metadata[record]") == ?"true";
+	assert field(invoice.fields, "discounts") == ?"";
 	let line = Stripe.createRecordLine(charge, "dfinity", "in_1", "cus_123", "funds");
 	assert line.path == "/v1/invoiceitems";
 	assert line.idempotency_key == ?(orderId # ":record-line");
 	assert field(line.fields, "invoice") == ?"in_1";
 	assert field(line.fields, "amount") == ?"12345";
+	let discount = Stripe.createRecordDiscountLine(charge, "dfinity", "in_1", "cus_123", 2345);
+	assert discount.path == "/v1/invoiceitems";
+	assert discount.idempotency_key == ?(orderId # ":record-discount");
+	assert field(discount.fields, "invoice") == ?"in_1";
+	assert field(discount.fields, "amount") == ?"-2345";
+	assert field(discount.fields, "metadata[order_id]") == ?orderId;
 	let paid = Stripe.payRecordOutOfBand(charge, "in_1");
 	assert paid.path == "/v1/invoices/in_1/pay";
 	assert paid.idempotency_key == ?(orderId # ":record-paid");
