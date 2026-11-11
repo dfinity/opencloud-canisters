@@ -1,0 +1,240 @@
+/// The registry of the engine's canisters: per canister, the domains it is served from beyond `<canister-id>.icp.net`.
+
+import Array "mo:core/Array";
+import Iter "mo:core/Iter";
+import List "mo:core/List";
+import Map "mo:core/Map";
+import Nat "mo:core/Nat";
+import Option "mo:core/Option";
+import Principal "mo:core/Principal";
+import Text "mo:core/Text";
+
+import Types "./Types";
+
+module {
+
+	public type DomainSource = Types.DomainSource;
+
+	/// A record, so the app metadata can join it later.
+	public type Entry = {
+		domains : Map.Map<Text, DomainSource>;
+	};
+
+	public type Registry = Map.Map<Principal, Entry>;
+
+	/// Internet Identity's limit on alternative origins.
+	public let MAX_DOMAINS_PER_CANISTER : Nat = 10;
+
+	public let MAX_CANISTERS : Nat = 1_000;
+
+	let MAX_DOMAIN_LENGTH : Nat = 253;
+	let MAX_LABEL_LENGTH : Nat = 63;
+
+	public type Outcome<T> = { #ok : T; #err : Text };
+
+	public func empty() : Registry = Map.empty<Principal, Entry>();
+
+	// --- domains -------------------------------------------------------------
+
+	/// `domain` lowercased if it is a plain FQDN: no scheme, port, path, wildcard, trailing dot or IP address.
+	public func normalizeDomain(domain : Text) : Outcome<Text> {
+		let d = Text.toLower(domain);
+		if (d.size() == 0) return #err("domain must not be empty");
+		if (d.size() > MAX_DOMAIN_LENGTH) return #err("domain is longer than " # Nat.toText(MAX_DOMAIN_LENGTH) # " characters: " # domain);
+		let labels = Iter.toArray(Text.split(d, #char '.'));
+		if (labels.size() < 2) return #err("domain needs at least two labels, like example.com: " # domain);
+		for (label_ in labels.values()) {
+			switch (labelError(label_)) {
+				case (?message) return #err(message # ": " # domain);
+				case null ();
+			};
+		};
+		if (isAllDigits(labels[labels.size() - 1])) {
+			return #err("domain must be a name, not an IP address: " # domain);
+		};
+		#ok(d);
+	};
+
+	func labelError(label_ : Text) : ?Text {
+		let n = label_.size();
+		if (n == 0) return ?"domain has an empty label";
+		if (n > MAX_LABEL_LENGTH) return ?("a domain label is longer than " # Nat.toText(MAX_LABEL_LENGTH) # " characters");
+		if (Text.startsWith(label_, #char '-') or Text.endsWith(label_, #char '-')) {
+			return ?"a domain label must not start or end with -";
+		};
+		for (c in label_.chars()) {
+			if (not ((c >= 'a' and c <= 'z') or (c >= '0' and c <= '9') or c == '-')) {
+				return ?"a domain may hold only letters, digits, - and dots";
+			};
+		};
+		null;
+	};
+
+	func isAllDigits(t : Text) : Bool {
+		for (c in t.chars()) {
+			if (c < '0' or c > '9') return false;
+		};
+		true;
+	};
+
+	/// Whether the normalized `domain` is one of the engine's own domains or under one, whatever their case: the backend maps those.
+	public func isPlatformName(domain : Text, engineDomains : [Text]) : Bool {
+		for (raw in engineDomains.values()) {
+			let d = Text.toLower(raw);
+			if (domain == d or Text.endsWith(domain, #text("." # d))) return true;
+		};
+		false;
+	};
+
+	// --- reads ---------------------------------------------------------------
+
+	/// The canister holding `domain`, and as what.
+	public func holder(r : Registry, domain : Text) : ?(Principal, DomainSource) {
+		for ((id, entry) in Map.entries(r)) {
+			switch (Map.get(entry.domains, Text.compare, domain)) {
+				case (?source) return ?(id, source);
+				case null ();
+			};
+		};
+		null;
+	};
+
+	/// `canisterId`'s domains with their sources, sorted.
+	public func domainsOf(r : Registry, canisterId : Principal) : [(Text, DomainSource)] {
+		switch (Map.get(r, Principal.compare, canisterId)) {
+			case (?entry) Map.toArray(entry.domains);
+			case null [];
+		};
+	};
+
+	public func domainNamesOf(r : Registry, canisterId : Principal) : [Text] {
+		Array.map<(Text, DomainSource), Text>(domainsOf(r, canisterId), func((d, _)) = d);
+	};
+
+	public func contains(r : Registry, canisterId : Principal) : Bool = Map.containsKey(r, Principal.compare, canisterId);
+
+	public func ids(r : Registry) : [Principal] = Iter.toArray(Map.keys(r));
+
+	// --- writes --------------------------------------------------------------
+
+	/// Add a normalized tenant domain; `#ok(false)` if the canister already holds it.
+	public func addOwnerDomain(r : Registry, canisterId : Principal, domain : Text) : Outcome<Bool> {
+		switch (holder(r, domain)) {
+			case (?(id, _)) {
+				if (id == canisterId) return #ok(false);
+				return #err(domain # " already serves canister " # Principal.toText(id));
+			};
+			case null ();
+		};
+		let entry = switch (Map.get(r, Principal.compare, canisterId)) {
+			case (?e) e;
+			case null {
+				if (Map.size(r) >= MAX_CANISTERS) return #err("the engine holds domains for " # Nat.toText(MAX_CANISTERS) # " canisters already");
+				let e : Entry = { domains = Map.empty<Text, DomainSource>() };
+				Map.add(r, Principal.compare, canisterId, e);
+				e;
+			};
+		};
+		if (Map.size(entry.domains) >= MAX_DOMAINS_PER_CANISTER) {
+			return #err("a canister holds at most " # Nat.toText(MAX_DOMAINS_PER_CANISTER) # " domains");
+		};
+		Map.add(entry.domains, Text.compare, domain, #owner);
+		#ok(true);
+	};
+
+	/// Remove a tenant domain; a platform subdomain is refused.
+	public func removeOwnerDomain(r : Registry, canisterId : Principal, domain : Text) : Outcome<Bool> {
+		let ?entry = Map.get(r, Principal.compare, canisterId) else return #ok(false);
+		switch (Map.get(entry.domains, Text.compare, domain)) {
+			case null #ok(false);
+			case (?#platform) #err(domain # " is a platform subdomain; remove its mapping instead");
+			case (?#owner) {
+				Map.remove(entry.domains, Text.compare, domain);
+				#ok(true);
+			};
+		};
+	};
+
+	/// Replace every platform domain; checks before it writes, and returns the canisters whose domains changed.
+	public func setPlatformDomains(r : Registry, mappings : [(Principal, [Text])]) : Outcome<[Principal]> {
+		let wanted = Map.empty<Text, Principal>();
+		for ((id, domains) in mappings.values()) {
+			for (d in domains.values()) {
+				switch (Map.get(wanted, Text.compare, d)) {
+					case (?other) {
+						if (other != id) return #err(d # " is mapped to both " # Principal.toText(other) # " and " # Principal.toText(id));
+					};
+					case null Map.add(wanted, Text.compare, d, id);
+				};
+			};
+		};
+
+		// Each canister's count afterwards: its platform domains plus the owner domains none displaces.
+		let counts = Map.empty<Principal, Nat>();
+		for ((_, id) in Map.entries(wanted)) {
+			Map.add(counts, Principal.compare, id, Option.get(Map.get(counts, Principal.compare, id), 0) + 1);
+		};
+		for ((id, entry) in Map.entries(r)) {
+			for ((d, source) in Map.entries(entry.domains)) {
+				if (source == #owner and not Map.containsKey(wanted, Text.compare, d)) {
+					Map.add(counts, Principal.compare, id, Option.get(Map.get(counts, Principal.compare, id), 0) + 1);
+				};
+			};
+		};
+		var newEntries = 0;
+		for ((id, count) in Map.entries(counts)) {
+			if (count > MAX_DOMAINS_PER_CANISTER) {
+				return #err("canister " # Principal.toText(id) # " would hold more than " # Nat.toText(MAX_DOMAINS_PER_CANISTER) # " domains");
+			};
+			if (not Map.containsKey(r, Principal.compare, id)) newEntries += 1;
+		};
+		if (Map.size(r) + newEntries > MAX_CANISTERS) {
+			return #err("the engine would hold domains for more than " # Nat.toText(MAX_CANISTERS) # " canisters");
+		};
+
+		// A domain wanted on the same canister stays (an owner one just changes source); the rest go.
+		let changed = Map.empty<Principal, ()>();
+		let drops = List.empty<(Principal, Text)>();
+		for ((id, entry) in Map.entries(r)) {
+			for ((d, source) in Map.entries(entry.domains)) {
+				let keep = switch (source, Map.get(wanted, Text.compare, d)) {
+					case (_, ?target) target == id;
+					case (#platform, null) false;
+					case (#owner, null) true;
+				};
+				if (not keep) List.add(drops, (id, d));
+			};
+		};
+		for ((id, d) in List.values(drops)) {
+			switch (Map.get(r, Principal.compare, id)) {
+				case (?entry) {
+					Map.remove(entry.domains, Text.compare, d);
+					Map.add(changed, Principal.compare, id, ());
+				};
+				case null ();
+			};
+		};
+
+		for ((d, id) in Map.entries(wanted)) {
+			let entry = switch (Map.get(r, Principal.compare, id)) {
+				case (?e) e;
+				case null {
+					let e : Entry = { domains = Map.empty<Text, DomainSource>() };
+					Map.add(r, Principal.compare, id, e);
+					e;
+				};
+			};
+			switch (Map.get(entry.domains, Text.compare, d)) {
+				case (?#platform) ();
+				case (?#owner) Map.add(entry.domains, Text.compare, d, #platform);
+				case null {
+					Map.add(entry.domains, Text.compare, d, #platform);
+					Map.add(changed, Principal.compare, id, ());
+				};
+			};
+		};
+		#ok(Iter.toArray(Map.keys(changed)));
+	};
+
+	public func remove(r : Registry, canisterId : Principal) : Bool = Map.delete(r, Principal.compare, canisterId);
+};

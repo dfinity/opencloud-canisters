@@ -135,9 +135,9 @@ module {
 	/// Relayed calls in flight per canister, held from the controller check
 	/// until the management canister answers. Shared holds stack; an
 	/// exclusive one (`-1`) excludes every other. Released in a `finally`, so
-	/// a trap never wedges a canister. Serializes `proxy` calls only: a
-	/// controller change made straight on the management canister still
-	/// races a relayed call in flight.
+	/// a trap never wedges a canister. Serializes `proxy` calls and the
+	/// operator's own controller change for domain files: a controller change
+	/// made straight on the management canister still races them.
 	public class Locks() {
 
 		let held = Map.empty<Principal, Int>();

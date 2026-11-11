@@ -54,6 +54,18 @@
 // config poll (every 15 s): until then it gets 401 and the old key still
 // works, after it the old key gets 401 `key_revoked`.
 //
+// ## iig_create_engine_claim / iig_engine_claim_status
+//
+// The engine owner claims the engine's account for their own IIG sign-in
+// (IIG's "Engine claims - one-time claim links"). Both accept the callers
+// `iig_set_engine_account_key` accepts, but never make the caller the
+// account's operator. `iig_create_engine_claim` returns a one-time `code` and
+// `url`, IIG's claim page with the code after `#`, valid for 10 minutes; a new
+// code voids the previous one, and a claimed account gets none. Whoever signs
+// in on that page and confirms gets the account, never its key. An account is
+// claimed once; only IIG's operators reset a claim. `iig_engine_claim_status`
+// says whether and when the account was claimed, never by whom.
+//
 // ## Status codes
 //
 //   ok = true:
@@ -61,8 +73,10 @@
 //                            this call
 //     "already_registered"   the account already existed for this operator
 //     "key_updated"          the account's key is now `apiKey`
+//     "created"              (claim) a new claim code
+//     "unclaimed", "claimed" (claim status)
 //   ok = false (the operator retries registration on all of these; a key
-//   change is reported back to whoever asked for it):
+//   change or a claim call is reported back to whoever asked for it):
 //     "not_engine_operator"  the engine-canister does not name the caller
 //                            as the operator of `subnetId` (yet: the
 //                            engine-canister records the operator right
@@ -73,8 +87,11 @@
 //                            refilled one per 100 s); no lookup was made
 //     "invalid_owner"        `engineOwner` is the anonymous principal
 //     "invalid_key"          `apiKey` is in neither format above
-//     "not_registered"       (key change) there is no account for `subnetId`
-//     "account_closed"       (key change) IIG closed the account
+//     "not_registered"       (key change, claim) there is no account for
+//                            `subnetId`
+//     "account_closed"       (key change, claim code) IIG closed the account
+//     "already_claimed"      (claim code) the account is claimed; no code is
+//                            made
 //     "not_configured"       IIG has no engine-canister to ask
 //     "paused"               IIG paused engine registration
 //     "sealed"               IIG's key sealing (vetKD) is on
@@ -112,7 +129,40 @@ type SetEngineAccountKeyReply = record {
 	accountId : text;
 };
 
+type CreateEngineClaimArgs = record {
+	// The engine's subnet, which identifies its account.
+	subnetId : principal;
+};
+
+type CreateEngineClaimReply = record {
+	ok : bool;
+	status : text;
+	accountId : text;
+	// The one-time claim code; "" unless status is "created".
+	code : text;
+	// IIG's claim page with the code after `#`; "" unless created.
+	url : text;
+	// When the code stops working (ns since epoch); 0 unless created.
+	expiresAtNs : nat64;
+};
+
+type EngineClaimStatusArgs = record {
+	// The engine's subnet, which identifies its account.
+	subnetId : principal;
+};
+
+type EngineClaimStatusReply = record {
+	ok : bool;
+	// "unclaimed" or "claimed" when ok.
+	status : text;
+	accountId : text;
+	// When the account was claimed (ns since epoch); 0 unless claimed.
+	claimedAtNs : nat64;
+};
+
 service : {
 	iig_register_engine_account : (RegisterEngineAccountArgs) -> (RegisterEngineAccountReply);
 	iig_set_engine_account_key : (SetEngineAccountKeyArgs) -> (SetEngineAccountKeyReply);
+	iig_create_engine_claim : (CreateEngineClaimArgs) -> (CreateEngineClaimReply);
+	iig_engine_claim_status : (EngineClaimStatusArgs) -> (EngineClaimStatusReply);
 };

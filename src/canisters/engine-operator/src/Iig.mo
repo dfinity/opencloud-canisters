@@ -1,16 +1,17 @@
-/// engine-operator — registering the engine with IIG.
+/// engine-operator — the engine's IIG account.
 ///
 /// The operator registers its own engine with IIG (the Internet Intelligence
 /// Gateway) from a timer, and IIG checks the caller against the
-/// engine-canister's `getEngineOperatorBySubnet`. The contract is
-/// `../iig-engine-registration.did`, mirrored below. See the README, "IIG
-/// registration".
+/// engine-canister's `getEngineOperatorBySubnet`. It also asks IIG for the
+/// engine owner's claim link. The contract is `../iig-engine-registration.did`,
+/// mirrored below. See the README, "IIG registration" and "IIG claim".
 
 import Array "mo:core/Array";
 import Blob "mo:core/Blob";
 import Char "mo:core/Char";
 import Error "mo:core/Error";
 import Nat "mo:core/Nat";
+import Nat64 "mo:core/Nat64";
 import Nat8 "mo:core/Nat8";
 import Principal "mo:core/Principal";
 import Text "mo:core/Text";
@@ -43,9 +44,31 @@ module {
 		accountId : Text;
 	};
 
+	public type CreateEngineClaimArgs = { subnetId : Principal };
+
+	public type CreateEngineClaimReply = {
+		ok : Bool;
+		status : Text;
+		accountId : Text;
+		code : Text;
+		url : Text;
+		expiresAtNs : Nat64;
+	};
+
+	public type EngineClaimStatusArgs = { subnetId : Principal };
+
+	public type EngineClaimStatusReply = {
+		ok : Bool;
+		status : Text;
+		accountId : Text;
+		claimedAtNs : Nat64;
+	};
+
 	public type Iig = actor {
 		iig_register_engine_account : RegisterEngineAccountArgs -> async RegisterEngineAccountReply;
 		iig_set_engine_account_key : SetEngineAccountKeyArgs -> async SetEngineAccountKeyReply;
+		iig_create_engine_claim : CreateEngineClaimArgs -> async CreateEngineClaimReply;
+		iig_engine_claim_status : EngineClaimStatusArgs -> async EngineClaimStatusReply;
 	};
 
 	// --- API keys -------------------------------------------------------------
@@ -212,16 +235,22 @@ module {
 
 	// --- the calls ------------------------------------------------------------
 
-	public type Outcome = {
-		/// IIG accepted, with the account id and its status code.
-		#accepted : { accountId : Text; status : Text };
+	/// A call that got no yes from IIG.
+	public type Failure = {
 		/// IIG's refusal status, or the reject: nothing changed on IIG's side.
 		#refused : Text;
 		/// No answer in time: IIG may or may not have made the change.
 		#unknown : Text;
 	};
 
-	func failed(e : Error.Error) : Outcome {
+	public type Outcome = {
+		/// IIG accepted, with the account id and its status code.
+		#accepted : { accountId : Text; status : Text };
+		#refused : Text;
+		#unknown : Text;
+	};
+
+	func failed(e : Error.Error) : Failure {
 		switch (Error.code(e)) {
 			case (#system_unknown) #unknown("no answer from IIG in time: " # Error.message(e));
 			case _ #refused("call failed: " # Error.message(e));
@@ -253,6 +282,68 @@ module {
 		let iig : Iig = actor (Principal.toText(iigCanister));
 		try {
 			outcome(await (with timeout = CALL_TIMEOUT_SECONDS) iig.iig_set_engine_account_key(args));
+		} catch (e) {
+			failed(e);
+		};
+	};
+
+	// --- claims ---------------------------------------------------------------
+
+	/// IIG made no link, because the account is claimed.
+	public let STATUS_ALREADY_CLAIMED : Text = "already_claimed";
+
+	/// The link carries the one-time code, so it is never stored or logged.
+	public type ClaimLink = { url : Text; expiresAt : Int };
+
+	public type CreateClaimOutcome = {
+		#created : ClaimLink;
+		#refused : Text;
+		#unknown : Text;
+	};
+
+	/// `claimedAt` is null while the account is unclaimed.
+	public type ClaimStatusOutcome = {
+		#checked : { claimedAt : ?Int };
+		#refused : Text;
+		#unknown : Text;
+	};
+
+	/// IIG's last answer on the account's claim. Transient: IIG holds the
+	/// claim, so an upgrade only loses the copy.
+	public type ClaimCopy = {
+		iigCanister : Principal;
+		accountId : Text;
+		claimedAt : ?Int;
+		checkedAt : Int;
+		/// The operator's number for the call IIG answered (see `main.mo`).
+		call : Nat;
+	};
+
+	/// Never throws, like `register`. A new link replaces IIG's earlier one.
+	public func createClaim(iigCanister : Principal, subnetId : Principal) : async CreateClaimOutcome {
+		let iig : Iig = actor (Principal.toText(iigCanister));
+		try {
+			let reply = await (with timeout = CALL_TIMEOUT_SECONDS) iig.iig_create_engine_claim({
+				subnetId;
+			});
+			if (reply.ok) #created({ url = reply.url; expiresAt = Nat64.toNat(reply.expiresAtNs) }) else #refused(reply.status);
+		} catch (e) {
+			failed(e);
+		};
+	};
+
+	/// Never throws, like `register`.
+	public func claimStatus(iigCanister : Principal, subnetId : Principal) : async ClaimStatusOutcome {
+		let iig : Iig = actor (Principal.toText(iigCanister));
+		try {
+			let reply = await (with timeout = CALL_TIMEOUT_SECONDS) iig.iig_engine_claim_status({
+				subnetId;
+			});
+			switch (reply.ok, reply.status) {
+				case (true, "claimed") #checked({ claimedAt = ?Nat64.toNat(reply.claimedAtNs) });
+				case (true, "unclaimed") #checked({ claimedAt = null });
+				case (_, status) #refused(status);
+			};
 		} catch (e) {
 			failed(e);
 		};

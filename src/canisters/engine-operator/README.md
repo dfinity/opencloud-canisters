@@ -48,13 +48,94 @@ The operator has grown past the original skeleton. Today it hosts:
 10. **IIG registration** (`Iig.mo`) — the engine's IIG account and its API
     key, registered by the operator itself. See "IIG registration" below.
 11. **Inference** (`Inference.mo`) — `inference_request`, one endpoint for the
-    engine's canisters to call every OpenAI-style inference provider. See
-    "Inference" below.
+    engine's canisters to call the OpenAI-style inference provider that is on.
+    See "Inference" below.
 12. **Caffeine account** (`Caffeine.mo`) — the engine's Caffeine account: read
     it and keep the inference key. See "Caffeine account" below.
+13. **Console redirect** (`Http.mo`) — `/` opens the engine's console page,
+    or the engine list while the operator does not know its engine id.
+14. **Canister registry** (`CanisterRegistry.mo` / `DomainFiles.mo`) — per
+    canister, the domains it is served from, written into the canister as
+    `/.well-known/ic-domains` and `/.well-known/ii-alternative-origins`. See
+    "Canister registry and domain files" below.
 
 Everything else is future work: add methods to `main.mo` and mirror
 them in `engine-operator.did` as needs appear.
+
+## Canister registry and domain files
+
+The operator keeps a registry of the engine's canisters (`CanisterRegistry.mo`,
+stable since the `AddCanisterRegistry` migration): per canister, the domains it
+is served from beyond its default URL, each with a source.
+
+- `#platform` — a subdomain of the engine's platform domain
+  (`www.<engine>--<slug>.opencloud.me`). The backend owns these and sends the
+  whole set with `setPlatformDomains` (platform admin only); a tenant cannot
+  remove one.
+- `#owner` — a domain of the tenant's own (`app.example.com`), added and
+  removed with `addCanisterDomain` / `removeCanisterDomain` by the owner, an
+  admin or the platform admin. Refused for a name at or under the engine's own
+  domains, the operator itself, a protected canister and a canister the NNS
+  registry does not place on this subnet.
+
+A domain belongs to one canister on the engine, and a canister holds at most
+10 (Internet Identity's limit on alternative origins). Names are lowercased,
+plain FQDNs. An entry outlives its last domain (its files stay, empty) and goes
+with the canister. `getCanisterRegistry` (any member) lists every entry with
+its domains and how writing its files went.
+
+### What the operator writes
+
+Two files, with certified-assets' `upload_asset` (`DomainFiles.mo`), replacing
+whatever the app's bundle ships:
+
+- `/.well-known/ic-domains` (`text/plain`): the domains, sorted, one per line;
+  the HTTP gateway checks a domain against it.
+- `/.well-known/ii-alternative-origins` (`application/json`,
+  `Access-Control-Allow-Origin: *`): the domains as `https://` origins, then on
+  an all-in-one engine `https://<canister-id>.<base domain>` per base domain,
+  at most 10. Internet Identity reads it at the app's derivation origin,
+  `https://<canister-id>.icp.net` (on an all-in-one engine, one of the
+  base-domain origins).
+
+`upload_asset` (certified-assets 0.4.3+) is open to the canister's controllers
+and its `authorize` list, both checked with `ic0.is_controller`, which counts
+only the `controllers` list, not the operator's subnet-admin rights. So when
+the canister refuses it as unauthorized, the operator adds itself to the
+controllers (`canister_status`, then `update_settings` with the same list plus
+itself, holding the canister in `Proxy.Locks` so a relayed `update_settings`
+can't land in between; `#busy` while a `proxy` call holds it) and writes again.
+It stays one: a reinstall wipes the files and the `authorize` list but keeps
+the controllers. A canister that deploys by proposal (`governance()` names an
+approver) changes its controllers only by proposal, so there the operator stops
+at `#governed`.
+
+Nor does the operator write into a protected canister: it is reported
+`#governed`, and `protectCanisters` refuses a canister whose files are being
+written at that moment. A canister that no longer exists (a
+`destination_invalid` reject) is forgotten, entry and all.
+
+### When
+
+One pass drains a queue, one canister at a time in the order queued
+(`drainDomainFiles`); a canister queued again waits at the back. Queued: the
+canisters a change touched; a canister named by `refreshCanister` (any member;
+the console calls it after a deploy, which deletes the files unless its
+`_preserve` names them), which writes its files whatever the state hash says;
+and every entry once after each install and upgrade, then every 10 minutes.
+
+A pass asks `version()` until the canister has taken a write, and leaves one
+older than 0.4.3 `#unsupported` for an hour (`refreshCanister` asks again at
+once). If the files equal those last written and `state_hash()` equals what
+that write returned, nothing changed or deployed since and nothing is written;
+otherwise both files are written.
+
+Every call to the tenant's canister is bounded-wait (10 s) and every failure is
+recorded, never raised: a sync in progress is `#busy` (retried next pass), a
+by-proposal refusal `#governed`, a missing method or no code `#unsupported`,
+anything else `#failed` with the message. The bookkeeping is transient: an
+upgrade starts every canister over at `#pending`, and the first sweep writes
+each once.
 
 ## All-in-one node config
 
@@ -123,8 +204,10 @@ because unset" from "absent because not yours to see".
 `getHttpGatewayAcmeCredentials` is gated on `Nodes.isNode` alone — the ACME
 key never leaves this subnet. `getHttpGatewayConfig` additionally admits the
 recorded **engine-canister**, which proxies the base domains + DNS API key to
-the DNS load balancer (the LB knows an engine only by its subnet id). That
-principal is recorded via `InitArgs.engine_canister` on install, or
+the DNS load balancer (the LB knows an engine only by its subnet id). It may
+also call `enrollDeveloperFromRegistry`, which grants nothing above developer.
+That principal is recorded via
+`InitArgs.engine_canister` on install, or
 `setEngineCanister` — platform admin only, deliberately not the engine owner,
 who could otherwise point it at a principal of their choosing and hand over
 their own key.
@@ -219,8 +302,9 @@ member:
   controllers, so it holds its canister alone; a call that finds a canister
   held gets `CallFailed` and retries. Without that, two calls in flight could
   both pass the check, and a controller removed by one could still act through
-  the other. Only `proxy` calls are serialized: a controller change made
-  straight on the management canister still races a relayed call in flight.
+  the other. Only `proxy` calls and the domain-files controller change are
+  serialized: a controller change made straight on the management canister
+  still races a relayed call in flight.
 - The operator itself and protected canisters are always refused.
 - `cycles` is ignored: a Free-schedule engine charges nothing.
 
@@ -480,25 +564,55 @@ Every engine gets an account on IIG (the Internet Intelligence Gateway)
   key (`api_key_hint`), the account once registered, and the attempts, last
   error and next attempt.
 
+## IIG claim
+
+The engine owner claims the engine's IIG account for their own IIG sign-in,
+which then sees the account's credit and usage but never its key. IIG never
+says who claimed it, and only IIG's operators reset a claim.
+
+- **`createIigClaim`** — the engine owner only, since whoever opens the link
+  gets the account. Returns the `url` from `iig_create_engine_claim` (IIG's
+  claim page, the one-time code after `#`) and `expires_at`, 10 minutes on. The
+  operator neither stores nor logs the link. A new link replaces the earlier
+  one, so a retry is safe; a claimed account is `#err(#BadRequest)`.
+- **`getIigClaim`** — any engine member, a query: the operator's copy of IIG's
+  last answer (`claimed`, `claimed_at`, `checked_at`). Transient, so it is
+  empty after an install or upgrade, and for any account but the current one.
+- **`refreshIigClaim`** — any engine member: asks IIG
+  (`iig_engine_claim_status`) and updates the copy, as `createIigClaim` does.
+- Without an IIG account both calls are `#err(#BadRequest)`; a failed call to
+  IIG is `#err(#Internal)`. An answer that lands after the engine's
+  registration changed (repointed, or registered again after a lost key change)
+  is about the old account, so it is dropped as `#err(#BadRequest)`, without a
+  link or a copy.
+- Claim calls can overlap (a double click, a member refreshing meanwhile).
+  IIG gets them in the order the operator sends them, so only the last
+  `createIigClaim` returns its link (an earlier one is `#err(#BadRequest)`),
+  and an answer never replaces the copy of a later call's.
+
 ## Inference
 
 `inference_request` (`Inference.mo`) lets the engine's canisters call AI models
-through any **inference provider**. Every provider speaks the OpenAI wire
-format, so a canister switches provider by changing the provider id and the
-model.
+through an **inference provider**. Every provider speaks the OpenAI wire
+format, and the engine has one provider on at a time, so a canister calls the
+operator without naming a provider or a model and the engine owner decides
+which provider answers.
 
-- **Providers** — an id that canisters pass (`iig`; 1 to 32 lowercase letters,
-  digits and `-`), a name that people read (`IIG`; 1 to 64 characters) and an
-  OpenAI base URL with the API version (`https://host[:port][/path]`, e.g.
-  `https://host/v1`). The platform admin sets them as a whole:
-  `InitArgs.inference_providers` (re-applied on every install and upgrade) or
-  `setInferenceProviders`. A malformed entry fails the install, or is a
-  `#BadRequest`. `listInferenceProviders` (public) shows each with `enabled`
-  and `ready`.
-- **On and off** — `iig` starts on, since it bills the engine's own account;
-  every other provider starts off. `setInferenceProviderEnabled`
-  (`ManageInference`) turns one on or off, and a provider listed again keeps
-  its switch. Off stops calls at once, which is why canisters never get a key.
+- **Providers** — an id (`iig`; 1 to 32 lowercase letters, digits and `-`), a
+  name that people read (`IIG`; 1 to 64 characters), an OpenAI base URL with
+  the API version (`https://host[:port][/path]`, e.g. `https://host/v1`) and a
+  default model, as the provider names it (`class/default`, `router`; 1 to 64
+  characters). The default model is optional: without one, a request that
+  names no model goes as it is. The platform admin sets the providers as a
+  whole: `InitArgs.inference_providers` (re-applied on every install and
+  upgrade) or `setInferenceProviders`. A malformed entry fails the install, or
+  is a `#BadRequest`. `listInferenceProviders` (public) shows each with
+  `enabled` and `ready`.
+- **One on at a time** — `setInferenceProviderEnabled` (`ManageInference`)
+  turns a provider on, which turns every other provider off, or off, which
+  leaves none on. Every provider starts off: the owner picks the one the
+  engine uses, from the console. A provider listed again keeps its switch. Off
+  stops calls at once, which is why canisters never get a key.
 - **Keys** — each provider's own: `iig`'s is the engine's IIG account key, once
   IIG has accepted it (`providerInferenceKey` in `main.mo`). Every other provider's is
   the inference key that the platform admin stores with `setInferenceProviderKeys`.
@@ -520,14 +634,26 @@ model.
 - **The call** — only canisters on this engine: the caller must be a canister,
   and the NNS registry's routing table (`get_subnet_for_canister`) must place
   it on the operator's subnet; a yes is cached for 1 h (`EngineCallers.mo`).
-  The canister names the provider and a `path` (`/chat/completions`), which
-  must start with `/`. The operator sends it under the base URL with
-  `Authorization: Bearer <key>`, replacing any the caller sent, and for `iig`
-  with `x-iig-tags: canister=<caller>` for IIG's usage rows. `method` defaults
+  The canister names a `path` (`/chat/completions`), which must start with
+  `/`, and may name the provider; left out, the provider is the one that is
+  on. The operator sends it under the base URL with
+  `Authorization: Bearer <key>`, replacing any the caller sent, without the
+  caller's `Content-Length`, since the body may change. It also sets the
+  calling canister as the provider's usage tag, replacing any the caller
+  sent: `x-iig-tags: canister=<caller>` for `iig`, and
+  `x-caffeine-tags: canister=<caller>` for `caffeine`. `method` defaults
   to POST with a body and GET without. The provider's answer comes back as it
-  is, any status included. An unknown provider is `#NotFound`; one off or
+  is, any status included, with the id of the provider that answered
+  (`provider`). An unknown provider is `#NotFound`; one off, none on, one
   without a key, or a bad path, `#BadRequest`; a caller elsewhere
   `#Unauthorized`; a failed outcall `#Internal`.
+- **The model** — a JSON body with no `model` gets the provider's default
+  model as its first field (`Inference.withModel`, `Json.insertField`), so a
+  canister that leaves the model out works with whichever provider is on. A
+  body with a `model`, at the top level and of any type, goes as it is; so does
+  a body with a top-level key written with an escape, which could be `model`,
+  and a body that is not a JSON object or not UTF-8. The operator parses
+  nothing else: it finds the top-level keys and the first `{`.
 - **Non-replicated** — one node makes the outcall, so the provider runs and
   bills the request once; replicas could not agree on an LLM answer anyway.
   Engine subnets charge no cycles, so it carries none.
@@ -669,7 +795,12 @@ enhanced-migration chain in `src/migrations/` (built with
   "Inference") → `20261103_000100_AddInferenceProviderKeys` (adds
   `inferenceProviderKeys`, see "Inference") →
   `20261104_000000_AddCaffeineAccountApi` (adds `caffeineAccountApi`, see
-  "Caffeine account").
+  "Caffeine account") → `20261105_000000_InferenceDefaultModel` (gives each
+  stored provider its `defaultModel` and leaves at most one provider on, see
+  "Inference") → `20261110_000000_AddCanisterRegistry` (adds
+  `canisterRegistry`, see "Canister registry and domain files"; its type is
+  spelled out in the migration so a later change to the entry arrives as a
+  migration of its own).
 - The migration chain only mints/evolves stable fields. Governance's
   heap⇄stored conversion additionally uses a `system func preupgrade`
   (serialize heap → stored) plus an actor-body rebuild (stored → heap);
@@ -705,8 +836,7 @@ gate (`./local-env/manage.sh tool lint`):
 
 ## Upgrading the deployed fleet
 
-There is one operator per live engine, so the fleet is upgraded manually via
-the ignored tests in
-[`src/backend/tests/upgrade_engine_operators.rs`](../../backend/tests/upgrade_engine_operators.rs).
-See the step-by-step runbook in
-[`docs/ai/backend/canister-deploy.md`](../../../docs/ai/backend/canister-deploy.md#upgrading-the-engine-operator-fleet-current-manual-flow).
+There is one operator per live engine. The engine canister's roll-out
+upgrades them to the wasm it holds, which each release's deploy uploads, on
+dev and on mainnet. See
+[`docs/ai/backend/canister-deploy.md`](../../../docs/ai/backend/canister-deploy.md#upgrading-the-engine-operator-fleet).

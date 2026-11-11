@@ -10,9 +10,12 @@ import Error "mo:core/Error";
 import Int "mo:core/Int";
 import InternetComputer "mo:core/InternetComputer";
 import List "mo:core/List";
+import Map "mo:core/Map";
 import Option "mo:core/Option";
 import Principal "mo:core/Principal";
+import Queue "mo:core/Queue";
 import Runtime "mo:core/Runtime";
+import Set "mo:core/Set";
 import Text "mo:core/Text";
 import Time "mo:core/Time";
 import Timer "mo:core/Timer";
@@ -27,7 +30,9 @@ import Acme "./Acme";
 import ApiDoc "./ApiDoc";
 import Actions "./Actions";
 import Caffeine "./Caffeine";
+import CanisterRegistry "./CanisterRegistry";
 import DnsApi "./DnsApi";
+import DomainFiles "./DomainFiles";
 import Domains "./Domains";
 import EngineCallers "./EngineCallers";
 import EngineCanister "./EngineCanister";
@@ -88,6 +93,9 @@ shared actor class EngineOperator(
 	// via `http_request` (see `Http.mo`).
 	let domains : Domains.Domains;
 
+	// Per canister, its domains; from the `AddCanisterRegistry` migration.
+	let canisterRegistry : CanisterRegistry.Registry;
+
 	// Protected canisters — the set of canister ids whose sole controller
 	// is this operator (see `Protected.mo`). Minted empty by the
 	// `AddProtectedCanisters` migration; a plain `Set<Principal>` carried
@@ -106,11 +114,10 @@ shared actor class EngineOperator(
 	var acmeAccount : ?Acme.Account;
 
 	// The engine-canister (engine management canister), from the
-	// `AddEngineCanister` migration. NOT an ACL member: trusted for exactly
-	// one read — `getHttpGatewayConfig` — so it can serve the base domains
-	// and DNS API key to the DNS load balancer, which knows an engine only by
-	// its subnet id. Seeded from `InitArgs` on install; `setEngineCanister`
-	// backfills operators installed before this field existed.
+	// `AddEngineCanister` migration. NOT an ACL member: trusted only where
+	// `isEngineCanister` is checked. Seeded from `InitArgs` on install;
+	// `setEngineCanister` backfills operators installed before this field
+	// existed.
 	var engineCanister : ?Principal;
 
 	// The engine this operator serves, as the engine canister names it, from
@@ -151,8 +158,19 @@ shared actor class EngineOperator(
 	transient var caffeineKeyNextAttemptAt : Int = 0;
 	// Canisters verified to be on this engine (see `EngineCallers.mo`).
 	transient let engineCallers : EngineCallers.Cache = EngineCallers.emptyCache();
+	// Domain-file writes: per canister how it went, the queue, the one pass draining it and the canister it writes (see `DomainFiles.mo`).
+	transient let domainFileSyncs = Map.empty<Principal, DomainFiles.Sync>();
+	transient let domainFileQueue = Queue.empty<Principal>();
+	transient let domainFileQueued = Set.empty<Principal>();
+	transient var domainFileDraining : Bool = false;
+	transient var domainFileWriting : ?Principal = null;
 	transient let iigProgress : Iig.State = Iig.initState();
 	transient var iigTimer : ?Timer.TimerId = null;
+	transient var iigClaim : ?Iig.ClaimCopy = null;
+	// Claim calls are numbered as sent, the order IIG gets them in.
+	transient var iigClaimCalls : Nat = 0;
+	// The last `createIigClaim`'s call: its link replaces the earlier ones.
+	transient var iigLinkCall : Nat = 0;
 
 	// HTTP asset-certification tree. Transient — a pure derivation of
 	// `domains` (and `selfId`, `baseDomains`), so persisting it would waste stable
@@ -235,11 +253,13 @@ shared actor class EngineOperator(
 	/// for those engines only.
 	func allInOne() : Bool = domainsApi.list(baseDomains).size() > 0;
 
-	// (Re)publish the certified `/.well-known/` asset hashes (see
-	// `Http.mo`) on every install AND upgrade — certified data is not preserved across upgrades, so the
-	// tree's root hash must be re-set here or the first post-upgrade
-	// `http_request` would serve an unverifiable response.
-	http.setCertifiedDomainData(ct, domainsApi.list(domains), selfId, allInOne());
+	/// Re-certify what `http_request` serves (see `Http.mo`). Call after any
+	/// change to its inputs: the domains, base domains or engine id.
+	func certifyHttp() = http.setCertifiedDomainData(ct, domainsApi.list(domains), selfId, allInOne(), engineId);
+
+	// On every install AND upgrade: certified data does not survive an
+	// upgrade, so the first `http_request` after one would be unverifiable.
+	certifyHttp();
 
 	/// Serialize the heap governance store into the frozen stored fields
 	/// before an upgrade. Total and trap-free (plain data restructuring, no
@@ -357,6 +377,25 @@ shared actor class EngineOperator(
 			case (?target) afterRosterChange<system>(manageToResult(acl.removeMember(members, caller, target)));
 			case null #err(#BadRequest("principal_id is required"));
 		};
+	};
+
+	/// Enroll `principal_id` as an `#EngineDeveloper` on the engine owner's
+	/// authority, relayed by the engine-canister's `enrollEngineDeveloper` (see
+	/// there for why). The relay is bounded: only the recorded engine-canister
+	/// may call, it grants nothing above `#EngineDeveloper`, and the relayed
+	/// `owner` must be this engine's owner. Idempotent: any existing role
+	/// already carries `CreateCanister`.
+	public shared ({ caller }) func enrollDeveloperFromRegistry(args : Types.EnrollMemberArgs) : async Types.Result<()> {
+		if (not isEngineCanister(caller)) return #err(#Unauthorized);
+		let ?target = args.principal_id else return #err(#BadRequest("principal_id is required"));
+		// Also refused by the registry: it would give every unsigned caller `CreateCanister`.
+		if (Principal.isAnonymous(target)) return #err(#BadRequest("principal_id must not be anonymous"));
+		let ?owner = args.owner else return #err(#BadRequest("owner is required"));
+		// Refuses a relay mis-routed to an engine with another owner. One routed to
+		// another engine of the same owner grants what that owner could grant anyway.
+		if (acl.roleOf(members, owner) != ?#EngineOwner) return #err(#BadRequest("owner mismatch"));
+		if (Option.isSome(acl.roleOf(members, target))) return #ok(());
+		afterRosterChange<system>(manageToResult(acl.addMember(members, owner, target, #EngineDeveloper)));
 	};
 
 	public query func getEngineOwner() : async Types.GetEngineOwnerResult {
@@ -568,7 +607,7 @@ shared actor class EngineOperator(
 			case (?domain) {
 				if (domain == "") return #err(#BadRequest("domain must not be empty"));
 				ignore domainsApi.add(domains, domain);
-				http.setCertifiedDomainData(ct, domainsApi.list(domains), selfId, allInOne());
+				certifyHttp();
 				#ok(());
 			};
 			case null #err(#BadRequest("domain is required"));
@@ -584,7 +623,7 @@ shared actor class EngineOperator(
 			case (?domain) {
 				if (domain == "") return #err(#BadRequest("domain must not be empty"));
 				ignore domainsApi.remove(domains, domain);
-				http.setCertifiedDomainData(ct, domainsApi.list(domains), selfId, allInOne());
+				certifyHttp();
 				#ok(());
 			};
 			case null #err(#BadRequest("domain is required"));
@@ -594,6 +633,187 @@ shared actor class EngineOperator(
 	/// The engine's claimed custom domains.
 	public query func listDomains() : async Types.ListDomainsResult {
 		{ domains = ?domainsApi.list(domains) };
+	};
+
+	// --- canister registry ----------------------------------------------
+
+	/// Every canister the registry holds, with its domains and how writing its files went. Any member.
+	public shared query ({ caller }) func getCanisterRegistry() : async Types.Result<Types.GetCanisterRegistryResult> {
+		if (not acl.isMember(members, caller)) return #err(#Unauthorized);
+		let records = Array.map<Principal, Types.CanisterRecord>(
+			CanisterRegistry.ids(canisterRegistry),
+			func(id) = canisterRecord(id)
+		);
+		#ok({ canisters = ?records });
+	};
+
+	func canisterRecord(id : Principal) : Types.CanisterRecord {
+		let domainsView = Array.map<(Text, CanisterRegistry.DomainSource), Types.CanisterDomain>(
+			CanisterRegistry.domainsOf(canisterRegistry, id),
+			func((d, source)) = { domain = ?d; source = ?source }
+		);
+		let s = Option.get(Map.get(domainFileSyncs, Principal.compare, id), DomainFiles.initSync());
+		{
+			canister_id = ?id;
+			domains = ?domainsView;
+			domain_files = ?{ status = ?s.status; written_at = s.writtenAt; checked_at = s.checkedAt };
+		};
+	};
+
+	/// As the backend's `ManageCustomDomains`: owner, admins, platform admin.
+	func canManageCanisterDomains(caller : Principal) : Bool {
+		switch (acl.roleOf(members, caller)) {
+			case (?#PlatformAdmin or ?#EngineOwner or ?#EngineAdmin) true;
+			case _ false;
+		};
+	};
+
+	func protectedRefusal() : Types.Result<()> = #err(#BadRequest("a protected canister changes only through proposals"));
+
+	/// Why `caller` may not add `domain` to `canisterId` as things stand.
+	func ownerDomainRefusal(caller : Principal, canisterId : Principal, domain : Text) : ?Types.Result<()> {
+		if (not canManageCanisterDomains(caller)) return ?#err(#Unauthorized);
+		if (protectedApi.contains(protectedCanisters, canisterId)) return ?protectedRefusal();
+		if (CanisterRegistry.isPlatformName(domain, domainsApi.list(domains))) {
+			return ?#err(#BadRequest(domain # " is the platform's to assign; map a subdomain to the canister instead"));
+		};
+		null;
+	};
+
+	/// Serve the canister at a domain of the tenant's own. Idempotent.
+	public shared ({ caller }) func addCanisterDomain(args : Types.CanisterDomainArgs) : async Types.Result<()> {
+		if (not canManageCanisterDomains(caller)) return #err(#Unauthorized);
+		let ?canisterId = args.canister_id else return #err(#BadRequest("canister_id is required"));
+		let ?raw = args.domain else return #err(#BadRequest("domain is required"));
+		let domain = switch (CanisterRegistry.normalizeDomain(raw)) {
+			case (#ok(d)) d;
+			case (#err(message)) return #err(#BadRequest(message));
+		};
+		if (canisterId == selfId) return #err(#BadRequest("the operator is not an app canister"));
+		switch (ownerDomainRefusal(caller, canisterId, domain)) {
+			case (?refusal) return refusal;
+			case null ();
+		};
+		switch (await EngineCallers.verify(engineCallers, canisterId, Prim.canisterSubnet())) {
+			case (#sameEngine) ();
+			case (#other) return #err(#BadRequest(Principal.toText(canisterId) # " is not a canister on this engine"));
+			case (#unknown(message)) return #err(#Internal("could not check the canister: " # message));
+		};
+		// Again: the role, the protection or the engine's domains may have changed during the await.
+		switch (ownerDomainRefusal(caller, canisterId, domain)) {
+			case (?refusal) return refusal;
+			case null ();
+		};
+		switch (CanisterRegistry.addOwnerDomain(canisterRegistry, canisterId, domain)) {
+			case (#ok(changed)) {
+				if (changed) queueDomainFiles<system>([canisterId]);
+				#ok(());
+			};
+			case (#err(message)) #err(#BadRequest(message));
+		};
+	};
+
+	/// Stop serving the canister at a tenant domain; a platform subdomain is refused. Idempotent.
+	public shared ({ caller }) func removeCanisterDomain(args : Types.CanisterDomainArgs) : async Types.Result<()> {
+		if (not canManageCanisterDomains(caller)) return #err(#Unauthorized);
+		let ?canisterId = args.canister_id else return #err(#BadRequest("canister_id is required"));
+		let ?raw = args.domain else return #err(#BadRequest("domain is required"));
+		// The files of a protected canister stay as they are, so its registry must too.
+		if (protectedApi.contains(protectedCanisters, canisterId)) return protectedRefusal();
+		switch (CanisterRegistry.removeOwnerDomain(canisterRegistry, canisterId, Text.toLower(raw))) {
+			case (#ok(changed)) {
+				if (changed) queueDomainFiles<system>([canisterId]);
+				#ok(());
+			};
+			case (#err(message)) #err(#BadRequest(message));
+		};
+	};
+
+	/// Replace every platform subdomain on the engine. Platform admin (the backend) only.
+	public shared ({ caller }) func setPlatformDomains(args : Types.SetPlatformDomainsArgs) : async Types.Result<()> {
+		if (not acl.isPlatformAdmin(members, caller)) return #err(#Unauthorized);
+		let ?mappings = args.mappings else return #err(#BadRequest("mappings is required"));
+		let normalized = List.empty<(Principal, [Text])>();
+		for (m in mappings.values()) {
+			let names = List.empty<Text>();
+			for (raw in m.domains.values()) {
+				switch (CanisterRegistry.normalizeDomain(raw)) {
+					case (#ok(d)) List.add(names, d);
+					case (#err(message)) return #err(#BadRequest(message));
+				};
+			};
+			List.add(normalized, (m.canister_id, List.toArray(names)));
+		};
+		switch (CanisterRegistry.setPlatformDomains(canisterRegistry, List.toArray(normalized))) {
+			case (#ok(changed)) {
+				queueDomainFiles<system>(changed);
+				#ok(());
+			};
+			case (#err(message)) #err(#BadRequest(message));
+		};
+	};
+
+	/// Write the canister's files now, as after a deploy. Any member; `NotFound` if the registry lacks it.
+	public shared ({ caller }) func refreshCanister(args : Types.RefreshCanisterArgs) : async Types.Result<()> {
+		if (not acl.isMember(members, caller)) return #err(#Unauthorized);
+		let ?canisterId = args.canister_id else return #err(#BadRequest("canister_id is required"));
+		if (not CanisterRegistry.contains(canisterRegistry, canisterId)) return #err(#NotFound);
+		// A fresh record writes whatever the state hash says (a reinstall between the two uploads can leave a file missing
+		// behind an unchanged hash), and a write in flight records into the old one, so it cannot undo the refresh.
+		Map.add(domainFileSyncs, Principal.compare, canisterId, DomainFiles.initSync());
+		queueDomainFiles<system>([canisterId]);
+		#ok(());
+	};
+
+	func domainFileSync(id : Principal) : DomainFiles.Sync {
+		switch (Map.get(domainFileSyncs, Principal.compare, id)) {
+			case (?s) s;
+			case null {
+				let s = DomainFiles.initSync();
+				Map.add(domainFileSyncs, Principal.compare, id, s);
+				s;
+			};
+		};
+	};
+
+	func queueDomainFiles<system>(ids : [Principal]) {
+		for (id in ids.values()) {
+			if (Set.insert(domainFileQueued, Principal.compare, id)) Queue.pushBack(domainFileQueue, id);
+		};
+		if (Queue.isEmpty(domainFileQueue) or domainFileDraining) return;
+		domainFileDraining := true;
+		ignore Timer.setTimer<system>(
+			#nanoseconds(0),
+			func() : async () {
+				// `finally` runs on a trap after an await too, so a pass that traps never blocks the next.
+				try { await* drainDomainFiles() } finally {
+					domainFileDraining := false;
+					domainFileWriting := null;
+				};
+			}
+		);
+	};
+
+	/// One canister at a time, in the order queued, until the queue is empty: a canister queued again waits at the back.
+	func drainDomainFiles() : async* () {
+		label drain loop {
+			let ?id = Queue.popFront(domainFileQueue) else return;
+			Set.remove(domainFileQueued, Principal.compare, id);
+			if (not CanisterRegistry.contains(canisterRegistry, id)) continue drain;
+			let s = domainFileSync(id);
+			if (protectedApi.contains(protectedCanisters, id)) {
+				s.status := #governed;
+				s.checkedAt := ?Time.now();
+				continue drain;
+			};
+			domainFileWriting := ?id;
+			let outcome = await* DomainFiles.sync(id, selfId, proxyLocks, s, CanisterRegistry.domainNamesOf(canisterRegistry, id), domainsApi.list(baseDomains));
+			domainFileWriting := null;
+			if (outcome == #gone) {
+				ignore CanisterRegistry.remove(canisterRegistry, id);
+				Map.remove(domainFileSyncs, Principal.compare, id);
+			};
+		};
 	};
 
 	// --- all-in-one node config ------------------------------------------
@@ -626,7 +846,7 @@ shared actor class EngineOperator(
 				if (domain == "") return #err(#BadRequest("domain must not be empty"));
 				ignore domainsApi.add(baseDomains, domain);
 				// The manifest's app URLs depend on `allInOne()`.
-				http.setCertifiedDomainData(ct, domainsApi.list(domains), selfId, allInOne());
+				certifyHttp();
 				#ok(());
 			};
 			case null #err(#BadRequest("domain is required"));
@@ -642,7 +862,7 @@ shared actor class EngineOperator(
 			case (?domain) {
 				if (domain == "") return #err(#BadRequest("domain must not be empty"));
 				ignore domainsApi.remove(baseDomains, domain);
-				http.setCertifiedDomainData(ct, domainsApi.list(domains), selfId, allInOne());
+				certifyHttp();
 				#ok(());
 			};
 			case null #err(#BadRequest("domain is required"));
@@ -782,10 +1002,10 @@ shared actor class EngineOperator(
 	};
 
 	/// Whether `caller` is the recorded engine-canister — the one non-ACL,
-	/// non-node principal trusted to read `getHttpGatewayConfig`, so it can
-	/// proxy the base domains + DNS API key to the DNS load balancer.
-	/// `false` until `engineCanister` is recorded, so the trust edge is
-	/// closed by default.
+	/// non-node principal trusted to read `getHttpGatewayConfig` (to proxy the
+	/// base domains + DNS API key to the DNS load balancer) and to relay
+	/// `enrollDeveloperFromRegistry`. `false` until `engineCanister` is
+	/// recorded, so the trust edge is closed by default.
 	func isEngineCanister(caller : Principal) : Bool {
 		switch (engineCanister) {
 			case null false;
@@ -898,7 +1118,11 @@ shared actor class EngineOperator(
 		try {
 			let answer = await (with timeout = EngineCanister.CALL_TIMEOUT_SECONDS) EngineCanister.at(canisterId).getEngineBySubnet(subnetId);
 			switch (EngineCanister.engineIdOf(answer, subnetId, selfId)) {
-				case (#ok(id)) { engineId := ?id; #ok(id) };
+				case (#ok(id)) {
+					engineId := ?id;
+					certifyHttp(); // `/` now links to the engine's page
+					#ok(id);
+				};
 				case (#err(reason)) #err(reason);
 			};
 		} catch (e) {
@@ -1121,6 +1345,100 @@ shared actor class EngineOperator(
 		};
 	};
 
+	// --- IIG claim ------------------------------------------------------------
+	//
+	// The operator keeps IIG's last answer (`iigClaim`), so members read the
+	// claim with a query. An answer that lands after the engine left the
+	// account it asked about is dropped (`iigRegistrationChangedError`), and
+	// so is one that lands after a later call's (`recordIigClaim`).
+
+	/// The engine owner only: whoever opens the link gets the account.
+	public shared ({ caller }) func createIigClaim() : async Types.Result<Types.CreateIigClaimResult> {
+		if (acl.principalWithRole(members, #EngineOwner) != ?caller) return #err(#Unauthorized);
+		let ?(iigId, accountId) = iigAccount() else return #err(noIigAccountError());
+		let call = nextIigClaimCall();
+		iigLinkCall := call;
+		let outcome = await Iig.createClaim(iigId, Prim.canisterSubnet());
+		if (iigAccount() != ?(iigId, accountId)) return #err(iigRegistrationChangedError());
+		switch (outcome) {
+			case (#created(link)) {
+				if (iigLinkCall != call) return #err(#BadRequest("a newer claim link replaced this one"));
+				recordIigClaim({
+					iigCanister = iigId;
+					accountId;
+					claimedAt = null;
+					checkedAt = Time.now();
+					call;
+				});
+				#ok({ url = ?link.url; expires_at = ?link.expiresAt });
+			};
+			case (#refused(status)) {
+				if (status != Iig.STATUS_ALREADY_CLAIMED) {
+					return #err(#Internal("IIG did not create a claim link: " # status));
+				};
+				// The copy may still say unclaimed.
+				ignore await* checkIigClaim(iigId, accountId);
+				#err(#BadRequest("the engine's IIG account is already claimed"));
+			};
+			case (#unknown(reason)) #err(#Internal(reason # "; try again, a new link replaces it"));
+		};
+	};
+
+	/// Any engine member. All null until the operator has asked IIG about the
+	/// current account since its last install or upgrade.
+	public shared query ({ caller }) func getIigClaim() : async Types.Result<Types.GetIigClaimResult> {
+		if (not acl.isMember(members, caller)) return #err(#Unauthorized);
+		#ok(iigClaimView());
+	};
+
+	/// Any engine member: asks IIG now.
+	public shared ({ caller }) func refreshIigClaim() : async Types.Result<Types.GetIigClaimResult> {
+		if (not acl.isMember(members, caller)) return #err(#Unauthorized);
+		let ?(iigId, accountId) = iigAccount() else return #err(noIigAccountError());
+		await* checkIigClaim(iigId, accountId);
+	};
+
+	/// The IIG canister and account the engine is registered with now.
+	func iigAccount() : ?(Principal, Text) {
+		let ?r = iigRegistration else return null;
+		if (Iig.isRegisteredWith(iigRegistration, iigCanister)) ?(r.iigCanister, r.accountId) else null;
+	};
+
+	func noIigAccountError() : Types.Error = #BadRequest("the engine has no IIG account yet");
+
+	func iigRegistrationChangedError() : Types.Error = #BadRequest("the engine's IIG registration changed while IIG answered; retry shortly");
+
+	func checkIigClaim(iigId : Principal, accountId : Text) : async* Types.Result<Types.GetIigClaimResult> {
+		let call = nextIigClaimCall();
+		let outcome = await Iig.claimStatus(iigId, Prim.canisterSubnet());
+		if (iigAccount() != ?(iigId, accountId)) return #err(iigRegistrationChangedError());
+		switch (outcome) {
+			case (#checked({ claimedAt })) {
+				recordIigClaim({ iigCanister = iigId; accountId; claimedAt; checkedAt = Time.now(); call });
+				#ok(iigClaimView());
+			};
+			case (#refused(reason) or #unknown(reason)) #err(#Internal("IIG did not say whether the account is claimed: " # reason));
+		};
+	};
+
+	func nextIigClaimCall() : Nat {
+		iigClaimCalls += 1;
+		iigClaimCalls;
+	};
+
+	/// An answer to an earlier call than the kept one's is older news.
+	func recordIigClaim(copy : Iig.ClaimCopy) {
+		let ?kept = iigClaim else { iigClaim := ?copy; return };
+		if (kept.call < copy.call) iigClaim := ?copy;
+	};
+
+	func iigClaimView() : Types.GetIigClaimResult {
+		let none : Types.GetIigClaimResult = { claimed = null; claimed_at = null; checked_at = null };
+		let ?c = iigClaim else return none;
+		if (iigAccount() != ?(c.iigCanister, c.accountId)) return none;
+		{ claimed = ?Option.isSome(c.claimedAt); claimed_at = c.claimedAt; checked_at = ?c.checkedAt };
+	};
+
 	// --- inference ------------------------------------------------------------
 	//
 	// `inference_request` serves canisters on this engine only (see
@@ -1134,12 +1452,14 @@ shared actor class EngineOperator(
 		} else Inference.getKeys(inferenceProviderKeys, id).inferenceKey;
 	};
 
-	/// The key, and for IIG the calling canister as its usage tag.
+	/// The key, and the calling canister as the provider's usage tag.
 	func inferenceHeaders(id : Text, caller : Principal, key : Text) : [Inference.HttpHeader] {
 		let auth = { name = "Authorization"; value = "Bearer " # key };
-		if (id == Inference.IIG) {
-			[auth, { name = Iig.TAGS_HEADER; value = "canister=" # Principal.toText(caller) }];
-		} else [auth];
+		let tagsHeader = if (id == Inference.IIG) ?Iig.TAGS_HEADER else if (id == Caffeine.PROVIDER) ?Caffeine.TAGS_HEADER else null;
+		switch (tagsHeader) {
+			case (?name) [auth, { name; value = "canister=" # Principal.toText(caller) }];
+			case null [auth];
+		};
 	};
 
 	/// Platform admin only: it decides where the engine's keys go.
@@ -1160,6 +1480,8 @@ shared actor class EngineOperator(
 		{ providers = ?Inference.list(inferenceProviders, func(id) = providerInferenceKey(id) != null) };
 	};
 
+	/// One provider is on at a time: on turns every other provider off, and
+	/// off leaves none on (`Inference.setEnabled`).
 	public shared ({ caller }) func setInferenceProviderEnabled(args : Types.SetInferenceProviderEnabledArgs) : async Types.Result<()> {
 		if (not acl.hasPermission(members, caller, #ManageInference)) {
 			return #err(#Unauthorized);
@@ -1211,18 +1533,30 @@ shared actor class EngineOperator(
 	};
 
 	/// Send `path` under the provider's base URL with the provider's key,
-	/// replacing any `Authorization` the caller sent. Non-replicated, so the
-	/// provider runs and bills it once; replicas could not agree on an LLM
-	/// answer anyway. The answer comes back as the provider gave it.
+	/// replacing any `Authorization` the caller sent. The provider is the one
+	/// named, or the one that is on when the caller names none, so a canister
+	/// need not know which provider the engine uses. A JSON body without a
+	/// `model` gets the provider's default model (`Inference.withModel`).
+	/// Non-replicated, so the provider runs and bills it once; replicas could
+	/// not agree on an LLM answer anyway. The answer comes back as the provider
+	/// gave it, with the provider's id.
 	public shared ({ caller }) func inference_request(args : Inference.RequestArgs) : async Types.Result<Inference.Response> {
 		switch (await EngineCallers.verify(engineCallers, caller, Prim.canisterSubnet())) {
 			case (#sameEngine) ();
 			case (#other) return #err(#Unauthorized);
 			case (#unknown(message)) return #err(#Internal("could not verify the caller: " # message));
 		};
-		let ?id = args.provider else return #err(#BadRequest("provider is required"));
-		let ?provider = Inference.get(inferenceProviders, id) else return #err(#NotFound);
-		if (not provider.enabled) return #err(#BadRequest("inference provider " # id # " is off"));
+		let (id, provider) = switch (args.provider) {
+			case (?id) {
+				let ?provider = Inference.get(inferenceProviders, id) else return #err(#NotFound);
+				if (not provider.enabled) return #err(#BadRequest("inference provider " # id # " is off"));
+				(id, provider);
+			};
+			case null {
+				let ?on = Inference.enabledProvider(inferenceProviders) else return #err(#BadRequest("no inference provider is on"));
+				on;
+			};
+		};
 		let ?key = providerInferenceKey(id) else return #err(#BadRequest("inference provider " # id # " has no API key yet"));
 		let ?path = args.path else return #err(#BadRequest("path is required"));
 		if (not Inference.isValidPath(path)) {
@@ -1234,20 +1568,21 @@ shared actor class EngineOperator(
 			case (null, null) #get;
 		};
 		let headers = Inference.withHeaders(Option.get(args.headers, []), inferenceHeaders(id, caller, key));
+		let body = Option.map(args.body, func(b : Blob) : Blob = Inference.withModel(b, provider.defaultModel));
 		try {
 			let reply = await Inference.outcall({
 				url = provider.baseUrl # path;
 				max_response_bytes = args.max_response_bytes;
 				method;
 				headers;
-				body = args.body;
+				body;
 				is_replicated = ?false;
 			});
 			// A late answer to a key since replaced says nothing about the new one.
 			if (id == Caffeine.PROVIDER and providerInferenceKey(id) == ?key) {
 				caffeineInferenceKeyRefused := Caffeine.keyRefused(caffeineInferenceKeyRefused, reply.status);
 			};
-			#ok({ status = ?reply.status; headers = ?reply.headers; body = ?reply.body });
+			#ok({ status = ?reply.status; headers = ?reply.headers; body = ?reply.body; provider = ?id });
 		} catch (e) {
 			#err(#Internal("the outcall to " # id # " failed: " # Error.message(e)));
 		};
@@ -1575,6 +1910,13 @@ shared actor class EngineOperator(
 		if (List.size(failures) > 0) {
 			return #failed({ failures = ?List.toArray(failures) });
 		};
+		// After the awaits, with none before the flip: a write that lands after the protect would bypass the proposals.
+		switch (domainFileWriting) {
+			case (?id) if (contains(ids, id)) {
+				return #err(#BadRequest("domain files are being written to " # Principal.toText(id) # "; retry shortly"));
+			};
+			case null ();
+		};
 		for (id in ids.vals()) {
 			ignore protectedApi.add(protectedCanisters, id);
 		};
@@ -1659,6 +2001,8 @@ shared actor class EngineOperator(
 		let outcome = await Management.deleteCanisters(ids, Principal.fromActor(self));
 		for (id in outcome.deleted.vals()) {
 			ignore protectedApi.remove(protectedCanisters, id);
+			ignore CanisterRegistry.remove(canisterRegistry, id);
+			Map.remove(domainFileSyncs, Principal.compare, id);
 		};
 		outcome.result;
 	};
@@ -2298,14 +2642,15 @@ shared actor class EngineOperator(
 
 	// --- http -----------------------------------------------------------
 
-	/// Serve HTTP requests. Only `GET` of `/.well-known/ic-domains` (the
+	/// Serve HTTP requests. Only `GET` of `/` (a page that opens the
+	/// engine's console page), `/.well-known/ic-domains` (the
 	/// engine's custom-domain list), `/.well-known/ic-architecture` (the
 	/// service-discoverability manifest) and
-	/// `/.well-known/ii-derivation-origin` (the engine's platform domain,
-	/// once it has one) return content; responses are certified so they validate at the
-	/// HTTP Gateway. Read-only and callable by anyone.
+	/// `/.well-known/ii-derivation-origin` (this operator's icp.net origin)
+	/// return content; responses are certified so they validate at the HTTP
+	/// Gateway. Read-only and callable by anyone.
 	public query func http_request(req : HttpTypes.Request) : async HttpTypes.Response {
-		http.handle(ct, req, domainsApi.list(domains), selfId, allInOne());
+		http.handle(ct, req, domainsApi.list(domains), selfId, allInOne(), engineId);
 	};
 
 	// --- governance timers ------------------------------------------------
@@ -2352,6 +2697,16 @@ shared actor class EngineOperator(
 	transient let _recurringMembersReport = Timer.recurringTimer<system>(
 		#nanoseconds(MemberReports.PERIOD_NS),
 		func() : async () { await reportMembers() }
+	);
+
+	// --- domain-file timers: once after every install and upgrade, then every 10 min ---
+	transient let _postUpgradeDomainFiles = Timer.setTimer<system>(
+		#nanoseconds(0),
+		func() : async () { queueDomainFiles<system>(CanisterRegistry.ids(canisterRegistry)) }
+	);
+	transient let _recurringDomainFiles = Timer.recurringTimer<system>(
+		#nanoseconds(DomainFiles.SWEEP_PERIOD_NS),
+		func() : async () { queueDomainFiles<system>(CanisterRegistry.ids(canisterRegistry)) }
 	);
 
 	// --- IIG registration timer -------------------------------------------

@@ -91,6 +91,10 @@ module {
 	public let ACCOUNT_PATH : Text = "/cloud-engines/v1/account";
 	public let CANISTER_KEYS_PATH : Text = "/cloud-engines/v1/canister-keys";
 
+	/// The header Caffeine's inference router reads usage tags (`key=value`)
+	/// from.
+	public let TAGS_HEADER : Text = "x-caffeine-tags";
+
 	let MAX_RESPONSE_BYTES : Nat64 = 8192;
 
 	let CANISTER_KEY_PREFIX : Text = "cic_";

@@ -3,8 +3,8 @@
 ///
 /// Only an NNS canister may create a canister on another subnet, so the shell
 /// creates the operator on the engine's subnet (`Controller.createCanister`).
-/// This canister, one of its controllers, then installs the wasm a platform
-/// admin uploaded (`setOperatorWasm`), with the inference settings
+/// This canister, one of its controllers, then installs the uploaded wasm
+/// (`setOperatorWasm`), with the inference settings
 /// (`setOperatorInference`), records it on the engine and makes it a subnet
 /// admin. Each step lands before the next one starts, so a step that failed
 /// is taken up again by the next attempt ([Service.install]):
@@ -18,8 +18,9 @@
 ///      owner and the operator, become the subnet's and the ACL's set
 ///      through the shell, and the creation is forgotten.
 ///
-/// The operator's controllers are this canister and the platform admin who
-/// uploaded the wasm, who is also its `#PlatformAdmin` and so can drive it.
+/// The operator's controllers are this canister and the platform admin named
+/// for new operators (`setOperatorPlatformAdmin`), who is also its
+/// `#PlatformAdmin` and so can drive it.
 /// Every call into the engine's subnet is bounded-wait and carries no cycles,
 /// as a cloud engine requires.
 ///
@@ -47,8 +48,7 @@ import Types "./Types";
 
 module {
 
-	/// The wasm installed on new operators, and the platform admin who
-	/// uploaded it.
+	/// The wasm installed on new operators, and their platform admin.
 	public type Wasm = { wasm : Blob; platform_admin : Principal };
 
 	/// An operator canister created for an engine, and the platform admin it
@@ -169,7 +169,7 @@ module {
 	};
 
 	/// What `id`'s operator is installed with: the engine's owner as its
-	/// `#EngineOwner`, the uploader it was created for as its
+	/// `#EngineOwner`, the platform admin it was created for as its
 	/// `#PlatformAdmin`, this canister as its engine canister, the engine's
 	/// id, and the inference settings. The id lets its first member
 	/// report (`reportMembers`) go out as it starts: the subnet lookup it
@@ -243,9 +243,9 @@ module {
 			};
 		};
 
-		/// The engines an attempt would move: with a wasm uploaded, every live
-		/// `#Active` engine on a subnet that has no operator yet, unless a
-		/// create for it failed lately ([createFailed]), or whose operator this
+		/// The engines an attempt would move: with a wasm and a platform admin,
+		/// every live `#Active` engine on a subnet that has no operator yet,
+		/// unless a create for it failed lately ([createFailed]), or whose operator this
 		/// canister created and has not yet made a subnet admin. An engine
 		/// whose operator was recorded some other way is left alone, and one
 		/// with none waits [NEW_ENGINE_GRACE_NS] from the first time it is
@@ -322,7 +322,7 @@ module {
 				case (?created, _) created;
 				case (null, ?recorded) return #ok(recorded);
 				case (null, null) {
-					let ?wasm = env.wasm() else return #err(#BadRequest("no engine-operator wasm uploaded"));
+					let ?wasm = env.wasm() else return #err(#BadRequest("no engine-operator wasm uploaded or platform admin named"));
 					switch (await* Controller.createCanister(env.controller(), subnet, [env.self(), wasm.platform_admin])) {
 						case (#err e) {
 							createFailed(id);
@@ -401,7 +401,7 @@ module {
 		/// Install the uploaded wasm on the creation's canister unless it
 		/// already runs a module: an earlier attempt's install, which a later
 		/// step failed after. Its `#PlatformAdmin` is the one it was created
-		/// for, a controller, whoever uploaded the wasm since. The labels go on
+		/// for, a controller, whoever was named since. The labels go on
 		/// first, as the backend sets them; the install arguments are [initArgs].
 		func installWasm(id : Types.EngineId, creation : Creation, owner : Principal) : async* Types.Result<()> {
 			let canisterId = creation.canister_id;
@@ -415,7 +415,7 @@ module {
 				return #err(#ControllerError("canister_status on " # name # " failed: " # Error.message(e)));
 			};
 			if (status.module_hash != null) return #ok(());
-			let ?wasm = env.wasm() else return #err(#BadRequest("no engine-operator wasm uploaded"));
+			let ?wasm = env.wasm() else return #err(#BadRequest("no engine-operator wasm uploaded or platform admin named"));
 			try {
 				await (with timeout = Operator.CALL_TIMEOUT_SECONDS) ic.update_settings({
 					canister_id = canisterId;

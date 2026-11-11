@@ -168,10 +168,14 @@ shared ({ caller = installer }) actor class EngineCanister(
 	var haltDays : Halts.Store;
 
 	// The engines' operators — supplied by the `20261027_000100_OperatorInstall`
-	// migration: no wasm, so none is installed until a platform admin uploads
-	// one (`setOperatorWasm`), and no creation in flight. `operatorWasm` is
-	// reassigned, so it reaches the service as an accessor.
-	var operatorWasm : ?Operators.Wasm;
+	// migration: no wasm, so none is installed until one is uploaded
+	// (`setOperatorWasm`), and no creation in flight. The
+	// `20261111_000000_OperatorPlatformAdmin` migration split off the platform
+	// admin new operators get (`setOperatorPlatformAdmin`): the uploader in
+	// place, or none. Both are reassigned, so they reach the service as an
+	// accessor; it installs nothing until both are set.
+	var operatorWasm : ?Blob;
+	var operatorPlatformAdmin : ?Principal;
 	var operatorCreations : Operators.Creations;
 
 	// The inference settings new operators are installed with, from the
@@ -339,7 +343,10 @@ shared ({ caller = installer }) actor class EngineCanister(
 		subscriptionService,
 		{
 			controller = requireController;
-			wasm = func() : ?Operators.Wasm = operatorWasm;
+			wasm = func() : ?Operators.Wasm = switch (operatorWasm, operatorPlatformAdmin) {
+				case (?wasm, ?platform_admin) ?{ wasm; platform_admin };
+				case _ null;
+			};
 			inference = func() : Operators.Inference = operatorInference;
 			self = func() : Principal = Principal.fromActor(self);
 			now = func() : Int = Time.now();
@@ -352,16 +359,16 @@ shared ({ caller = installer }) actor class EngineCanister(
 	transient var operatorWasmHash : ?Blob = null;
 
 	func operatorUpload() : ?OperatorUpgrades.Upload {
-		let ?uploaded = operatorWasm else return null;
+		let ?wasm = operatorWasm else return null;
 		let hash = switch (operatorWasmHash) {
 			case (?hash) hash;
 			case null {
-				let hash = Sha256.fromBlob(#sha256, uploaded.wasm);
+				let hash = Sha256.fromBlob(#sha256, wasm);
 				operatorWasmHash := ?hash;
 				hash;
 			};
 		};
-		?{ wasm = uploaded.wasm; hash };
+		?{ wasm; hash };
 	};
 
 	transient let operatorUpgradeService = OperatorUpgrades.Service(
@@ -3708,36 +3715,56 @@ shared ({ caller = installer }) actor class EngineCanister(
 
 	/// Upload the engine-operator wasm (`src/canisters/engine-operator`), which
 	/// this canister installs from then on on every `#Active` engine that has
-	/// no operator (`installEngineOperator`). The caller becomes those
-	/// operators' platform admin and second controller: the backend, which
-	/// drives them. Operators already installed keep their code until the
-	/// roll-out upgrades them (`setOperatorRollout`): operators running the
-	/// wasm this one replaces may be upgraded from then on. Platform-admin
-	/// only.
+	/// no operator (`installEngineOperator`), with the platform admin
+	/// `setOperatorPlatformAdmin` names. Operators already installed keep their
+	/// code until the roll-out upgrades them (`setOperatorRollout`): operators
+	/// running the wasm this one replaces may be upgraded from then on, and a
+	/// pass starts on them at once rather than at the next minute. Platform
+	/// admin or controller: a release's deploy uploads it, and who uploads
+	/// does not change who drives the operators.
 	public shared ({ caller }) func setOperatorWasm(wasm : Blob) : async Types.Result<()> {
-		if (not authService.isPlatformAdmin(caller)) return #err(#Unauthorized);
+		if (not authService.isPlatformAdmin(caller) and not Principal.isController(caller)) return #err(#Unauthorized);
 		let hash = Sha256.fromBlob(#sha256, wasm);
+		let replaced = switch (operatorUpload()) {
+			case (?previous) previous.hash != hash;
+			case null false;
+		};
 		switch (operatorUpload()) {
-			case (?previous) if (previous.hash != hash) operatorRollout := OperatorUpgrades.replaced(operatorRollout, previous.hash);
+			case (?previous) if (replaced) operatorRollout := OperatorUpgrades.replaced(operatorRollout, previous.hash);
 			case null ();
 		};
-		operatorWasm := ?{ wasm; platform_admin = caller };
+		operatorWasm := ?wasm;
 		operatorWasmHash := ?hash;
+		if (replaced and operatorRollout.settings.enabled and operatorRollout.halted == null) ignore rollOutOperators();
 		#ok(());
 	};
 
 	/// The SHA-256 of the engine-operator wasm new operators get; `null` before
 	/// one is uploaded.
 	public query func getOperatorWasmHash() : async ?Blob {
-		Option.map<Operators.Wasm, Blob>(operatorWasm, func(w) = Sha256.fromBlob(#sha256, w.wasm));
+		Option.map<Blob, Blob>(operatorWasm, func(w) = Sha256.fromBlob(#sha256, w));
 	};
 
-	/// Who uploaded the engine-operator wasm, and so is new operators'
-	/// platform admin and second controller; `null` before one is uploaded. A
-	/// matching hash alone does not tell an uploader its upload is the one in
-	/// place.
+	/// Name the platform admin of the operators this canister installs from
+	/// now on: their `#PlatformAdmin` and second controller, the backend,
+	/// which drives them. Operators already installed keep theirs.
+	/// Platform-admin only.
+	public shared ({ caller }) func setOperatorPlatformAdmin(admin : Principal) : async Types.Result<()> {
+		if (not authService.isPlatformAdmin(caller)) return #err(#Unauthorized);
+		if (Principal.isAnonymous(admin)) return #err(#BadRequest("the anonymous principal cannot drive operators"));
+		operatorPlatformAdmin := ?admin;
+		#ok(());
+	};
+
+	/// The platform admin new operators get; `null` until one is named.
+	public query func getOperatorPlatformAdmin() : async ?Principal {
+		operatorPlatformAdmin;
+	};
+
+	/// `getOperatorPlatformAdmin` under its name from when the uploader was
+	/// that admin, which a backend from then reads before it uploads.
 	public query func getOperatorWasmUploader() : async ?Principal {
-		Option.map<Operators.Wasm, Principal>(operatorWasm, func(w) = w.platform_admin);
+		operatorPlatformAdmin;
 	};
 
 	/// The inference settings every new operator is installed with; operators

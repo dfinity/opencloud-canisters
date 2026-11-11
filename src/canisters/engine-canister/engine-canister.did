@@ -1814,13 +1814,16 @@ service : (InitArgs) -> {
 	setProxyWasm : (blob) -> (UnitResult);
 	getProxyWasmHash : () -> (opt blob) query;
 	// The engine-operator wasm this canister installs on every #Active engine
-	// with no operator, and its SHA-256. The uploader becomes those
-	// operators' platform admin and second controller. Operators running the
-	// wasm an upload replaces may be upgraded by the roll-out from then on.
-	// Upload: platform-admin only.
+	// with no operator, and its SHA-256. Operators running the wasm an upload
+	// replaces may be upgraded by the roll-out from then on. Upload: platform
+	// admin or controller.
 	setOperatorWasm : (blob) -> (UnitResult);
 	getOperatorWasmHash : () -> (opt blob) query;
-	// Who uploaded it: new operators' platform admin and second controller.
+	// New operators' platform admin and second controller, the backend that
+	// drives them; nothing is installed until one is named. Set:
+	// platform-admin only. getOperatorWasmUploader is its older name.
+	setOperatorPlatformAdmin : (principal) -> (UnitResult);
+	getOperatorPlatformAdmin : () -> (opt principal) query;
 	getOperatorWasmUploader : () -> (opt principal) query;
 	// The inference settings every new operator is installed with; operators
 	// already installed keep theirs. Set: platform-admin only, and settings

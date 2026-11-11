@@ -53,10 +53,8 @@ module {
 		engine_owner : ?Principal;
 		platform_admin : ?Principal;
 		/// The engine-canister (engine management canister). NOT an ACL
-		/// member — it is trusted for exactly one thing: reading this
-		/// engine's `getHttpGatewayConfig` so it can serve the base domains
-		/// and DNS API key to the DNS load balancer, which knows the engine
-		/// only by its subnet id.
+		/// member: trusted only where `main.mo`'s `isEngineCanister` is
+		/// checked.
 		///
 		/// Unlike the two singleton roles this is re-applied on every
 		/// install, so a redeploy can correct it; a `null` leaves whatever
@@ -80,8 +78,15 @@ module {
 	};
 
 	/// `base_url` is OpenAI's style, the API version included
-	/// (`https://host/v1`).
-	public type InferenceProviderConfig = { id : Text; name : Text; base_url : Text };
+	/// (`https://host/v1`). `default_model` is the model the operator puts in a
+	/// request that names none, as the provider names it (`class/default`,
+	/// `router`). Without one, such a request goes as it is.
+	public type InferenceProviderConfig = {
+		id : Text;
+		name : Text;
+		base_url : Text;
+		default_model : ?Text;
+	};
 
 	/// Replaces the stored list as a whole.
 	public type SetInferenceProvidersArgs = { providers : ?[InferenceProviderConfig] };
@@ -142,6 +147,18 @@ module {
 		next_attempt_at : ?Int;
 	};
 
+	/// `createIigClaim` result: IIG's claim page with the one-time code, and
+	/// when it stops working.
+	public type CreateIigClaimResult = { url : ?Text; expires_at : ?Int };
+
+	/// `getIigClaim` / `refreshIigClaim` result: IIG's answer when the
+	/// operator last asked (`checked_at`); all null until it has.
+	public type GetIigClaimResult = {
+		claimed : ?Bool;
+		claimed_at : ?Int;
+		checked_at : ?Int;
+	};
+
 	/// `setEngineCanister` argument — the platform-admin backfill for
 	/// operators installed before `InitArgs.engine_canister` existed.
 	public type SetEngineCanisterArgs = { engine_canister : ?Principal };
@@ -172,6 +189,15 @@ module {
 	};
 
 	public type Result<T> = { #ok : T; #err : Error };
+
+	public func errorText(e : Error) : Text {
+		switch (e) {
+			case (#Unauthorized) "unauthorized";
+			case (#NotFound) "not found";
+			case (#BadRequest(m)) "bad request: " # m;
+			case (#Internal(m)) "internal: " # m;
+		};
+	};
 
 	// --- Public-API argument / result wrappers ---------------------------
 	//
@@ -212,6 +238,14 @@ module {
 
 	/// `removeMember` argument. A `null` `principal_id` is a bad request.
 	public type RemoveMemberArgs = { principal_id : ?Principal };
+
+	/// `enrollDeveloperFromRegistry` argument: the engine owner as the
+	/// engine-canister records it, and the principal to enroll. A `null` field
+	/// is a bad request.
+	public type EnrollMemberArgs = {
+		owner : ?Principal;
+		principal_id : ?Principal;
+	};
 
 	/// `listMembers` result — the `principal -> role` map.
 	public type ListMembersResult = { members : ?[Member] };
@@ -254,6 +288,49 @@ module {
 
 	/// `listDomains` result — the engine's claimed custom-domain FQDNs.
 	public type ListDomainsResult = { domains : ?[Text] };
+
+	// --- canister registry ---------------------------------------------------
+
+	public type CanisterDomainArgs = { canister_id : ?Principal; domain : ?Text };
+
+	public type PlatformDomainMapping = { canister_id : Principal; domains : [Text] };
+
+	/// The whole set; an empty one removes every platform subdomain.
+	public type SetPlatformDomainsArgs = { mappings : ?[PlatformDomainMapping] };
+
+	public type RefreshCanisterArgs = { canister_id : ?Principal };
+
+	/// `#platform`: a subdomain the backend maps; `#owner`: the tenant's own domain.
+	public type DomainSource = { #platform; #owner };
+
+	public type CanisterDomain = { domain : ?Text; source : ?DomainSource };
+
+	public type DomainFilesStatus = {
+		#pending;
+		#synced;
+		/// Not certified-assets 0.4.3 or newer, or no code at all.
+		#unsupported;
+		/// A deploy, or a `proxy` call on the canister, was running.
+		#busy;
+		/// Changes only by proposal: a by-proposal canister, or a protected one.
+		#governed;
+		#failed : Text;
+	};
+
+	/// Times in ns since epoch.
+	public type DomainFiles = {
+		status : ?DomainFilesStatus;
+		written_at : ?Int;
+		checked_at : ?Int;
+	};
+
+	public type CanisterRecord = {
+		canister_id : ?Principal;
+		domains : ?[CanisterDomain];
+		domain_files : ?DomainFiles;
+	};
+
+	public type GetCanisterRegistryResult = { canisters : ?[CanisterRecord] };
 
 	// --- all-in-one node config ------------------------------------------
 	//

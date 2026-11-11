@@ -607,7 +607,7 @@ module {
 				};
 				case (#err(e)) {
 					p.status := #failed;
-					p.failure_reason := ?errorText(e);
+					p.failure_reason := ?Types.errorText(e);
 				};
 			};
 			// Settled — drop large blobs, keep hashes.
@@ -740,15 +740,6 @@ module {
 					func((_, p)) = p
 				)
 			);
-		};
-	};
-
-	func errorText(e : Types.Error) : Text {
-		switch (e) {
-			case (#Unauthorized) "unauthorized";
-			case (#NotFound) "not found";
-			case (#BadRequest(m)) "bad request: " # m;
-			case (#Internal(m)) "internal: " # m;
 		};
 	};
 };

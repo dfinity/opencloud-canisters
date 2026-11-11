@@ -51,9 +51,9 @@ type InitArgs = record {
 	engine_owner : opt principal;
 	platform_admin : opt principal;
 	// The engine-canister (engine management canister). NOT an ACL member:
-	// trusted for one read, getHttpGatewayConfig, so it can serve the base
-	// domains + DNS API key to the DNS load balancer. Re-applied on every
-	// install; a null leaves whatever is stored.
+	// trusted to read getHttpGatewayConfig and to call
+	// enrollDeveloperFromRegistry. Re-applied on every install; a null leaves
+	// whatever is stored.
 	engine_canister : opt principal;
 	// The engine this operator serves, as the engine canister names it: what
 	// the operator reports its members under (reportMembers). Re-applied on
@@ -94,6 +94,13 @@ type AddMemberArgs = record {
 // A null principal_id is a bad request.
 type RemoveMemberArgs = record { principal_id : opt principal };
 
+// enrollDeveloperFromRegistry argument: the engine owner as the engine-canister
+// records it, and the principal to enroll. A null field is a bad request.
+type EnrollMemberArgs = record {
+	owner : opt principal;
+	principal_id : opt principal;
+};
+
 // The principal -> role map (every member with its single role).
 type ListMembersResult = record { members : opt vec Member };
 
@@ -116,6 +123,52 @@ type DomainArgs = record { domain : opt text };
 
 // listDomains result — the engine's claimed custom-domain FQDNs.
 type ListDomainsResult = record { domains : opt vec text };
+
+// --- Canister registry ---
+// Per canister: the domains it is served from beyond <canister-id>.icp.net,
+// which the operator writes into it as /.well-known/ic-domains and
+// /.well-known/ii-alternative-origins (certified-assets 0.4.3+ upload_asset).
+
+type CanisterDomainArgs = record { canister_id : opt principal; domain : opt text };
+
+type PlatformDomainMapping = record { canister_id : principal; domains : vec text };
+
+// The whole set; an empty one removes every platform subdomain.
+type SetPlatformDomainsArgs = record { mappings : opt vec PlatformDomainMapping };
+
+type RefreshCanisterArgs = record { canister_id : opt principal };
+
+// platform: a subdomain the backend maps. owner: the tenant's own domain.
+type DomainSource = variant { platform; owner };
+
+type CanisterDomain = record { domain : opt text; source : opt DomainSource };
+
+// unsupported: not certified-assets 0.4.3+. busy: a deploy or a proxy call was running.
+// governed: changes only by proposal (by-proposal or protected).
+type DomainFilesStatus = variant {
+	pending;
+	synced;
+	unsupported;
+	busy;
+	governed;
+	failed : text;
+};
+
+// Times in ns since epoch.
+type DomainFiles = record {
+	status : opt DomainFilesStatus;
+	written_at : opt int;
+	checked_at : opt int;
+};
+
+type CanisterRecord = record {
+	canister_id : opt principal;
+	domains : opt vec CanisterDomain;
+	domain_files : opt DomainFiles;
+};
+
+type GetCanisterRegistryResult = record { canisters : opt vec CanisterRecord };
+type GetCanisterRegistryResponse = variant { ok : GetCanisterRegistryResult; err : Error };
 
 // --- All-in-one node config ---
 // What an all-in-one node needs to run its ic-gateway and terminate TLS for
@@ -202,12 +255,22 @@ type GetIigApiKeyResponse = variant { ok : GetIigApiKeyResult; err : Error };
 
 // id: 1 to 32 lowercase letters, digits and - ("iig"). name: 1 to 64
 // characters ("IIG"). base_url: OpenAI's style, the API version included,
-// https://host[:port][/path] ("https://host/v1").
-type InferenceProviderConfig = record { id : text; name : text; base_url : text };
+// https://host[:port][/path] ("https://host/v1"). default_model: 1 to 64
+// characters, the model the operator puts in a request that names none, as
+// the provider names it ("class/default", "router"). Without one, such a
+// request goes as it is.
+type InferenceProviderConfig = record {
+	id : text;
+	name : text;
+	base_url : text;
+	default_model : opt text;
+};
 
 // The whole list: a provider still listed keeps its on/off switch.
 type SetInferenceProvidersArgs = record { providers : opt vec InferenceProviderConfig };
 
+// enabled = true turns every other provider off: one provider is on at a time.
+// enabled = false leaves none on.
 type SetInferenceProviderEnabledArgs = record { provider : opt text; enabled : opt bool };
 
 // ready: the operator holds a key the provider accepts.
@@ -242,9 +305,11 @@ type GetInferenceProviderKeysResponse = variant { ok : InferenceProviderKeys; er
 
 type HttpHeader = record { name : text; value : text };
 
-// An OpenAI request to one provider. provider and path ("/chat/completions",
-// under the provider's base URL) are required; method defaults to post with a
-// body and get without.
+// An OpenAI request to one provider. path ("/chat/completions", under the
+// provider's base URL) is required. provider left out is the one provider that
+// is on; named, it must be on. method defaults to post with a body and get
+// without. A JSON body without a "model" gets the provider's default_model;
+// any other body goes as it is.
 type InferenceRequestArgs = record {
 	provider : opt text;
 	method : opt variant { get; post };
@@ -254,11 +319,13 @@ type InferenceRequestArgs = record {
 	max_response_bytes : opt nat64;
 };
 
-// The provider's answer as it came, any status included.
+// The provider's answer as it came, any status included. provider: the id of
+// the provider that answered.
 type InferenceResponse = record {
 	status : opt nat;
 	headers : opt vec HttpHeader;
 	body : opt blob;
+	provider : opt text;
 };
 type InferenceResponseResult = variant { ok : InferenceResponse; err : Error };
 
@@ -297,6 +364,20 @@ type GetIigRegistrationResult = record {
 	next_attempt_at : opt int;
 };
 type GetIigRegistrationResponse = variant { ok : GetIigRegistrationResult; err : Error };
+
+// url: IIG's claim page with the one-time code, to open as it is.
+// expires_at: when the link stops working (ns since epoch), 10 minutes on.
+type CreateIigClaimResult = record { url : opt text; expires_at : opt int };
+type CreateIigClaimResponse = variant { ok : CreateIigClaimResult; err : Error };
+
+// IIG's answer when the operator last asked (checked_at, ns since epoch); all
+// null until it has.
+type GetIigClaimResult = record {
+	claimed : opt bool;
+	claimed_at : opt int;
+	checked_at : opt int;
+};
+type GetIigClaimResponse = variant { ok : GetIigClaimResult; err : Error };
 
 // getHttpGatewayConfig result — everything a node needs to serve the engine's
 // DNS in one call, API key included. Readable by the engine's own nodes and by
@@ -768,7 +849,8 @@ type SetActionPolicyArgs = record { kind : opt text; policy : opt Policy };
 // The IC HTTP gateway calls `http_request` (a query) to serve pages. The
 // operator serves the engine's custom-domain list at
 // `/.well-known/ic-domains`, certified so it validates on the non-raw
-// domain. Shapes match `mo:http-types` (the IC gateway interface).
+// domain, and sends `/` on to the engine's console page. Shapes match
+// `mo:http-types` (the IC gateway interface).
 type HeaderField = record { text; text };
 
 type HttpRequest = record {
@@ -824,6 +906,9 @@ service : (opt InitArgs) -> {
 	listMembers : () -> (ListMembersResponse) query;
 	addMember : (AddMemberArgs) -> (UnitResult);
 	removeMember : (RemoveMemberArgs) -> (UnitResult);
+	// Engine-canister only: its enrollEngineDeveloper relays an owner's grant of
+	// EngineDeveloper here. Idempotent.
+	enrollDeveloperFromRegistry : (EnrollMemberArgs) -> (UnitResult);
 
 	// Permission reads (role -> many permissions)
 	getPermissions : (GetPermissionsArgs) -> (GetPermissionsResult) query;
@@ -856,6 +941,17 @@ service : (opt InitArgs) -> {
 	addDomain : (DomainArgs) -> (UnitResult);
 	removeDomain : (DomainArgs) -> (UnitResult);
 	listDomains : () -> (ListDomainsResult) query;
+
+	// Canister registry. getCanisterRegistry, refreshCanister: any member.
+	// add/removeCanisterDomain (tenant domains): owner, admins, platform admin;
+	// refused for the operator, a protected canister, a canister off this
+	// engine and a name at or under the engine's own domains.
+	// setPlatformDomains: platform admin (the backend) only.
+	getCanisterRegistry : () -> (GetCanisterRegistryResponse) query;
+	addCanisterDomain : (CanisterDomainArgs) -> (UnitResult);
+	removeCanisterDomain : (CanisterDomainArgs) -> (UnitResult);
+	setPlatformDomains : (SetPlatformDomainsArgs) -> (UnitResult);
+	refreshCanister : (RefreshCanisterArgs) -> (UnitResult);
 
 	// All-in-one node config: what a node needs to run its ic-gateway and
 	// terminate TLS. None of this touches the certified
@@ -898,16 +994,26 @@ service : (opt InitArgs) -> {
 	rotateIigApiKey : () -> (UnitResult);
 	setIigApiKey : (SetIigApiKeyArgs) -> (UnitResult);
 	getIigApiKey : () -> (GetIigApiKeyResponse) query;
+	// The engine owner's claim of the engine's IIG account for their own IIG
+	// sign-in. createIigClaim: the engine owner only; a new link replaces the
+	// earlier one. getIigClaim (the operator's copy of IIG's last answer) and
+	// refreshIigClaim (asks IIG): any engine member. A failed call to IIG is
+	// err = Internal.
+	createIigClaim : () -> (CreateIigClaimResponse);
+	getIigClaim : () -> (GetIigClaimResponse) query;
+	refreshIigClaim : () -> (GetIigClaimResponse);
 
 	// Inference, every provider speaking the OpenAI wire format. Only
-	// canisters on this engine may call inference_request, and only providers
-	// that are on and ready. The operator adds the provider's key and makes a
-	// non-replicated outcall. An unknown provider is err = NotFound, one off or
-	// without a key err = BadRequest, a failed outcall err = Internal.
+	// canisters on this engine may call inference_request, and only the
+	// provider that is on and ready. The operator adds the provider's key and
+	// makes a non-replicated outcall. An unknown provider is err = NotFound;
+	// one off, none on, or one without a key err = BadRequest; a failed
+	// outcall err = Internal.
 	inference_request : (InferenceRequestArgs) -> (InferenceResponseResult);
 	// Public.
 	listInferenceProviders : () -> (ListInferenceProvidersResult) query;
-	// ManageInference. iig starts on, every other provider off.
+	// ManageInference. One provider is on at a time, and every provider starts
+	// off: on turns the others off, off leaves none on.
 	setInferenceProviderEnabled : (SetInferenceProviderEnabledArgs) -> (UnitResult);
 	// Platform admin only.
 	setInferenceProviders : (SetInferenceProvidersArgs) -> (UnitResult);
@@ -988,6 +1094,7 @@ service : (opt InitArgs) -> {
 	getGovernanceSettings : () -> (GetGovernanceSettingsResponse) query;
 	setActionPolicy : (SetActionPolicyArgs) -> (UnitResult);
 
-	// HTTP gateway entry point — serves /.well-known/ic-domains (certified).
+	// HTTP gateway entry point — serves /.well-known/ic-domains (certified)
+	// and sends / on to the engine's console page.
 	http_request : (HttpRequest) -> (HttpResponse) query;
 };

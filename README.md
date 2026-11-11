@@ -17,9 +17,9 @@ that repository's history. Changes are made there, so this repository takes no
 pull requests. Paths the code and READMEs mention outside `src/canisters/`
 (`src/backend/`, `local-env/`, `docs/ai/`) are in that repository.
 
-`engine-operator` is the build the engine canister installs on new engines (its
-`getOperatorWasmHash`), which can come from an earlier commit than the other
-two.
+`engine-operator` is the build the release hands the engine canister, which
+installs it on new engines and upgrades the running operators to it (its
+`getOperatorWasmHash`).
 
 [`release.json`](release.json) names the release and gives the sha256 of each
 wasm it built, the bytes OpenCloud deploys.

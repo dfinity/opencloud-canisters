@@ -141,13 +141,12 @@ assert select(canaryC, 0) == [];
 Map.remove(checks, Text.compare, "c");
 assert select({ on with settings = { enabled = true; canaries = ["deleted", "none", "gone"] } }, 0) == ["b", "c"];
 
-// A few per pass, canaries first.
+// Every operator in one pass, canaries first.
 let many = Array.tabulate<Types.Engine>(12, func(i) = engine("e" # Nat.toText(i + 10), ?operatorA));
 func pick(canaries : [Types.EngineId]) : [Types.EngineId] {
 	OperatorUpgrades.select(many, creations, checks, noWaiver, { on with settings = { enabled = true; canaries } }, target, 0);
 };
-assert OperatorUpgrades.PER_PASS == 5;
-assert pick([]) == ["e10", "e11", "e12", "e13", "e14"];
+assert pick([]) == Array.tabulate<Types.EngineId>(12, func(i) = "e" # Nat.toText(i + 10));
 assert pick(["e15", "e20"]) == ["e15", "e20"];
 
 // An upload adds the wasm it replaces to what the roll-out upgrades from,

@@ -1,8 +1,9 @@
 /// engine-operator HTTP request handling.
 ///
-/// Routes `http_request` queries and serves three certified assets, so the
-/// responses validate at the HTTP Gateway:
+/// Routes `http_request` queries and serves four certified responses, so they
+/// validate at the HTTP Gateway:
 ///
+/// - `/` — a page that sends the browser on to the engine's console page.
 /// - `/.well-known/ic-domains` — a plain-text, newline-terminated list of
 ///   the engine's custom domains.
 /// - `/.well-known/ic-architecture` — the service-discoverability manifest
@@ -12,13 +13,12 @@
 ///   all-in-one engine. Publishing it opts the operator into ICP MCP under
 ///   the ICP MCP App Operator Terms.
 /// - `/.well-known/ii-derivation-origin` — the Internet Identity origin
-///   agents derive a user's principal for: the engine's platform domain
-///   `https://<engine-name>--<slug>.<zone>`, see `platformDomain`. Served
-///   only while the engine has one; otherwise a certified 404 (agents then
-///   derive for the visible origin).
+///   agents derive a user's principal for: this operator's own host
+///   `https://<canister-id>.icp.net`, which no rename or zone move changes.
 
 import Blob "mo:core/Blob";
 import CertifiedData "mo:core/CertifiedData";
+import Char "mo:core/Char";
 import Nat "mo:core/Nat";
 import Principal "mo:core/Principal";
 import Text "mo:core/Text";
@@ -44,42 +44,13 @@ module {
 	/// Internet Identity delegations for.
 	public let II_DERIVATION_ORIGIN_PATH : Text = "/.well-known/ii-derivation-origin";
 
-	/// Zones of the backend-assigned platform domains
-	/// (`<engine-name>--<slug>.<zone>`, see
-	/// `docs/ai/backend/custom-domains.md`), most preferred first. Copies of
-	/// the backend's `APP__CUSTOM_DOMAINS__BASE_DOMAIN` and
-	/// `APP__CUSTOM_DOMAINS__LEGACY_BASE_DOMAINS`. The current zone comes
-	/// first, so agent principals do not depend on the legacy zone; the legacy
-	/// zone only serves engines without a current-zone domain. Under any other
-	/// zone no platform domain is found and `ii-derivation-origin` is a 404.
-	public let PLATFORM_DOMAIN_SUFFIXES : [Text] = [".opencloud.me", ".opencloud.org"];
+	/// The path a browser opens; see `rootBody`.
+	public let ROOT_PATH : Text = "/";
 
-	/// Body of every 404, certified for `ii-derivation-origin`.
+	/// The console's engine list; an engine's page is `<this>/<engine id>`.
+	public let CONSOLE_ENGINES_URL : Text = "https://opencloud.org/console/engines";
+
 	let NOT_FOUND_BODY : Text = "Not Found";
-
-	/// The engine's platform domain among its claimed `domains`: a single
-	/// `<engine-name>--<slug>` label directly under the first of
-	/// `PLATFORM_DOMAIN_SUFFIXES` that has one. User-supplied domains never
-	/// match. During a rename both the old and new domain are claimed until
-	/// the old one retires; within a zone the last in sorted order wins.
-	/// `null` when there is none.
-	public func platformDomain(domains : [Text]) : ?Text {
-		for (suffix in PLATFORM_DOMAIN_SUFFIXES.values()) {
-			var found : ?Text = null;
-			for (d in domains.values()) {
-				switch (Text.stripEnd(d, #text suffix)) {
-					case (?name) {
-						if (Text.contains(name, #text "--") and not Text.contains(name, #char '.')) {
-							found := ?d;
-						};
-					};
-					case null ();
-				};
-			};
-			if (found != null) { return found };
-		};
-		null;
-	};
 
 	public class Api() {
 
@@ -93,26 +64,24 @@ module {
 
 		// --- request handling --------------------------------------------
 
-		/// Route an HTTP request to a certified response. Only `GET` of
+		/// Route an HTTP request to a certified response. Only `GET` of `/`,
 		/// `/.well-known/ic-domains`, `/.well-known/ic-architecture` and
-		/// `/.well-known/ii-derivation-origin` (only while the engine has a
-		/// platform domain; a certified 404 otherwise) return content;
-		/// everything else is an uncertified 404. `self` is this operator's
+		/// `/.well-known/ii-derivation-origin` return content; everything
+		/// else is an uncertified 404. `self` is this operator's
 		/// canister id; `allInOne` whether the engine serves its own zones
-		/// (see `icArchitectureBody`).
-		public func handle(ct : CertTree.Ops, req : HttpTypes.Request, domains : [Text], self : Principal, allInOne : Bool) : HttpTypes.Response {
+		/// (see `icArchitectureBody`); `engineId` the engine `/` links to.
+		public func handle(ct : CertTree.Ops, req : HttpTypes.Request, domains : [Text], self : Principal, allInOne : Bool, engineId : ?Text) : HttpTypes.Response {
 			// The gateway sends a relative URL that may carry a query
 			// string; route on the path only.
 			let path = requestPath(req.url);
-			if (req.method == "GET" and path == IC_DOMAINS_PATH) {
+			if (req.method == "GET" and path == ROOT_PATH) {
+				respondCertified(ct, ROOT_PATH, 200, "text/html; charset=utf-8", rootBody(engineId));
+			} else if (req.method == "GET" and path == IC_DOMAINS_PATH) {
 				respondCertified(ct, IC_DOMAINS_PATH, 200, "text/plain; charset=utf-8", icDomainsBody(domains));
 			} else if (req.method == "GET" and path == IC_ARCHITECTURE_PATH) {
 				respondCertified(ct, IC_ARCHITECTURE_PATH, 200, "application/json", icArchitectureBody(domains, self, allInOne));
 			} else if (req.method == "GET" and path == II_DERIVATION_ORIGIN_PATH) {
-				switch (platformDomain(domains)) {
-					case (?d) respondCertified(ct, II_DERIVATION_ORIGIN_PATH, 200, "text/plain; charset=utf-8", iiDerivationOriginBody(d));
-					case null respondCertified(ct, II_DERIVATION_ORIGIN_PATH, 404, "text/plain; charset=utf-8", NOT_FOUND_BODY);
-				};
+				respondCertified(ct, II_DERIVATION_ORIGIN_PATH, 200, "text/plain; charset=utf-8", iiDerivationOriginBody(self));
 			} else {
 				notFound();
 			};
@@ -121,20 +90,15 @@ module {
 		// --- certification -----------------------------------------------
 
 		/// Recompute the hashes of every served asset — each is a pure
-		/// function of the domain list, `self` and `allInOne` — and publish
-		/// the tree's root as the canister's certified data. Without a
-		/// platform domain the derivation origin certifies the 404 body, so
-		/// the gateway passes the 404 on instead of failing verification.
-		/// Call after any change to the domain or base-domain list (and on
-		/// install/upgrade).
-		public func setCertifiedDomainData(ct : CertTree.Ops, domains : [Text], self : Principal, allInOne : Bool) {
+		/// function of the domain list, `self`, `allInOne` and `engineId` —
+		/// and publish the tree's root as the canister's certified data.
+		/// Call after any change to the domain or base-domain list or the
+		/// engine id (and on install/upgrade).
+		public func setCertifiedDomainData(ct : CertTree.Ops, domains : [Text], self : Principal, allInOne : Bool, engineId : ?Text) {
+			ct.put([HTTP_ASSETS_LABEL, Text.encodeUtf8(ROOT_PATH)], assetHash(rootBody(engineId)));
 			ct.put([HTTP_ASSETS_LABEL, Text.encodeUtf8(IC_DOMAINS_PATH)], assetHash(icDomainsBody(domains)));
 			ct.put([HTTP_ASSETS_LABEL, Text.encodeUtf8(IC_ARCHITECTURE_PATH)], assetHash(icArchitectureBody(domains, self, allInOne)));
-			let originBody = switch (platformDomain(domains)) {
-				case (?d) iiDerivationOriginBody(d);
-				case null NOT_FOUND_BODY;
-			};
-			ct.put([HTTP_ASSETS_LABEL, Text.encodeUtf8(II_DERIVATION_ORIGIN_PATH)], assetHash(originBody));
+			ct.put([HTTP_ASSETS_LABEL, Text.encodeUtf8(II_DERIVATION_ORIGIN_PATH)], assetHash(iiDerivationOriginBody(self)));
 			ct.setCertifiedData();
 		};
 
@@ -194,9 +158,25 @@ module {
 			# "}\n";
 		};
 
-		/// Build the `/.well-known/ii-derivation-origin` body for platform
-		/// domain `d`: the canonical `https://host` origin on a single line.
-		public func iiDerivationOriginBody(d : Text) : Text = "https://" # d # "\n";
+		/// Build the `/.well-known/ii-derivation-origin` body.
+		public func iiDerivationOriginBody(self : Principal) : Text = "https://" # Principal.toText(self) # ".icp.net\n";
+
+		/// Build the `/` page: it refreshes at once to the engine's console
+		/// page, or to the engine list while `engineId` is unknown. A page,
+		/// not a 3xx: the gateway rejects redirects certified with v1.
+		public func rootBody(engineId : ?Text) : Text {
+			let target = switch (engineId) {
+				case (?id) CONSOLE_ENGINES_URL # "/" # id;
+				case null CONSOLE_ENGINES_URL;
+			};
+			// Escaped: the page is also served on the II derivation origin.
+			let url = htmlEscape(target);
+			"<!doctype html>\n"
+			# "<meta charset=\"utf-8\">\n"
+			# "<meta http-equiv=\"refresh\" content=\"0; url=" # url # "\">\n"
+			# "<title>Open Cloud</title>\n"
+			# "<a href=\"" # url # "\">" # url # "</a>\n";
+		};
 
 		// --- helpers -----------------------------------------------------
 
@@ -218,6 +198,22 @@ module {
 				streaming_strategy = null;
 				upgrade = null;
 			};
+		};
+
+		/// Escape `t` for HTML text and quoted attributes.
+		func htmlEscape(t : Text) : Text {
+			var out = "";
+			for (c in t.chars()) {
+				out #= switch (c) {
+					case ('&') "&amp;";
+					case ('<') "&lt;";
+					case ('>') "&gt;";
+					case ('\"') "&quot;";
+					case ('\'') "&#39;";
+					case _ Char.toText(c);
+				};
+			};
+			out;
 		};
 
 		func notFound() : HttpTypes.Response {

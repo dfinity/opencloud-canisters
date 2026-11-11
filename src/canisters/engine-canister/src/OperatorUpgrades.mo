@@ -4,9 +4,10 @@
 /// after it.
 ///
 /// Off until a platform admin turns it on (`setOperatorRollout`). Then a
-/// one-minute pass upgrades the operators not known to run the wasm in place,
-/// a few at a time ([select]): the canaries first, and the others once every
-/// canary has run it for [CANARY_SOAK_NS]. Each upgrade ([Service.upgrade])
+/// pass, every minute and as soon as a new wasm is uploaded, upgrades the
+/// operators not known to run the wasm in place, one at a time ([select]):
+/// the canaries first, and the others once every canary has run it for
+/// [CANARY_SOAK_NS]; with no canaries, every operator at once. Each upgrade ([Service.upgrade])
 /// reads the operator's status, stops it (Motoko refuses an upgrade with
 /// callbacks pending), installs the wasm in upgrade mode with its memory kept,
 /// and starts it again however the install went. It passes what the operator
@@ -29,7 +30,6 @@ import Blob "mo:core/Blob";
 import Error "mo:core/Error";
 import Iter "mo:core/Iter";
 import Map "mo:core/Map";
-import Nat "mo:core/Nat";
 import Principal "mo:core/Principal";
 import Text "mo:core/Text";
 
@@ -105,10 +105,6 @@ module {
 		#refused : Types.EngineError;
 	};
 
-	/// The most operators one pass upgrades: each is stopped for its install,
-	/// so a wasm at fault reaches only a few before the pass halts.
-	public let PER_PASS : Nat = 5;
-
 	/// How long every canary runs the wasm in place before the other
 	/// operators are upgraded.
 	public let CANARY_SOAK_NS : Types.Timestamp = 1_800_000_000_000;
@@ -160,8 +156,7 @@ module {
 		Array.map<Types.Engine, Types.EngineId>(waiting, func(engine) = engine.id);
 	};
 
-	/// The engines a pass upgrades next, [PER_PASS] at most: those
-	/// [pending], unless a try of their operator ended in an error less than
+	/// The engines a pass upgrades next, in order: those [pending], unless a try of their operator ended in an error less than
 	/// [RETRY_NS] before `now` and is not `waived`. Canaries come first; the others wait until
 	/// every upgradable canary runs `target` and, if this canister put it
 	/// there, has for [CANARY_SOAK_NS]. None while the roll-out is off or
@@ -190,8 +185,7 @@ module {
 		let waiting = Array.filter<Types.Engine>(candidates, func(engine) = onTarget(engine, checks, target) == null and not resting(engine));
 		let canaries = Array.filter<Types.Engine>(waiting, func(engine) = isCanary(engine.id));
 		let others = if (canariesDone) Array.filter<Types.Engine>(waiting, func(engine) = not isCanary(engine.id)) else [];
-		let ordered = Array.concat(canaries, others);
-		Array.tabulate<Types.EngineId>(Nat.min(ordered.size(), PER_PASS), func(i) = ordered[i].id);
+		Array.map<Types.Engine, Types.EngineId>(Array.concat(canaries, others), func(engine) = engine.id);
 	};
 
 	public class Service(

@@ -1,9 +1,9 @@
 /// engine-operator — one inference endpoint for every provider.
 ///
-/// A canister on this engine calls `inference_request` (`main.mo`) with a
-/// provider id and an OpenAI request, which the operator sends under the
-/// provider's base URL with the provider's key. The platform admin sets where
-/// each provider is; the engine owner turns it on or off. See the README,
+/// A canister on this engine calls `inference_request` (`main.mo`) with an
+/// OpenAI request, which the operator sends under the base URL of the one
+/// provider that is on, with that provider's key. The platform admin sets where
+/// each provider is; the engine owner picks the one that is on. See the README,
 /// "Inference".
 
 import Array "mo:core/Array";
@@ -13,6 +13,7 @@ import Map "mo:core/Map";
 import Nat "mo:core/Nat";
 import Text "mo:core/Text";
 
+import Json "./Json";
 import Types "./Types";
 
 module {
@@ -20,8 +21,10 @@ module {
 	/// The provider whose key is the engine's IIG account key (`Iig.mo`).
 	public let IIG : Text = "iig";
 
-	/// `baseUrl` is normalized (`normalizeBaseUrl`).
-	public type Provider = { name : Text; baseUrl : Text; enabled : Bool };
+	/// `baseUrl` is normalized (`normalizeBaseUrl`). `defaultModel` goes into a
+	/// request that names no model (`withModel`); `""` is a provider without
+	/// one.
+	public type Provider = { name : Text; baseUrl : Text; enabled : Bool; defaultModel : Text };
 
 	/// Provider id → its settings.
 	public type Providers = Map.Map<Text, Provider>;
@@ -42,6 +45,7 @@ module {
 
 	public let MAX_ID_SIZE : Nat = 32;
 	public let MAX_NAME_SIZE : Nat = 64;
+	public let MAX_MODEL_SIZE : Nat = 64;
 
 	func allIn(t : Text, alphabet : Text) : Bool {
 		for (c in t.chars()) {
@@ -58,6 +62,12 @@ module {
 	/// 1 to 64 characters, not all whitespace.
 	public func isValidName(name : Text) : Bool {
 		name.size() <= MAX_NAME_SIZE and Text.trim(name, #predicate(Char.isWhitespace)) != "";
+	};
+
+	/// 1 to 64 characters, not all whitespace: a model id as the provider
+	/// names it (`class/default`, `router`).
+	public func isValidModel(model : Text) : Bool {
+		model.size() <= MAX_MODEL_SIZE and Text.trim(model, #predicate(Char.isWhitespace)) != "";
 	};
 
 	/// `https://host[:port]` plus an optional path (`/v1`), with no query,
@@ -87,13 +97,10 @@ module {
 
 	// --- the providers --------------------------------------------------------
 
-	/// IIG bills the engine's own account, so it starts on; every other
-	/// provider waits for the owner.
-	func startsOn(id : Text) : Bool = id == IIG;
-
 	/// Make `configs` the providers, as a whole: a provider left out is removed,
-	/// one still listed keeps its switch. Checked first, so a bad entry changes
-	/// nothing.
+	/// one still listed keeps its switch, and a new one starts off, so the
+	/// owner picks the provider the engine uses. Checked first, so a bad entry
+	/// changes nothing.
 	public func configure(providers : Providers, configs : [Types.InferenceProviderConfig]) : {
 		#ok;
 		#err : Text;
@@ -111,11 +118,20 @@ module {
 				case (#ok(u)) u;
 				case (#err(message)) return #err(message);
 			};
+			let defaultModel = switch (config.default_model) {
+				case (?model) {
+					if (not isValidModel(model)) {
+						return #err("provider " # config.id # " needs a default_model of 1 to " # Nat.toText(MAX_MODEL_SIZE) # " characters");
+					};
+					model;
+				};
+				case null "";
+			};
 			let enabled = switch (Map.get(providers, Text.compare, config.id)) {
 				case (?p) p.enabled;
-				case null startsOn(config.id);
+				case null false;
 			};
-			Map.add(next, Text.compare, config.id, { name = config.name; baseUrl; enabled });
+			Map.add(next, Text.compare, config.id, { name = config.name; baseUrl; enabled; defaultModel });
 		};
 		Map.clear(providers);
 		for ((id, provider) in Map.entries(next)) Map.add(providers, Text.compare, id, provider);
@@ -124,12 +140,26 @@ module {
 
 	public func get(providers : Providers, id : Text) : ?Provider = Map.get(providers, Text.compare, id);
 
-	/// `false` when no such provider is configured.
-	public func setEnabled(providers : Providers, id : Text, enabled : Bool) : Bool {
-		switch (Map.get(providers, Text.compare, id)) {
-			case (?p) { Map.add(providers, Text.compare, id, { p with enabled }); true };
-			case null false;
+	/// The provider that is on, with its id: at most one is (`setEnabled`).
+	public func enabledProvider(providers : Providers) : ?(Text, Provider) {
+		for ((id, p) in Map.entries(providers)) {
+			if (p.enabled) return ?(id, p);
 		};
+		null;
+	};
+
+	/// `false` when no such provider is configured. On turns every other
+	/// provider off: the engine has one provider on at a time, so a request
+	/// that names none has one answer. Off leaves none on.
+	public func setEnabled(providers : Providers, id : Text, enabled : Bool) : Bool {
+		let ?p = Map.get(providers, Text.compare, id) else return false;
+		if (enabled) {
+			for ((other, o) in Iter.toArray(Map.entries(providers)).vals()) {
+				if (other != id and o.enabled) Map.add(providers, Text.compare, other, { o with enabled = false });
+			};
+		};
+		Map.add(providers, Text.compare, id, { p with enabled });
+		true;
 	};
 
 	/// Every provider, `ready` when `hasKey`.
@@ -232,8 +262,9 @@ module {
 
 	public type HttpHeader = { name : Text; value : Text };
 
-	/// `inference_request` argument. `provider` and `path` are required;
-	/// `method` defaults to `#post` with a body and `#get` without.
+	/// `inference_request` argument. `path` is required; `provider` left out
+	/// is the one provider that is on; `method` defaults to `#post` with a body
+	/// and `#get` without.
 	public type RequestArgs = {
 		provider : ?Text;
 		method : ?{ #get; #post };
@@ -243,19 +274,35 @@ module {
 		max_response_bytes : ?Nat64;
 	};
 
-	/// The provider's answer as it came, any status included.
+	/// The provider's answer as it came, any status included, and which
+	/// provider gave it.
 	public type Response = {
 		status : ?Nat;
 		headers : ?[HttpHeader];
 		body : ?Blob;
+		provider : ?Text;
 	};
 
-	/// `headers` without `Authorization` or any header in `set`, then `set`.
-	/// Names compare case-insensitively.
+	/// `body` with `"model": model` added when it is a JSON object that has no
+	/// `model`. Any other body goes as it is: one with a `model`, one that is
+	/// not a JSON object, one that is not UTF-8. An empty `model` adds nothing:
+	/// the provider has no default model.
+	public func withModel(body : Blob, model : Text) : Blob {
+		if (model == "") return body;
+		let ?json = Text.decodeUtf8(body) else return body;
+		switch (Json.insertField(json, "model", Json.quote(model))) {
+			case (?filled) Text.encodeUtf8(filled);
+			case null body;
+		};
+	};
+
+	/// `headers` without `Authorization`, `Content-Length` or any header in
+	/// `set`, then `set`. Names compare case-insensitively. The body may change
+	/// (`withModel`), so the HTTP client measures it.
 	public func withHeaders(headers : [HttpHeader], set : [HttpHeader]) : [HttpHeader] {
 		func isSet(name : Text) : Bool {
 			let lower = name.toLower();
-			if (lower == "authorization") return true;
+			if (lower == "authorization" or lower == "content-length") return true;
 			for (h in set.vals()) {
 				if (h.name.toLower() == lower) return true;
 			};

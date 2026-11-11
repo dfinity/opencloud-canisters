@@ -939,16 +939,17 @@ ledger history reads off the records block by block:
 
 ### Engine operators
 
-Once a platform admin has uploaded the engine-operator wasm
-(`setOperatorWasm`), a one-minute pass installs an operator on every
+Once the engine-operator wasm is uploaded (`setOperatorWasm`, by a platform
+admin or a controller) and new operators' platform admin is named
+(`setOperatorPlatformAdmin`, the backend, which drives them), a one-minute pass installs an operator on every
 `#Active` engine on a subnet that has none (`installEngineOperator`, which a
 platform admin can also call for one engine), two minutes after the pass first
 finds the engine due: until the network routes to a subnet created moments
 before, a create there is rejected ("No route to canister"). Only an NNS canister may create
 a canister on another subnet, so the NNS engine controller creates it on the
-engine's subnet (its `create_canister`), controlled by this canister and the
-uploader. This canister then installs the wasm, with the owner as the
-operator's `#EngineOwner`, the uploader as its `#PlatformAdmin`, itself as
+engine's subnet (its `create_canister`), controlled by this canister and that
+platform admin. This canister then installs the wasm, with the owner as the
+operator's `#EngineOwner`, the platform admin as its `#PlatformAdmin`, itself as
 its `engine_canister`, the engine's id as its `engine_id` (so the member
 report the operator sends as it starts lands at once: its fallback,
 `getEngineBySubnet`, answers only the subnet admins it joins at the end of the
@@ -956,8 +957,8 @@ install), and the inference settings in place (`setOperatorInference`,
 below); records it as `engine_operator_id`; and makes it a
 subnet admin through the controller: the subnet's admins as the registry has
 them, plus the owner and the operator, become both the subnet's and the ACL's
-set. The canister is kept in `operatorCreations`, with the uploader it was
-created for, from its creation until that last step, so an attempt after a
+set. The canister is kept in `operatorCreations`, with the platform admin it
+was created for, from its creation until that last step, so an attempt after a
 failure carries on with it, with the same platform admin, rather than creating
 another, and only installs onto it while it runs no module. Every call into
 the engine's subnet is bounded-wait and carries no cycles. An operator
@@ -970,8 +971,9 @@ caller. A hard delete or a backfill of the engine waits for an install the
 same way, and the canister an unfinished install created goes with the record
 it was created for: a hard delete forgets it, and so does a backfill that
 replaces the record with another subnet or creation time.
-`getOperatorWasmUploader` names who uploaded the wasm in place, so an uploader
-can tell its upload from the same bytes uploaded by another platform admin.
+Who uploads the wasm does not change who drives the operators, so a release's
+deploy can upload it as a controller. `getOperatorPlatformAdmin` names the
+admin (`getOperatorWasmUploader` is its older name).
 The controller's create is bounded-wait, so a create can fail after the subnet
 made the canister, which nothing then tracks. So the pass waits before it
 creates for that engine again: a minute after the first failure, doubling up to
@@ -990,10 +992,11 @@ upgrades them with the current settings.
 **Roll-out.** An install never touches an operator again, so the canister
 also upgrades the operators already installed to the wasm in place
 (`OperatorUpgrades.mo`). It is off until a platform admin turns it on
-(`setOperatorRollout`, which also names the canary engines). Then a
-one-minute pass upgrades up to 5 operators not known to run the wasm in
-place: the canaries first, and the others once every canary has run it for
-30 minutes. Each upgrade reads the operator's status, stops it (Motoko refuses
+(`setOperatorRollout`, which also names the canary engines). Then a pass,
+every minute and as soon as a new wasm is uploaded, upgrades the operators
+not known to run the wasm in place, one at a time: the canaries first, and
+the others once every canary has run it for 30 minutes. With no canaries,
+every operator goes in that first pass. Each upgrade reads the operator's status, stops it (Motoko refuses
 an upgrade with callbacks pending), installs the wasm in upgrade mode with its
 memory kept (`wasm_memory_persistence = keep`), and starts it again however
 the install went. The arguments are what the operator re-applies on every
