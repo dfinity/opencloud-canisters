@@ -1613,6 +1613,38 @@ shared ({ caller = installer }) actor class EngineCanister(
 		Operator.mayRename(answer.role);
 	};
 
+	/// Enroll `principal_id` as an `#EngineDeveloper` on `engine_id`'s operator,
+	/// on the engine owner's authority. An ICP MCP agent signs every call as the
+	/// principal for the target canister's derivation origin, so it is never the
+	/// owner on the operator: only here can it act as the owner and enroll its
+	/// operator-side principal (`get_app_principal`). The operator bounds what
+	/// the relay may grant (see its `enrollDeveloperFromRegistry`). Idempotent.
+	public shared ({ caller }) func enrollEngineDeveloper(
+		engine_id : Types.EngineId,
+		principal_id : Principal
+	) : async Types.Result<()> {
+		let ?engine = engineService.get(engine_id) else return #err(#NotFound);
+		if (Option.isSome(engine.deleted_at)) return #err(#NotFound);
+		if (not Auth.isRecordOwner(caller, engine)) return #err(#Unauthorized);
+		// The anonymous principal would give every unsigned caller `CreateCanister`.
+		if (Principal.isAnonymous(principal_id)) return #err(#BadRequest("principal_id must not be anonymous"));
+		let ?operatorId = engine.engine_operator_id else return #err(#BadRequest("operator not installed yet; retry shortly"));
+		// Bounded wait, like every call into a CloudEngine subnet (see `getHttpGatewayConfigBySubnet`).
+		try {
+			switch (
+				await (with timeout = Operator.CALL_TIMEOUT_SECONDS) Operator.at(operatorId).enrollDeveloperFromRegistry({
+					owner = ?engine.owner;
+					principal_id = ?principal_id;
+				})
+			) {
+				case (#err e) #err(#ControllerError("engine-operator enrollDeveloperFromRegistry: " # Operator.errorText(e)));
+				case (#ok()) #ok(());
+			};
+		} catch (e) {
+			#err(#ControllerError("engine-operator enrollDeveloperFromRegistry call failed: " # Error.message(e)));
+		};
+	};
+
 	// --- backfill / hard delete (platform admin) ---
 
 	/// Overwrite an engine's row + metadata + ACL verbatim. Intended

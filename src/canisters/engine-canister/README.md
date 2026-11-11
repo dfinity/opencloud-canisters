@@ -979,11 +979,13 @@ a day.
 
 **Inference.** `operatorInference` holds the IIG orchestrator canister and the
 inference providers every new operator is installed with (its `iig_canister`
-and `inference_providers`; see `../engine-operator/README.md`, "IIG
+and `inference_providers`, each provider with the default model the operator
+puts in a request that names none; see `../engine-operator/README.md`, "IIG
 registration" and "Inference"). The backend sets it from its config
 (`setOperatorInference`, platform-admin only), and this canister refuses
-settings the operator would trap its install on. Operators already installed
-keep theirs until the roll-out below upgrades them with the current settings.
+settings the operator would trap its install on. A provider's `default_model`
+is optional. Operators already installed keep theirs until the roll-out below
+upgrades them with the current settings.
 
 **Roll-out.** An install never touches an operator again, so the canister
 also upgrades the operators already installed to the wasm in place
@@ -1841,7 +1843,9 @@ Schema evolution uses moc's **enhanced multi-migration** (built with
   `paymentProcessors`, empty, and `paymentHolds`, empty) →
   `20261110_000000_NoPaymentHolds` (drops those three again: the flow they
   served was withdrawn, and every unpaid reservation holds its nodes, as it
-  always did; dev ran the step before, prod runs both in one upgrade).
+  always did; dev ran the step before, prod runs both in one upgrade) →
+  `20261110_000100_OperatorInferenceDefaultModel` (gives each stored
+  provider a `default_model`, `null` until the backend's config has one).
   Each step that a later migration consumes freezes the shape it wrote
   (`Init.V1Engine`, `Subscriptions.V2Engine` / `V1Subscription` /
   `V1Transition`, `EngineOperator.V3Engine`, `Marketplace.V1PriceEntry`,

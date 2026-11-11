@@ -186,13 +186,32 @@ assert Operators.isProviderName("Internet Intelligence Gateway");
 for (name in ["", "   ", "a name that is far too long to show anywhere in a provider list, sorry"].vals()) {
 	if (Operators.isProviderName(name)) Runtime.trap("not a provider name, yet passed: " # name);
 };
-let iig = { id = "iig"; name = "IIG"; base_url = "https://iig.example/v1" };
+assert Operators.isProviderModel("class/default");
+assert Operators.isProviderModel("router");
+for (model in ["", "   ", "a model id that is far too long to be one, by any provider's naming rules"].vals()) {
+	if (Operators.isProviderModel(model)) Runtime.trap("not a model, yet passed: " # model);
+};
+let iig = {
+	id = "iig";
+	name = "IIG";
+	base_url = "https://iig.example/v1";
+	default_model = ?"class/default";
+};
 assert Operators.inferenceError({ iig_canister = null; providers = [iig] }) == null;
 assert Operators.inferenceError({ iig_canister = null; providers = [iig, iig] }) != null;
 assert Operators.inferenceError({ iig_canister = null; providers = [{ iig with name = "" }] }) != null;
 assert Operators.inferenceError({
 	iig_canister = null;
 	providers = [{ iig with base_url = "http://iig.example" }];
+}) != null;
+// A default model is optional, and a bad one is refused.
+assert Operators.inferenceError({
+	iig_canister = null;
+	providers = [{ iig with default_model = null }];
+}) == null;
+assert Operators.inferenceError({
+	iig_canister = null;
+	providers = [{ iig with default_model = ?"" }];
 }) != null;
 
 // An operator is installed knowing its engine, so its first member report

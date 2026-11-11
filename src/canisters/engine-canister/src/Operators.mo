@@ -76,8 +76,10 @@ module {
 	public let NEW_ENGINE_GRACE_NS : Nat = 120_000_000_000;
 
 	/// `base_url` is OpenAI's style, the API version included
-	/// (`https://host/v1`).
-	public type InferenceProvider = { id : Text; name : Text; base_url : Text };
+	/// (`https://host/v1`). `default_model` is the model the operator puts in a
+	/// request that names none (`class/default`, `router`). With `null` the
+	/// operator sends such a request as it is.
+	public type InferenceProvider = { id : Text; name : Text; base_url : Text; default_model : ?Text };
 
 	/// What new operators are installed with: `engine-operator.did`'s
 	/// `InitArgs.iig_canister` and `inference_providers`.
@@ -112,6 +114,9 @@ module {
 		name.size() <= 64 and Text.trim(name, #predicate(Char.isWhitespace)) != "";
 	};
 
+	/// 1 to 64 characters, not all whitespace, like a name.
+	public func isProviderModel(model : Text) : Bool = isProviderName(model);
+
 	/// `https://host[:port]` plus an optional path, with no query, fragment,
 	/// userinfo or empty segment; one trailing `/` is allowed.
 	public func isProviderBaseUrl(url : Text) : Bool {
@@ -142,6 +147,12 @@ module {
 			};
 			if (not isProviderBaseUrl(provider.base_url)) {
 				return ?("base URL must be https://host[:port] with an optional path, and no query, fragment or userinfo: " # provider.base_url);
+			};
+			switch (provider.default_model) {
+				case (?model) if (not isProviderModel(model)) {
+					return ?("provider " # provider.id # " needs a default_model of 1 to 64 characters");
+				};
+				case null ();
 			};
 		};
 		null;

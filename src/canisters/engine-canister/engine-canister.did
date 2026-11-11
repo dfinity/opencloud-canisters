@@ -168,8 +168,15 @@ type GetEngineOperatorBySubnetResult = record {
 
 // id: 1 to 32 lowercase letters, digits and -. name: 1 to 64 characters.
 // base_url: OpenAI's style, the API version included
-// (https://host[:port][/path]).
-type InferenceProvider = record { id : text; name : text; base_url : text };
+// (https://host[:port][/path]). default_model: 1 to 64 characters, the model
+// the operator puts in a request that names none ("class/default", "router").
+// Without one, the operator sends such a request as it is.
+type InferenceProvider = record {
+	id : text;
+	name : text;
+	base_url : text;
+	default_model : opt text;
+};
 
 // What every new engine-operator is installed with: engine-operator.did's
 // InitArgs.iig_canister and inference_providers.
@@ -1368,6 +1375,11 @@ service : (InitArgs) -> {
 	// retained, keeping the old domain unclaimable. Idempotent; returns
 	// the updated metadata.
 	renameEngine : (EngineId, text) -> (MetadataResult);
+
+	// Owner only: enroll a principal as EngineDeveloper on the engine's operator
+	// (relayed as enrollDeveloperFromRegistry). Idempotent; a BadRequest until
+	// the operator is installed.
+	enrollEngineDeveloper : (EngineId, principal) -> (UnitResult);
 
 	// Reads
 	// Public (unauthenticated): the agent-facing API guide as markdown

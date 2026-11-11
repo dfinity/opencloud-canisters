@@ -54,6 +54,18 @@ module {
 
 	public type RoleResult = { role : ?Role };
 
+	/// Mirror of the operator's `EnrollMemberArgs` (`engine-operator.did`).
+	public type EnrollMemberArgs = {
+		owner : ?Principal;
+		principal_id : ?Principal;
+	};
+
+	/// Mirror of the operator's `UnitResult` (`{ #ok : (); #err : Error }`).
+	public type UnitResponse = {
+		#ok : ();
+		#err : OperatorError;
+	};
+
 	/// Whether the operator's answer lets its holder rename the engine: its
 	/// owner or one of its admins, as the console means them. Its developers
 	/// may not, and its `#PlatformAdmin` (the backend) renames as this
@@ -78,6 +90,7 @@ module {
 	public type Operator = actor {
 		getHttpGatewayConfig : () -> async GetHttpGatewayConfigResponse;
 		getRole : GetRoleArgs -> async RoleResult;
+		enrollDeveloperFromRegistry : EnrollMemberArgs -> async UnitResponse;
 	};
 
 	public func at(id : Principal) : Operator = actor (Principal.toText(id));
@@ -88,9 +101,9 @@ module {
 	/// the engine-canister is (see its `setEngineCanister`).
 	public func errorText(e : OperatorError) : Text {
 		switch (e) {
-			case (#Unauthorized) "operator refused the read; is the engine-canister recorded on it (setEngineCanister)?";
+			case (#Unauthorized) "operator refused the call; is the engine-canister recorded on it (setEngineCanister)?";
 			case (#NotFound) "operator reported not found";
-			case (#BadRequest msg) "operator rejected the read: " # msg;
+			case (#BadRequest msg) "operator rejected the call: " # msg;
 			case (#Internal msg) "operator failed internally: " # msg;
 		};
 	};
