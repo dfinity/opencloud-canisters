@@ -43,6 +43,13 @@ module {
 		auditors : ?[Principal];
 	};
 
+	/// The stored role lists, which `setRoles` replaces whole.
+	public type Roles = {
+		backends : [Principal];
+		admins : [Principal];
+		auditors : [Principal];
+	};
+
 	/// Every field `opt`: `null` keeps what is stored.
 	public type SettingsArgs = {
 		name : ?Text;
@@ -301,6 +308,10 @@ module {
 		refunds : [Refund];
 		dispute : ?Dispute;
 		review_reason : ?Text;
+		/// The code the payer applied on the page, trimmed; null for none.
+		promotion_code : ?Text;
+		/// Stripe's id of that code (`promo_…`); null for none.
+		promotion_code_id : ?Text;
 	};
 
 	public type ReviewDecision = { #fund; #cancel };

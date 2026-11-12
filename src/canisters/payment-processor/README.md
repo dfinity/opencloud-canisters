@@ -164,7 +164,7 @@ meanwhile — asking again cannot send them twice.
 | `roles.backends`        | `fundingStatus`, `getTopup` of any engine (the backend reads both to know which processor an engine is at)                               |
 | `roles.admins`          | `setTopupMode`, `runTopup`, `importTopups`, `importPayers`, `importPayments`, `forgetPayerEmail`, `reviewOrder`, `runWorker`, `withdraw` |
 | `roles.auditors`        | `listTopups`, `listPayers`, `forecast`, `listTopupDecisions`, `refreshBalance`, `getOrder`, `listOrders`, `processorStatus`              |
-| controllers             | `setPaused`, `setRoles`, `setSettings`, `setStripeSecrets`                                                                               |
+| controllers             | `setPaused`, `setRoles`, `getRoles`, `setSettings`, `setStripeSecrets`                                                                   |
 
 A controller is an admin and an auditor, and an admin is an auditor, so a row
 is the least a caller needs.

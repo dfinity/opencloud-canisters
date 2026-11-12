@@ -177,6 +177,35 @@ do {
 	let silent = Orders.view(order("order-s2", #topup, 1, #funded, 10));
 	assert silent.payer_email == null;
 	assert silent.card_brand == null and silent.card_last4 == null and silent.card_country == null;
+	assert silent.promotion_code == null and silent.promotion_code_id == null;
+};
+
+// The auditor's record names the code a page applied, so a code can be traced
+// to the engine it paid for.
+do {
+	let target = { engine_id = "eng-1"; subscription_id = 1 };
+	let page : Types.OrderRecord = {
+		order("order-c1", #purchase, 1, #funded, 10) with
+		request = #page({
+			order_id = "order-c1";
+			kind = #purchase;
+			target;
+			payer;
+			email = null;
+			money = { cycles = 10; price_cents = 100; cycles_per_usd = 1 };
+			description = "d";
+			promotion_code = ?"ZZCGPIYQ";
+			save_card = false;
+			success_url = "https://console.example/ok";
+			cancel_url = "https://console.example/back";
+			expires_at = null;
+		});
+		promotion_code_id = ?"promo_1";
+	};
+	let view = Orders.view(page);
+	assert view.promotion_code == ?"ZZCGPIYQ";
+	assert view.promotion_code_id == ?"promo_1";
+	assert view.status.target.engine_id == "eng-1";
 };
 
 // The email a confirmation records: the page's own first, then what Stripe

@@ -161,6 +161,11 @@ module {
 		refunds = order.refunds;
 		dispute = order.dispute;
 		review_reason = order.review_reason;
+		promotion_code = switch (order.request) {
+			case (#page args) args.promotion_code;
+			case (#charge _) null;
+		};
+		promotion_code_id = order.promotion_code_id;
 	};
 
 	/// The payer's email of an order, as a confirmation records it: what

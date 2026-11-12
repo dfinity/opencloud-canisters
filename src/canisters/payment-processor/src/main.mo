@@ -479,6 +479,15 @@ shared actor class PaymentProcessor(initArgs : ?Types.InitArgs) = self {
 		#ok(());
 	};
 
+	public shared query ({ caller }) func getRoles() : async Types.Result<Types.Roles> {
+		switch (requireController(caller)) { case (#err e) return #err(e); case (#ok) {} };
+		#ok({
+			backends = Array.fromIter(Map.keys(backends));
+			admins = Array.fromIter(Map.keys(admins));
+			auditors = Array.fromIter(Map.keys(auditors));
+		});
+	};
+
 	public shared ({ caller }) func setSettings(args : Types.SettingsArgs) : async Types.Result<()> {
 		switch (requireController(caller)) { case (#err e) return #err(e); case (#ok) {} };
 		switch (settingsProblem(args)) {
@@ -4508,6 +4517,7 @@ shared actor class PaymentProcessor(initArgs : ?Types.InitArgs) = self {
 			#manage : () -> Api.ManageArgs;
 			#setPaused : () -> Bool;
 			#setRoles : () -> Types.RolesArgs;
+			#getRoles : () -> ();
 			#setSettings : () -> Types.SettingsArgs;
 			#setStripeSecrets : () -> Types.StripeSecretsArgs;
 			#setTopupMode : () -> Types.TopupMode;
@@ -4537,7 +4547,7 @@ shared actor class PaymentProcessor(initArgs : ?Types.InitArgs) = self {
 			// an argument the size of one.
 			case (#fund _ or #setTopup _ or #manage _ or #refreshSavedMethod _) not Principal.isAnonymous(caller) and arg.size() <= MAX_API_ARG_BYTES;
 			case (#getApiDoc _ or #status _ or #quote _ or #fundingStatus _ or #getTopup _ or #savedMethod _ or #payments _) arg.size() <= MAX_API_ARG_BYTES;
-			case (#setPaused _ or #setRoles _ or #setSettings _ or #setStripeSecrets _) isController(caller);
+			case (#setPaused _ or #setRoles _ or #getRoles _ or #setSettings _ or #setStripeSecrets _) isController(caller);
 			case (#setTopupMode _ or #runTopup _ or #importPayers _ or #forgetPayerEmail _ or #reviewOrder _ or #runWorker _ or #withdraw _) isAdmin(caller);
 			case (#importTopups _) isAdmin(caller) and arg.size() <= MAX_IMPORT_ARG_BYTES;
 			case (#importPayments _) isAdmin(caller) and arg.size() <= MAX_IMPORT_ARG_BYTES;

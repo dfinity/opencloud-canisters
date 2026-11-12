@@ -261,6 +261,13 @@ type RolesArgs = record {
 	auditors : opt vec principal;
 };
 
+// The stored role lists, as setRoles replaces them.
+type Roles = record {
+	backends : vec principal;
+	admins : vec principal;
+	auditors : vec principal;
+};
+
 // Every field opt: null keeps what is stored.
 type SettingsArgs = record {
 	// The processor's name as the console shows it ("DFINITY Foundation").
@@ -532,6 +539,10 @@ type Order = record {
 	refunds : vec Refund;
 	dispute : opt Dispute;
 	review_reason : opt text;
+	// The code the payer applied on the page, trimmed; null for none.
+	promotion_code : opt text;
+	// Stripe's id of that code (promo_...); null for none.
+	promotion_code_id : opt text;
 };
 
 type ReviewDecision = variant { fund; cancel };
@@ -623,6 +634,7 @@ type TransformArgs = record {
 // --- results ---
 
 type UnitResult = variant { ok; err : Error };
+type RolesResult = variant { ok : Roles; err : Error };
 type NatResult = variant { ok : nat; err : Error };
 type ImportResult = variant { ok : vec ImportedCard; err : Error };
 type OrderResult = variant { ok : Order; err : Error };
@@ -672,6 +684,8 @@ service : (opt InitArgs) -> {
 	// --- controllers ---
 	setPaused : (bool) -> (UnitResult);
 	setRoles : (RolesArgs) -> (UnitResult);
+	// The stored role lists, to edit one before setRoles replaces it.
+	getRoles : () -> (RolesResult) query;
 	setSettings : (SettingsArgs) -> (UnitResult);
 	setStripeSecrets : (StripeSecretsArgs) -> (UnitResult);
 
