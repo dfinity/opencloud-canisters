@@ -1439,6 +1439,23 @@ shared actor class EngineOperator(
 		{ claimed = ?Option.isSome(c.claimedAt); claimed_at = c.claimedAt; checked_at = ?c.checkedAt };
 	};
 
+	// --- IIG account ----------------------------------------------------------
+
+	/// ManageInference, like `getCaffeineAccount`: the balance, the spend and the last calls.
+	public shared ({ caller }) func getIigAccount() : async Types.Result<Types.HttpReply> {
+		if (not acl.hasPermission(members, caller, #ManageInference)) return #err(#Unauthorized);
+		let ?key = providerInferenceKey(Inference.IIG) else return #err(noIigAccountError());
+		let ?provider = Inference.get(inferenceProviders, Inference.IIG) else {
+			return #err(#BadRequest("iig is not an inference provider of this engine"));
+		};
+		try {
+			let reply = await Inference.outcall(Iig.accountRequest(provider.baseUrl, key));
+			#ok({ status = ?reply.status; body = ?reply.body });
+		} catch (e) {
+			#err(#Internal("the outcall to iig failed: " # Error.message(e)));
+		};
+	};
+
 	// --- inference ------------------------------------------------------------
 	//
 	// `inference_request` serves canisters on this engine only (see
@@ -1644,7 +1661,7 @@ shared actor class EngineOperator(
 
 	/// Mint a new `cic_` for this operator and store it. Caffeine's body stays
 	/// here, on every status, so the key can never reach a caller.
-	public shared ({ caller }) func renewCaffeineInferenceKey() : async Types.Result<Types.CaffeineReply> {
+	public shared ({ caller }) func renewCaffeineInferenceKey() : async Types.Result<Types.HttpReply> {
 		if (not acl.hasPermission(members, caller, #ManageInference)) {
 			return #err(#Unauthorized);
 		};
@@ -1652,7 +1669,7 @@ shared actor class EngineOperator(
 	};
 
 	/// The one path to a new `cic_`, for the renewal and the timer.
-	func mintCaffeineKey() : async* Types.Result<Types.CaffeineReply> {
+	func mintCaffeineKey() : async* Types.Result<Types.HttpReply> {
 		if (caffeineKeyRenewing) return #err(#BadRequest("a key renewal is running"));
 		caffeineKeyRenewing := true;
 		try {

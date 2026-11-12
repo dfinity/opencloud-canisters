@@ -329,10 +329,10 @@ type InferenceResponse = record {
 };
 type InferenceResponseResult = variant { ok : InferenceResponse; err : Error };
 
-// Caffeine's answer as it came, any status included. renewCaffeineInferenceKey
-// never fills body.
-type CaffeineReply = record { status : opt nat; body : opt blob };
-type CaffeineReplyResult = variant { ok : CaffeineReply; err : Error };
+// A provider's answer as it came, any status included: IIG's account view, or
+// Caffeine's (renewCaffeineInferenceKey never fills body).
+type HttpReply = record { status : opt nat; body : opt blob };
+type HttpReplyResult = variant { ok : HttpReply; err : Error };
 // inference_key_refused: Caffeine answered the last inference call that used the
 // operator's cic_ with a 401.
 type CaffeineAccountReply = record {
@@ -1002,6 +1002,12 @@ service : (opt InitArgs) -> {
 	createIigClaim : () -> (CreateIigClaimResponse);
 	getIigClaim : () -> (GetIigClaimResponse) query;
 	refreshIigClaim : () -> (GetIigClaimResponse);
+	// IIG's view of the engine's account (GET /v1/account), read with its key:
+	// JSON with the balance (balanceMicroUsd), the spend and the last calls.
+	// ManageInference (owner, engine admin, platform admin), else Unauthorized.
+	// Without an IIG account or the iig provider, err = BadRequest; a failed
+	// outcall is err = Internal.
+	getIigAccount : () -> (HttpReplyResult);
 
 	// Inference, every provider speaking the OpenAI wire format. Only
 	// canisters on this engine may call inference_request, and only the
@@ -1032,7 +1038,7 @@ service : (opt InitArgs) -> {
 	// revoked key. A timer does the same only for a missing key. A second
 	// call while one runs is err = BadRequest. A 200 without a readable
 	// key is err = Internal.
-	renewCaffeineInferenceKey : () -> (CaffeineReplyResult);
+	renewCaffeineInferenceKey : () -> (HttpReplyResult);
 	// Platform admin only.
 	setCaffeineAccountApi : (SetCaffeineAccountApiArgs) -> (UnitResult);
 

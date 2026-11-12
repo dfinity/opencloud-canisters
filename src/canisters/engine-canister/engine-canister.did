@@ -624,7 +624,10 @@ type BilledEnginesPage = record {
 // parameters; an Active subscription's quote reserves the nodes of a pending
 // addition (reserveNodes), with the two build fields empty. The activation
 // consumes the engine's quote, a join consumes the addition's, and a lapsed
-// quote holds nothing from the instant it lapses.
+// quote holds nothing from the instant it lapses. With
+// getReservationsHoldNodes false, an engine's quote holds its nodes only once
+// its account covers it (buyEngine pays and starts it in one call); an
+// addition's holds them either way.
 type Quote = record {
 	subscription_id : SubscriptionId;
 	engine_id : EngineId;
@@ -642,6 +645,53 @@ type Quote = record {
 	// Empty on an addition's reservation.
 	replica_version : text;
 	extra_subnet_admins : vec principal;
+};
+
+// The cycles ledger's refusal of an icrc2_transfer_from (ICRC-2).
+type TransferFromError = variant {
+	BadFee : record { expected_fee : nat };
+	BadBurn : record { min_burn_amount : nat };
+	InsufficientFunds : record { balance : nat };
+	InsufficientAllowance : record { allowance : nat };
+	TooOld;
+	CreatedInFuture : record { ledger_time : nat64 };
+	Duplicate : record { duplicate_of : nat };
+	TemporarilyUnavailable;
+	GenericError : record { error_code : nat; message : text };
+};
+
+// buyEngine's arguments: the reserved engine, and the transfer that pays for
+// it, taken from the caller's account out of an allowance the caller gave
+// this canister (icrc2_approve on the cycles ledger).
+type BuyEngineArgs = record {
+	engine_id : EngineId;
+	// Cycles taken into the engine's billing account: at least the quote's
+	// required; more is runway.
+	amount : CyclesAmount;
+	// The caller's subaccount they come from; null is the default one.
+	from_subaccount : opt blob;
+	// The subaccount of this canister the allowance names as spender; null is
+	// the default one.
+	spender_subaccount : opt blob;
+	// The ledger fee the caller pays on top; null is the ledger's.
+	fee : opt nat;
+	memo : opt blob;
+	// The transfer's deduplication time (nanoseconds since the epoch). With
+	// it, a call repeated with the same caller, engine and time answers what
+	// the first did rather than paying again.
+	created_at_time : opt nat64;
+};
+
+// buyEngine's answer. bought: the cycles landed at block and the engine is
+// built from them. nodes_taken: some of the quote's nodes are someone else's,
+// nothing is built and nothing kept - returned is the block that sent the
+// cycles back when another buyer took the nodes while they were being taken.
+// transfer_failed: the ledger refused the transfer, nothing moved.
+type BuyEngineResult = variant {
+	bought : record { subscription_id : SubscriptionId; block : nat };
+	nodes_taken : record { nodes : vec principal; returned : opt nat };
+	transfer_failed : TransferFromError;
+	err : EngineError;
 };
 
 type ReserveEngineArgs = record {
@@ -1568,7 +1618,17 @@ service : (InitArgs) -> {
 	// gross - the guarantee floor, no more) starts the engine, even past
 	// expires_at: it builds the subnet, opens cycle 0 and prepays its first
 	// day. Only an account still short after expires_at lapses. The quote
-	// holds its nodes until then.
+	// holds its nodes until then (with getReservationsHoldNodes false, see
+	// Quote; buyEngine pays and starts it in one call).
+	// A covered quote some of whose nodes someone else holds is not built:
+	// the tick answers BadRequest opening "nodes_taken: " with those nodes,
+	// and the reservation waits, Pending, for its owner to move it.
+	// Re-requesting the owner's Pending reservation on another node set moves
+	// it onto those nodes - priced now, standing an hour from now, on the same
+	// subscription and so the same billing account, its name, replica version
+	// and subnet admins unchanged - when getReservationsHoldNodes is false or
+	// some of its nodes are taken; otherwise a live quote is answered
+	// unchanged.
 	// reserveEngine: any signed-in principal, for themselves - the owner is
 	// then the caller whatever the argument says, the id has to be the
 	// console's engine-<uuid v4>, and their reservations are held to
@@ -1596,7 +1656,9 @@ service : (InitArgs) -> {
 	// terminated Cancelled (UserCanceled on the log), the nodes free at
 	// once; a running engine's addition is simply released. A funded engine
 	// waiting on its build is refused: its build is owed, so delete the
-	// engine instead. NotFound when nothing is reserved.
+	// engine instead. So is a pending engine whose account covers the quote,
+	// or one a buyEngine is paying for this moment (BadRequest, retry).
+	// NotFound when nothing is reserved.
 	cancelReservation : (EngineId) -> (QuoteResult);
 	// forceTerminateManagedSubscription is the platform-admin teardown: the
 	// subnet is deleted, every guarantee still running is paid at once, the
@@ -1686,6 +1748,35 @@ service : (InitArgs) -> {
 	// BadRequest). A lower limit ends no reservation that stands.
 	setReservationLimits : (ReservationLimits) -> (UnitResult);
 	getReservationLimits : () -> (ReservationLimits) query;
+	// Whether an unpaid engine reservation holds its nodes (platform admin to
+	// set; open to read). true, the default: from the moment it is made until
+	// a tick starts or lapses it. false: only once its account covers it, so
+	// listHeldNodeIds and listAvailableNodes leave unpaid reservations' nodes
+	// free, a reserve holds no node while it runs, and the first buyer to pay
+	// gets them. An addition's reservation holds its nodes either way.
+	setReservationsHoldNodes : (bool) -> (UnitResult);
+	getReservationsHoldNodes : () -> (bool) query;
+	// Buy a reserved engine: take amount cycles from the caller's account into
+	// the engine's billing account (icrc2_transfer_from, out of an allowance
+	// the caller gave this canister and spender_subaccount) and start the
+	// engine on them. The quote has to stand (else BadRequest opening
+	// "quote_expired:") and amount cover its required. In order: its nodes
+	// checked (someone else's: nodes_taken; another purchase collecting for
+	// them right now: BadRequest "another write is in flight", ask again);
+	// the caller's allowance and balance read (short of amount and its fee:
+	// transfer_failed, nothing held, so no one claims a node without the
+	// cycles to pay); the nodes checked again and claimed for this call alone;
+	// the cycles taken, and the engine made ReadyToCreate in the message they
+	// land in. Two buyers never both pay for a node. Nodes found taken once
+	// the cycles landed all the same are answered nodes_taken with the block
+	// that sent the cycles back, the ledger's fee less. A refused transfer is
+	// transfer_failed, nothing moved. Anyone may pay for a reservation; the
+	// engine is its owner's. With created_at_time, a call repeated with the
+	// same caller, engine and time answers what the first did (a purchase
+	// that bought its engine, however late), one made while the first is
+	// still running is told to ask again (BadRequest "another write is in
+	// flight"), and the ledger deduplicates the transfer on it.
+	buyEngine : (BuyEngineArgs) -> (BuyEngineResult);
 	// Every parked engine - drained under deferred_delete, or a build
 	// fence's orphan the controller refused: which subnet, why, and since
 	// when (platform admin).

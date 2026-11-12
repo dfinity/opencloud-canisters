@@ -47,6 +47,7 @@ import Operators "./Operators";
 import OperatorUpgrades "./OperatorUpgrades";
 import Payments "./Payments";
 import Proxies "./Proxies";
+import Purchases "./Purchases";
 import Rates "./Rates";
 import Registry "./Registry";
 import RegistryMirror "./RegistryMirror";
@@ -228,6 +229,13 @@ shared ({ caller = installer }) actor class EngineCanister(
 	// public table.
 	var customerPrices : Marketplace.CustomerPrices;
 
+	// Whether an unpaid engine reservation holds its nodes
+	// (`setReservationsHoldNodes`), and what each `buyEngine` did with the
+	// cycles it took (`Purchases`) — supplied by the
+	// `20261111_000100_EnginePurchases` migration: on, none.
+	var reservationsHoldNodes : Bool;
+	var purchases : Purchases.Store;
+
 	// Services — each binds the state slice it owns once, here, so the
 	// endpoints below call `engineService.get(id)` rather than threading
 	// four stores through every call. Declared AFTER the stable vars they
@@ -300,9 +308,41 @@ shared ({ caller = installer }) actor class EngineCanister(
 		};
 	};
 
+	// How many purchases still owe their cycles back: counted from
+	// `purchases` the first time it is asked (an upgrade forgets it), then
+	// kept as returns are recorded and land. Almost always 0, so a
+	// reservation's hold check — run for every pending reservation by the
+	// free-node lists, queries included — reads no purchase at all.
+	transient var owedReturns : ?Nat = null;
+
+	/// [Purchases.owedReturn], read only while some return is owed.
+	private func owedReturnOf(id : Types.SubscriptionId) : ?{
+		nodes : [Principal];
+		amount : Nat;
+		returns : Nat;
+	} {
+		let count = switch (owedReturns) {
+			case (?c) c;
+			case null {
+				let c = Purchases.owed(purchases).size();
+				owedReturns := ?c;
+				c;
+			};
+		};
+		if (count == 0) null else Purchases.owedReturn(purchases, id);
+	};
+
+	/// One return more owed (`+1`), or one fewer once it landed (`-1`).
+	private func noteOwedReturns(delta : Int) {
+		switch (owedReturns) {
+			case (?c) owedReturns := ?(if (delta > 0) c + 1 else if (c > 0) Nat.sub(c, 1) else 0);
+			case null ();
+		};
+	};
+
 	// The canister-managed lifecycle. `engineController`, `cyclesLedger`,
-	// `ledgerFee` and `featureFlags` are reassigned, so they reach it as
-	// accessors.
+	// `ledgerFee`, `featureFlags` and `reservationsHoldNodes` are reassigned,
+	// so they reach it as accessors.
 	transient let lifecycle = Lifecycle.Service(
 		engineService,
 		subscriptionService,
@@ -317,6 +357,12 @@ shared ({ caller = installer }) actor class EngineCanister(
 			ledger = requireLedger;
 			ledgerFee = func() : Types.CyclesAmount = ledgerFee;
 			flags = func() : Types.FeatureFlags = featureFlags;
+			reservationsHoldNodes = func() : Bool = reservationsHoldNodes;
+			owedReturn = func(id : Types.SubscriptionId) : ?{
+				nodes : [Principal];
+				amount : Nat;
+				returns : Nat;
+			} = owedReturnOf(id);
 			self = func() : Principal = Principal.fromActor(self);
 			now = func() : Types.Timestamp = Int.toInt64(Time.now());
 		}
@@ -2117,6 +2163,7 @@ shared ({ caller = installer }) actor class EngineCanister(
 		let begun = now();
 		try {
 			lifecycle.retainReadings();
+			await* sendOwedReturns();
 			let ids = lifecycle.trackedIds();
 			var ticked = 0;
 			var failed = 0;
@@ -2151,8 +2198,10 @@ shared ({ caller = installer }) actor class EngineCanister(
 						case (#err e) {
 							// A reservation its buyer has not paid for yet: the tick
 							// read the account and found the quote uncovered, which
-							// is what the tick is for. A direct caller is told so.
-							if (Lifecycle.isShortOfQuote(e)) {
+							// is what the tick is for. Or one paid for whose nodes
+							// were taken meanwhile, which waits for its buyer to
+							// reserve other nodes. A direct caller is told so.
+							if (Lifecycle.isShortOfQuote(e) or Lifecycle.isNodesTaken(e)) {
 								ticked += 1;
 								telemetry.tick(#ok);
 							} else {
@@ -2567,7 +2616,9 @@ shared ({ caller = installer }) actor class EngineCanister(
 	/// how soon they reserve again after cancelling many. A platform admin
 	/// reserves for the owner it names, unbounded, as the backend's checkout
 	/// does. An id another owner's record holds is refused, whatever became
-	/// of that record.
+	/// of that record. The owner's own pending reservation asked for on other
+	/// nodes moves onto them when [movableReservation] says it may, keeping
+	/// its subscription and so its account.
 	public shared ({ caller }) func reserveEngine(
 		owner : Principal,
 		args : Types.ReserveEngineArgs
@@ -2579,24 +2630,28 @@ shared ({ caller = installer }) actor class EngineCanister(
 		if (args.node_ids.size() < Billing.MIN_NODES) {
 			return #err(#BadRequest("an engine needs at least " # Nat.toText(Billing.MIN_NODES) # " nodes"));
 		};
-		// A standing reservation is its owner's: answered to them (a retry
-		// keeps its price and its hold), never to anyone else, who would read
-		// another user's quote off an id they guessed.
-		switch (standingReservationFor(args.id, effectiveOwner)) {
-			case (#err e) return #err(e);
-			case (#ok(?q)) return #ok(q);
-			case (#ok null) ();
+		let moving = movableReservation(args.id, effectiveOwner, args.node_ids);
+		if (Option.isNull(moving)) {
+			// A standing reservation is its owner's: answered to them (a retry
+			// keeps its price and its hold), never to anyone else, who would
+			// read another user's quote off an id they guessed.
+			switch (standingReservationFor(args.id, effectiveOwner)) {
+				case (#err e) return #err(e);
+				case (#ok(?q)) return #ok(q);
+				case (#ok null) ();
+			};
+			if (takenByAnother(args.id, effectiveOwner)) return #err(#AlreadyExists);
+			// Before anything under the id is cleared: a refusal after that
+			// would leave the id free for anyone.
+			switch (engineService.checkNew(args.id, args.metadata)) {
+				case (#err e) return #err(e);
+				case (#ok()) ();
+			};
 		};
-		if (takenByAnother(args.id, effectiveOwner)) return #err(#AlreadyExists);
-		// Before anything under the id is cleared: a refusal after that would
-		// leave the id free for anyone.
-		switch (engineService.checkNew(args.id, args.metadata)) {
-			case (#err e) return #err(e);
-			case (#ok()) ();
-		};
-		// A standing reservation was answered above; a new one counts
-		// against the user's limits, with their other reserves in flight, and
-		// joins those until it ends. Checked again where it is persisted.
+		// A standing reservation was answered above; a new one — or one
+		// moved, counted in place of the one it replaces — counts against the
+		// user's limits, with their other reserves in flight, and joins those
+		// until it ends. Checked again where it is persisted.
 		let ticket = if (admin) null else switch (reservationRefusal(caller, args.id, args.node_ids.size(), null)) {
 			case (?e) return #err(e);
 			case null {
@@ -2606,12 +2661,105 @@ shared ({ caller = installer }) actor class EngineCanister(
 				?t;
 			};
 		};
-		try { await* reserveChecked(effectiveOwner, args, caller, ticket) } finally {
+		try {
+			switch (moving) {
+				case (?sub) await* moveReservation(sub, effectiveOwner, args, ticket);
+				case null await* reserveChecked(effectiveOwner, args, caller, ticket);
+			};
+		} finally {
 			switch (ticket) {
 				case (?t) Map.remove(reservesInFlight, Nat.compare, t);
 				case null ();
 			};
 		};
+	};
+
+	/// `owner`'s reservation under `engineId` that a request for `nodeIds`
+	/// moves onto those nodes ([moveReservation]) rather than answering it
+	/// unchanged or deciding it: `#Pending`, its quote standing or ended and
+	/// not decided yet, on another node set, and either
+	/// `reservationsHoldNodes` off — unpaid, it then holds
+	/// nothing, so moving it takes nothing from anyone — or some of its nodes
+	/// held by someone else, which it can never be built on. A reservation
+	/// paid for with cycles whose nodes were taken waits on exactly this: it
+	/// is not built, and its account covering it, it is not cancelled either.
+	private func movableReservation(engineId : Types.EngineId, owner : Principal, nodeIds : [Principal]) : ?Types.Subscription {
+		let ?engine = engineService.get(engineId) else return null;
+		if (not Principal.equal(engine.owner, owner) or Option.isSome(engine.deleted_at)) return null;
+		let ?sub = subscriptionService.forEngine(engineId) else return null;
+		switch (sub.state) {
+			case (#Pending) ();
+			case _ return null;
+		};
+		let ?quote = billingService.quote(sub.id) else return null;
+		if (lifecycle.sameNodeSet(quote.nodes, nodeIds)) return null;
+		if (reservationsHoldNodes and lifecycle.takenFrom(sub, lifecycle.nodeIdsOf(quote)).size() == 0) return null;
+		?sub;
+	};
+
+	/// Move `sub`'s pending reservation onto `args.node_ids`: priced now and
+	/// held from every other engine as a new reservation's are, its quote
+	/// standing `Billing.RESERVATION_VALIDITY_NS` from now. The subscription
+	/// stays, and with it the billing account and whatever it holds; so do
+	/// the engine record, its name, and the quote's replica version and
+	/// subnet admins. The row is claimed until the new quote stands, and
+	/// while quotes hold their nodes the nodes are held from the free-node
+	/// check until the new quote holds them; with `reservationsHoldNodes`
+	/// off the new quote holds nothing, so neither does the move.
+	private func moveReservation(
+		sub : Types.Subscription,
+		owner : Principal,
+		args : Types.ReserveEngineArgs,
+		ticket : ?Nat
+	) : async* Types.Result<Types.Quote> {
+		let holding = reservationsHoldNodes;
+		switch (if (holding) lifecycle.holdToMove(sub, args.node_ids) else lifecycle.refuseToMove(sub, args.node_ids)) {
+			case (#err e) return #err(e);
+			case _ ();
+		};
+		if (not writeClaims.claim(sub.id)) {
+			if (holding) lifecycle.releaseHolds(args.node_ids);
+			return #err(Claims.BUSY);
+		};
+		try { await* moveHeld(sub, owner, args, ticket) } finally {
+			if (holding) lifecycle.releaseHolds(args.node_ids);
+			writeClaims.release(sub.id);
+		};
+	};
+
+	/// The rest of a move, its nodes held and its row claimed.
+	private func moveHeld(
+		sub : Types.Subscription,
+		owner : Principal,
+		args : Types.ReserveEngineArgs,
+		ticket : ?Nat
+	) : async* Types.Result<Types.Quote> {
+		let quoted = switch (await* lifecycle.priceNodes(args.node_ids, owner)) {
+			case (#err e) return #err(e);
+			case (#ok q) q;
+		};
+		// Re-checked: the registry reads above are commit points. The claim
+		// kept every tick, cancel and purchase off the row.
+		let old = switch (subscriptionService.get(sub.id), billingService.quote(sub.id)) {
+			case (?{ state = #Pending }, ?q) q;
+			case _ return #err(#BadRequest("the reservation ended meanwhile; reserve the engine again"));
+		};
+		if (Option.isSome(ticket)) switch (reservationRefusal(owner, args.id, args.node_ids.size(), ticket)) {
+			case (?e) return #err(e);
+			case null ();
+		};
+		let at = now();
+		let quote : Types.Quote = {
+			old with
+			nodes = quoted;
+			required = lifecycle.daysCost(quoted, Billing.GUARANTEE_DAYS);
+			expires_at = at + Billing.RESERVATION_VALIDITY_NS;
+			created_at = at;
+		};
+		billingService.putQuote(quote);
+		let leaving = Array.filter<Principal>(lifecycle.nodeIdsOf(old), func(n) = not Array.any<Principal>(args.node_ids, func(m) = Principal.equal(m, n)));
+		ignore engineService.updateNodeIds(sub.engine_id, args.node_ids, leaving);
+		#ok(quote);
 	};
 
 	/// The rest of a reserve, its limits checked and its ticket held while it
@@ -2632,9 +2780,19 @@ shared ({ caller = installer }) actor class EngineCanister(
 			case (#ok()) ();
 		};
 		if (Option.isSome(engineService.get(args.id)) and Option.isNull(lapsedReservation(args.id))) return #err(#AlreadyExists);
-		// The nodes are held from here until the quote holds them, so a
-		// reserve or a join racing this one over the same nodes is refused
-		// rather than both coming back with a quote.
+		// While quotes hold their nodes, the nodes are held from here until
+		// the quote holds them, so a reserve or a join racing this one over
+		// the same nodes is refused rather than both coming back with a
+		// quote. With `reservationsHoldNodes` off the quote holds nothing, so
+		// neither does the reserve: two buyers may be quoted the same nodes,
+		// and the first to pay for them (`buyEngine`) gets them.
+		if (not reservationsHoldNodes) {
+			switch (lifecycle.refuseHeldNodes(args.node_ids, null)) {
+				case (#err e) return #err(e);
+				case _ ();
+			};
+			return await* reserveHeld(owner, args, caller, ticket);
+		};
 		switch (lifecycle.hold(args.node_ids, null)) {
 			case (#err e) return #err(e);
 			case _ ();
@@ -3493,6 +3651,356 @@ shared ({ caller = installer }) actor class EngineCanister(
 	/// to anyone, like the prices.
 	public query func getReservationLimits() : async Types.ReservationLimits {
 		reservationLimits;
+	};
+
+	// --- reservations and purchases ---
+
+	/// Whether an unpaid engine reservation holds its nodes. On, the
+	/// default, its quote holds them from the moment it is made until a tick
+	/// starts the engine or lapses it. Off, it holds them only once its
+	/// account covers it: nodes stay on the market until someone pays for
+	/// them, and `buyEngine` is how a buyer pays and gets them in one call.
+	/// An addition's reservation on a running engine holds its nodes either
+	/// way. Applies at once to every reservation standing. Platform-admin
+	/// only.
+	public shared ({ caller }) func setReservationsHoldNodes(on : Bool) : async Types.Result<()> {
+		if (not authService.isPlatformAdmin(caller)) return #err(#Unauthorized);
+		reservationsHoldNodes := on;
+		#ok(());
+	};
+
+	/// `setReservationsHoldNodes`' switch. Open to anyone, like the limits.
+	public query func getReservationsHoldNodes() : async Bool {
+		reservationsHoldNodes;
+	};
+
+	transient let QUOTE_EXPIRED = "quote_expired: the reservation's quote has ended; reserve the engine again";
+
+	/// Buy a reserved engine: take `amount` cycles from the caller's account
+	/// into the engine's billing account, out of an allowance the caller gave
+	/// this canister (`icrc2_approve` on the cycles ledger, spender this
+	/// canister and `spender_subaccount`), and start the engine on them. The
+	/// quote has to stand and `amount` cover its `required`. In order:
+	/// - its nodes checked: someone else's is `nodes_taken`, one another
+	///   purchase is collecting for right now `Claims.BUSY` (ask again);
+	/// - the caller's money read on the ledger: an allowance or a balance
+	///   short of `amount` and its fee is `transfer_failed`, and nothing is
+	///   held — so no one claims a node without the cycles to pay for it;
+	/// - the nodes checked again and claimed for this call alone, so a second
+	///   purchase of any of them in these seconds is `Claims.BUSY` before it
+	///   takes anything;
+	/// - the cycles taken: the engine starts (`#ReadyToCreate`) in the
+	///   message they land in, and the claim ends with the call. A refused
+	///   transfer is `transfer_failed`, nothing moved.
+	/// So two buyers never both pay for a node. Should the nodes be found
+	/// taken once the cycles landed all the same, they go straight back, the
+	/// ledger's fee less (`nodes_taken` with the block). Anyone may pay for a
+	/// reservation; the engine is its owner's. With `created_at_time`, a call
+	/// repeated with the same caller, engine and time answers what the first
+	/// did (`Purchases`), one made while the first is still running is
+	/// `Claims.BUSY`, and the ledger deduplicates the transfer on it: a caller
+	/// that lost an answer asks again with the same arguments.
+	public shared ({ caller }) func buyEngine(args : Types.BuyEngineArgs) : async Types.BuyEngineResult {
+		if (Principal.isAnonymous(caller)) return #err(#Unauthorized);
+		switch (args.created_at_time) {
+			case (?t) {
+				let k = Purchases.key(caller, args.engine_id, t);
+				switch (Map.get(purchases, Text.compare, k)) {
+					case (?p) return await* answerPurchase(k, p, false);
+					case null ();
+				};
+				// A repeat that arrives while the first is still running — its
+				// caller's wait timed out and it asked again — is busy, asked
+				// again: never refused off a state the first is about to
+				// change (its reservation started, the caller's allowance or
+				// balance spent), which its caller would read as nothing bought.
+				if (Map.containsKey(buysInFlight, Text.compare, k)) return #err(Claims.BUSY);
+				Map.add(buysInFlight, Text.compare, k, ());
+				try { await* buyChecked<system>(caller, args, ?k) } finally {
+					Map.remove(buysInFlight, Text.compare, k);
+				};
+			};
+			case null await* buyChecked<system>(caller, args, null);
+		};
+	};
+
+	/// The purchases `buyEngine` is making now, by their key (caller, engine
+	/// and time), so that a repeat never runs beside the first.
+	transient let buysInFlight = Map.empty<Text, ()>();
+
+	/// `buyEngine` past its repeat checks: the purchase under `key` (none
+	/// without a time) is this call's alone.
+	private func buyChecked<system>(caller : Principal, args : Types.BuyEngineArgs, key : ?Text) : async* Types.BuyEngineResult {
+		switch (buyable(args)) {
+			case (#ok _) ();
+			case (#refused r) return r;
+		};
+		let ledger = switch (requireLedger()) {
+			case (#ok l) l;
+			case (#err e) return #err(e);
+		};
+		// The money first: no one claims a node without the cycles to pay
+		// for it.
+		let need = args.amount + (switch (args.fee) { case (?f) f; case null ledgerFee });
+		let from = { owner = caller; subaccount = args.from_subaccount };
+		let spender = { owner = Principal.fromActor(self); subaccount = args.spender_subaccount };
+		let (allowance, balance) = try {
+			let allowed = ledger.icrc2_allowance({ account = from; spender });
+			let held = ledger.icrc1_balance_of(from);
+			(await allowed, await held);
+		} catch (e) {
+			return #err(#Internal("the cycles ledger could not be read: " # Error.message(e)));
+		};
+		let usable = switch (allowance.expires_at) {
+			case (?at) if (Nat64.toNat(at) <= Int.abs(Time.now())) 0 else allowance.allowance;
+			case null allowance.allowance;
+		};
+		if (usable < need) return #transfer_failed(#InsufficientAllowance({ allowance = usable }));
+		if (balance < need) return #transfer_failed(#InsufficientFunds({ balance }));
+		// Checked again: the reads awaited. Then the row and the nodes are
+		// claimed in this same message, so nothing slips in between.
+		let (sub, nodes) = switch (buyable(args)) {
+			case (#ok c) c;
+			case (#refused r) return r;
+		};
+		if (not writeClaims.claim(sub.id)) return #err(Claims.BUSY);
+		switch (lifecycle.holdToBuy(sub, nodes)) {
+			case (#err _) {
+				writeClaims.release(sub.id);
+				return #err(Claims.BUSY);
+			};
+			case (#ok _) ();
+		};
+		let answer = try { await* buyClaimed(caller, args, key, sub, ledger) } finally {
+			lifecycle.releaseHolds(nodes);
+			writeClaims.release(sub.id);
+		};
+		switch (answer) {
+			case (#bought { subscription_id }) startSoon<system>(subscription_id);
+			case _ ();
+		};
+		answer;
+	};
+
+	/// Whether `args` may buy its engine now, before and after the reads of
+	/// `buyEngine`: the reservation `#Pending`, no cycles of a beaten purchase
+	/// still owed back from its account, its quote standing and covered by
+	/// `amount`, and its nodes neither someone else's (`nodes_taken`) nor
+	/// claimed by another purchase collecting right now (`Claims.BUSY`). The
+	/// reservation and its quote's nodes, or the answer that refuses it.
+	private func buyable(args : Types.BuyEngineArgs) : {
+		#ok : (Types.Subscription, [Principal]);
+		#refused : Types.BuyEngineResult;
+	} {
+		let ?sub = subscriptionService.forEngine(args.engine_id) else return #refused(#err(#NotFound));
+		switch (sub.state) {
+			case (#Pending) ();
+			case _ return #refused(#err(#BadRequest("the engine is not a reservation waiting for its payment")));
+		};
+		// Cycles a beaten purchase left on the account are owed back before
+		// anyone buys the reservation, so nothing it builds can spend them:
+		// asked again shortly, like a write in flight. A repeat of that
+		// purchase is answered from its record before this.
+		if (owedReturnOf(sub.id) != null) return #refused(#err(Claims.BUSY));
+		let ?quote = billingService.quote(sub.id) else return #refused(#err(#BadRequest(QUOTE_EXPIRED)));
+		if (not Billing.isLive(quote, now())) return #refused(#err(#BadRequest(QUOTE_EXPIRED)));
+		if (args.amount < quote.required) {
+			return #refused(#err(#BadRequest("the amount is below the quote's required " # Nat.toText(quote.required) # " cycles")));
+		};
+		let nodes = lifecycle.nodeIdsOf(quote);
+		let taken = lifecycle.takenToBuy(sub, nodes);
+		if (taken.size() > 0) return #refused(#nodes_taken({ nodes = taken; returned = null }));
+		if (lifecycle.claimedInFlight(nodes) or writeClaims.inFlight(sub.id)) return #refused(#err(Claims.BUSY));
+		#ok((sub, nodes));
+	};
+
+	/// The rest of `buyEngine`, its checks passed and its row claimed, so no
+	/// tick, cancel or other purchase moves the reservation meanwhile.
+	private func buyClaimed(
+		caller : Principal,
+		args : Types.BuyEngineArgs,
+		key : ?Text,
+		sub : Types.Subscription,
+		ledger : Ledger.Ledger
+	) : async* Types.BuyEngineResult {
+		let from = { owner = caller; subaccount = args.from_subaccount };
+		let answer = try {
+			await ledger.icrc2_transfer_from({
+				spender_subaccount = args.spender_subaccount;
+				from;
+				to = lifecycle.billingLedgerAccount(sub.id);
+				amount = args.amount;
+				fee = args.fee;
+				memo = args.memo;
+				created_at_time = args.created_at_time;
+			});
+		} catch (e) {
+			return #err(#Internal("cycles ledger icrc2_transfer_from failed: " # Error.message(e)));
+		};
+		let block = switch (answer) {
+			case (#Ok b) b;
+			// The same transfer landed before, under a record no longer kept:
+			// the cycles are on the account, and are decided now.
+			case (#Err(#Duplicate { duplicate_of })) duplicate_of;
+			case (#Err e) return #transfer_failed(e);
+		};
+		// Nothing awaited since the transfer's answer: the nodes checked here
+		// are the ones the engine starts on, in this same message.
+		lifecycle.forgetReading(sub.id);
+		let purchaseKey = switch (key) {
+			case (?k) k;
+			case null Purchases.blockKey(caller, args.engine_id, block);
+		};
+		let at = now();
+		let taken = switch (subscriptionService.get(sub.id), billingService.quote(sub.id)) {
+			case (?current, ?quote) {
+				let nodes = lifecycle.takenToBuy(current, lifecycle.nodeIdsOf(quote));
+				let pending = switch (current.state) {
+					case (#Pending) true;
+					case _ false;
+				};
+				if (pending and nodes.size() == 0) switch (lifecycle.startBought(current)) {
+					case (#ok _) {
+						Map.add(purchases, Text.compare, purchaseKey, { subscription_id = sub.id; block; outcome = #bought; at });
+						return #bought({ subscription_id = sub.id; block });
+					};
+					case (#err _) nodes;
+				} else nodes;
+			};
+			case _ [];
+		};
+		let back = if (args.amount > ledgerFee) Nat.sub(args.amount, ledgerFee) else 0;
+		let purchase : Types.Purchase = {
+			subscription_id = sub.id;
+			block;
+			outcome = #returned({ nodes = taken; to = from; amount = back; block = null });
+			at;
+		};
+		Map.add(purchases, Text.compare, purchaseKey, purchase);
+		noteOwedReturns(+1);
+		await* answerPurchase(purchaseKey, purchase, true);
+	};
+
+	/// What a recorded purchase answers: bought, or its nodes taken, with the
+	/// block that sent its cycles back — sending them first if that is
+	/// still owed. `claimed`: the caller holds the reservation's write claim
+	/// already (`buyClaimed`); otherwise the send takes it.
+	private func answerPurchase(key : Text, p : Types.Purchase, claimed : Bool) : async* Types.BuyEngineResult {
+		switch (p.outcome) {
+			case (#bought) #bought({ subscription_id = p.subscription_id; block = p.block });
+			case (#returned r) {
+				switch (r.block) {
+					case (?b) #nodes_taken({ nodes = r.nodes; returned = ?b });
+					case null {
+						let sent = if (claimed) await* sendBackClaimed(key) else await* sendBack(key, p.subscription_id);
+						switch (sent) {
+							case (#ok b) #nodes_taken({ nodes = r.nodes; returned = ?b });
+							case (#err e) #err(e);
+						};
+					};
+				};
+			};
+		};
+	};
+
+	/// [sendBackClaimed] under the reservation's write claim: one send of a
+	/// return at a time, whoever asks — a repeat of the purchase, the tick
+	/// pass — so two can never both send it.
+	private func sendBack(key : Text, subscriptionId : Types.SubscriptionId) : async* Types.Result<Nat> {
+		if (not writeClaims.claim(subscriptionId)) return #err(Claims.BUSY);
+		try { await* sendBackClaimed(key) } finally {
+			writeClaims.release(subscriptionId);
+		};
+	};
+
+	/// The ledger keeps a transfer's deduplication time for a day: a return
+	/// still owed past most of that starts a new window ([sendBackClaimed]).
+	transient let RETURN_WINDOW_NS : Int64 = 82_800_000_000_000;
+
+	/// Send a purchase's cycles back from the engine's billing account, its
+	/// record read again under the claim. Sent with the same deduplication
+	/// time every time, so a send that landed is not sent twice. Every send's
+	/// answer is recorded in the message it lands in (the call waits for
+	/// one), and only one send runs at a time, so a return still owed has
+	/// never landed: one owed past most of the ledger's window has its time
+	/// moved to now, written before the send, and every retry deduplicates on
+	/// that one. Recorded once it lands.
+	private func sendBackClaimed(key : Text) : async* Types.Result<Nat> {
+		let ?stored = Map.get(purchases, Text.compare, key) else return #err(#NotFound);
+		let #returned r = stored.outcome else return #err(#BadRequest("nothing to send back"));
+		switch (r.block) {
+			case (?b) return #ok(b);
+			case null ();
+		};
+		if (r.amount == 0) {
+			Map.add(purchases, Text.compare, key, { stored with outcome = #returned({ r with block = ?stored.block }) });
+			noteOwedReturns(-1);
+			return #ok(stored.block);
+		};
+		let ledger = switch (requireLedger()) {
+			case (#ok l) l;
+			case (#err e) return #err(e);
+		};
+		let p = if (now() - stored.at > RETURN_WINDOW_NS) {
+			let renewed = { stored with at = now() };
+			Map.add(purchases, Text.compare, key, renewed);
+			renewed;
+		} else stored;
+		let answer = try {
+			await ledger.icrc1_transfer({
+				from_subaccount = ?Subaccounts.billing(p.subscription_id);
+				to = r.to;
+				amount = r.amount;
+				// The ledger's own fee, never one named: a fee that moved would
+				// otherwise refuse the return on every retry.
+				fee = null;
+				memo = ?Text.encodeUtf8("buyEngine return");
+				created_at_time = ?Purchases.returnTime(p);
+			});
+		} catch (e) {
+			return #err(#Internal("the cycles could not be sent back yet (" # Error.message(e) # "); ask again"));
+		};
+		let block = switch (answer) {
+			case (#Ok b) b;
+			case (#Err(#Duplicate { duplicate_of })) duplicate_of;
+			case (#Err e) return #err(#Internal("the cycles could not be sent back yet (" # Ledger.transferErrorText(e) # "); ask again"));
+		};
+		lifecycle.forgetReading(p.subscription_id);
+		switch (Map.get(purchases, Text.compare, key)) {
+			case (?current) {
+				Map.add(purchases, Text.compare, key, { current with outcome = #returned({ r with block = ?block }) });
+				noteOwedReturns(-1);
+			};
+			case null ();
+		};
+		#ok(block);
+	};
+
+	/// Send the cycles every purchase still owes back, and forget the
+	/// purchases past their keeping: the tick pass, first thing.
+	private func sendOwedReturns() : async* () {
+		Purchases.prune(purchases, now());
+		for ((key, p) in Purchases.owed(purchases).vals()) {
+			switch (await* sendBack(key, p.subscription_id)) {
+				case (#ok _) ();
+				case (#err e) telemetry.log(#tick, "engine-canister: a purchase's cycles are still owed back (" # key # "): " # debug_show (e));
+			};
+		};
+	};
+
+	/// Build a bought engine now rather than at the next pass: its row is
+	/// `#ReadyToCreate`, and the step that builds it is the tick's.
+	private func startSoon<system>(id : Types.SubscriptionId) {
+		ignore Timer.setTimer<system>(
+			#seconds 0,
+			func() : async () {
+				let ?sub = subscriptionService.get(id) else return;
+				if (not writeClaims.claim(id)) return;
+				try { ignore await* lifecycle.drive(sub) } finally {
+					writeClaims.release(id);
+				};
+			}
+		);
 	};
 
 	// --- rollout switches ---

@@ -271,8 +271,9 @@ module {
 	/// `setCaffeineAccountApi` argument.
 	public type SetCaffeineAccountApiArgs = { url : ?Text };
 
-	/// Caffeine's answer. `renewCaffeineInferenceKey` never fills `body`.
-	public type CaffeineReply = { status : ?Nat; body : ?Blob };
+	/// A provider's answer as it came: IIG's account view, or Caffeine's
+	/// (`renewCaffeineInferenceKey` never fills `body`).
+	public type HttpReply = { status : ?Nat; body : ?Blob };
 
 	/// `getCaffeineAccount` result. `inference_key_refused`: Caffeine answered the
 	/// last inference call that used the operator's `cic_` with a 401.

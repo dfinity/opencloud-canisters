@@ -36,8 +36,11 @@ module {
 	/// cannot fund a cancelled order or expire a funded one.
 	public func allowed(from : Types.OrderState, to : Types.OrderState) : Bool {
 		switch (from, to) {
-			case (#open, (#paid or #expired or #cancelled or #needsReview or #requiresAction or #declined)) true;
+			case (#open, (#paid or #expired or #cancelled or #needsReview or #requiresAction or #declined or #authorized)) true;
 			case (#requiresAction, (#paid or #declined or #expired or #cancelled or #needsReview)) true;
+			// Taken, or released. Never to review: a person's `fund` there sends
+			// cycles, and an authorization is not a payment yet.
+			case (#authorized, (#paid or #cancelled)) true;
 			case (#paid, (#funded or #needsReview or #undeliverable or #refunded)) true;
 			case (#undeliverable, (#refunded or #needsReview)) true;
 			case (#funded, #refunded) true;
@@ -60,8 +63,22 @@ module {
 	/// Waiting on the payer or on Stripe: what the confirmation pass reads.
 	public func isOpen(state : Types.OrderState) : Bool = state == #open or state == #requiresAction;
 
-	/// Promised cycles: open, or paid and not yet funded.
-	public func isPromised(state : Types.OrderState) : Bool = isOpen(state) or state == #paid;
+	/// A Checkout page whose payment is not taken yet: open, or its card
+	/// only authorized.
+	public func isUnpaidPage(order : Types.OrderRecord) : Bool {
+		(isOpen(order.state) or order.state == #authorized) and (switch (order.request) { case (#page _) true; case (#charge _) false });
+	};
+
+	/// Promised cycles: paid and not yet funded, or a charge under way (on a
+	/// saved card, or an invoice waiting on its owner). An unpaid page is
+	/// promised only while pages hold the float (`pagesHold`): a processor
+	/// that authorizes payments first holds none, since opening one costs its
+	/// payer nothing and held pages could keep the float from every paying
+	/// buyer. One paid when the float no longer covers it waits for a refill
+	/// (`fundOrder`).
+	public func holdsCycles(order : Types.OrderRecord, pagesHold : Bool) : Bool {
+		order.state == #paid or (isOpen(order.state) and not isUnpaidPage(order)) or (pagesHold and isUnpaidPage(order));
+	};
 
 	/// Something a person should look at: a refund, a dispute, an order in
 	/// review or undeliverable, and one a job left for a person
@@ -182,13 +199,16 @@ module {
 
 	public class Service(orders : Store, refs : Refs, topupDays : TopupDays) {
 
-		/// Orders open or paid and not yet funded, with their cycles; and the
-		/// open ones alone. Transient: rebuilt from the store on upgrade.
+		/// Orders that hold their cycles whatever the pages do
+		/// (`holdsCycles`), and unpaid pages, each with its cycles; and the
+		/// open ones. Transient: rebuilt from the store on upgrade.
 		let promised = Map.empty<Types.OrderId, Nat>();
+		let unpaidPages = Map.empty<Types.OrderId, Nat>();
 		let open = Map.empty<Types.OrderId, ()>();
 
 		func index(order : Types.OrderRecord) {
-			if (isPromised(order.state)) Map.add(promised, Text.compare, order.id, order.cycles) else Map.remove(promised, Text.compare, order.id);
+			if (holdsCycles(order, false)) Map.add(promised, Text.compare, order.id, order.cycles) else Map.remove(promised, Text.compare, order.id);
+			if (isUnpaidPage(order)) Map.add(unpaidPages, Text.compare, order.id, order.cycles) else Map.remove(unpaidPages, Text.compare, order.id);
 			if (isOpen(order.state)) Map.add(open, Text.compare, order.id, ()) else Map.remove(open, Text.compare, order.id);
 		};
 
@@ -205,6 +225,7 @@ module {
 		public func remove(id : Types.OrderId) {
 			Map.remove(orders, Text.compare, id);
 			Map.remove(promised, Text.compare, id);
+			Map.remove(unpaidPages, Text.compare, id);
 			Map.remove(open, Text.compare, id);
 		};
 
@@ -239,13 +260,22 @@ module {
 		/// Whether a top-up of the engine was charged on `paymentMethod` on `day`.
 		public func toppedUpWith(engineId : Types.EngineId, day : Types.Day, paymentMethod : Text) : Bool = Map.containsKey(topupDays, Text.compare, topupDayKey(engineId, day) # "|" # paymentMethod);
 
-		/// Cycles promised and not yet delivered, each with the `fee` its
-		/// transfer will cost on top. A paid order whose transfer is in flight
-		/// is counted here and in the journal both, which only ever
-		/// over-reserves.
+		/// Cycles promised and not yet delivered whatever the pages do, each
+		/// with the `fee` its transfer will cost on top. A paid order whose
+		/// transfer is in flight is counted here and in the journal both, which
+		/// only ever over-reserves.
 		public func committedCycles(fee : Nat) : Nat {
 			var total = 0;
 			for (cycles in Map.values(promised)) total += cycles + fee;
+			total;
+		};
+
+		/// The cycles of the pages not paid yet, each with the `fee` its
+		/// transfer would cost: promised while pages hold the float, else kept
+		/// from a withdrawal only (`Status.withdrawable`).
+		public func unpaidPageCycles(fee : Nat) : Nat {
+			var total = 0;
+			for (cycles in Map.values(unpaidPages)) total += cycles + fee;
 			total;
 		};
 
@@ -260,6 +290,18 @@ module {
 				};
 			};
 			false;
+		};
+
+		/// The pages whose card is authorized and not taken yet.
+		public func authorizedOrders() : [Types.OrderRecord] {
+			let out = List.empty<Types.OrderRecord>();
+			for (id in Map.keys(unpaidPages)) {
+				switch (get(id)) {
+					case (?o) if (o.state == #authorized) List.add(out, o);
+					case null {};
+				};
+			};
+			List.toArray(out);
 		};
 
 		/// The orders waiting on the payer or on Stripe.

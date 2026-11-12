@@ -141,6 +141,12 @@ type FailureCode = variant {
 	not_delivered;
 	expired_method;
 	no_payment_method;
+	// The card was authorized, but another buyer took the purchase's nodes
+	// first: released, nothing charged. Pick other nodes.
+	nodes_taken;
+	// The card was authorized, but the processor could not send the cycles:
+	// released, nothing charged. Try again later.
+	not_accepting;
 	other;
 };
 
@@ -299,6 +305,12 @@ type SettingsArgs = record {
 	// Whether Stripe emails this account's payers (receipts, failed
 	// payments): what status().features.emails says.
 	emails : opt bool;
+	// Whether a page only authorizes the card, taken once the account can
+	// send the cycles and, for a purchase, the engine canister has sold the
+	// engine for them (buyEngine: the cycles taken and its nodes free, none
+	// held meanwhile); an open page then holds nothing of the float. Off (the default), a page takes the payment at once and holds
+	// its cycles from the float while it is open.
+	authorize_payments : opt bool;
 };
 
 type Settings = record {
@@ -315,6 +327,7 @@ type Settings = record {
 	checkout_expiry_seconds : nat;
 	webhook_tolerance_seconds : nat;
 	emails : bool;
+	authorize_payments : bool;
 };
 
 // Sent on install and on every upgrade. Roles replace their lists, settings
@@ -459,6 +472,10 @@ type OrderState = variant {
 	// A charge through an invoice, before one-call charges, waiting on the
 	// cardholder at the invoice's page. A charge now ends declined instead.
 	requiresAction;
+	// A page whose card is authorized and not taken yet: the processor holds
+	// the purchase's nodes and checks its account, then takes the payment
+	// (paid) or releases the card (cancelled).
+	authorized;
 	declined;
 	// Confirmed by the processor's own read; the transfer is journaled.
 	paid;
@@ -726,6 +743,10 @@ service : (opt InitArgs) -> {
 	// Clear a payer's stored email: theirs, and the payer_email of every order
 	// of theirs. It clears the live state, not snapshots taken before it.
 	forgetPayerEmail : (principal) -> (UnitResult);
+	// Decide an order in review: fund (record it paid and send its cycles) or
+	// cancel. Also an authorized purchase whose engine was bought and whose
+	// payment was not taken (review_reason says so): fund records it paid,
+	// sending nothing again; cancel writes it off and releases the card.
 	reviewOrder : (OrderId, ReviewDecision) -> (OrderResult);
 	// The confirmation pass, the job worker and the saved methods to read, now.
 	runWorker : () -> (NatResult);

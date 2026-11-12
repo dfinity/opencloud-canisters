@@ -31,6 +31,10 @@
 ///     running engine is reserved the same way, on a quote of its own, which
 ///     the join consumes. A lapsed quote holds nothing from the instant it
 ///     lapses ([heldNodeIdsExcept]), whether or not anything has dropped it.
+///     With `reservationsHoldNodes` off, an engine's quote holds its nodes
+///     only once its account covers it ([engineQuoteHolds]); `buyEngine`
+///     pays for one and starts it in one call. An addition's holds them as
+///     before.
 ///
 /// Storage helpers mutate the captured maps in place and return the value
 /// they wrote.
@@ -115,6 +119,19 @@ module {
 	/// place the rule is written, so the hold check, the reads and the
 	/// activation agree on the instant a quote lapses.
 	public func isLive(quote : Types.Quote, now : Types.Timestamp) : Bool = now <= quote.expires_at;
+
+	/// Whether a `#Pending` engine's quote holds its nodes. With
+	/// `holdsNodes` (`reservationsHoldNodes`) on, it does until a tick
+	/// decides it. Off, an unpaid reservation holds nothing: only one whose
+	/// account covers it (`balance`, its last reading) does — money landed,
+	/// so the tick that sees it finds the nodes.
+	public func engineQuoteHolds(quote : Types.Quote, holdsNodes : Bool, balance : ?Types.CyclesAmount) : Bool {
+		if (holdsNodes) return true;
+		switch (balance) {
+			case (?b) b >= quote.required;
+			case null false;
+		};
+	};
 
 	/// In the engine's subnet. A node out of it — removed, or torn down with
 	/// the engine — bills only while it is reserved ([isReserved]).
@@ -482,11 +499,12 @@ module {
 			latest;
 		};
 
-		/// Nodes no other engine may quote as of `now`: on a quote that still
-		/// stands ([isLive]), on an engine's own quote not decided yet, in a
-		/// subnet, or reserved for the engine that removed it. A node that
-		/// left is free once its last guaranteed check has been charged. An
-		/// engine's quote (one with no open cycle) keeps its nodes past
+		/// Nodes no other engine may quote as of `now`: on an addition's quote
+		/// that still stands ([isLive]), on an engine's quote that
+		/// `engineHolds` says holds them ([engineQuoteHolds]), in a subnet, or
+		/// reserved for the engine that removed it. A node that left is free
+		/// once its last guaranteed check has been charged. An engine's quote
+		/// (one with no open cycle) that holds keeps its nodes past
 		/// `expires_at` until a tick starts the engine or lapses it, so cycles
 		/// that landed within the hour always find them; an addition's quote
 		/// on a running engine frees its nodes the instant it lapses, whether
@@ -496,10 +514,15 @@ module {
 		/// nodes reserved on the lines it removed, which it may bring back
 		/// into its subnet, and the nodes on its own quote, which its join is
 		/// about to take. `null` holds every engine's nodes.
-		public func heldNodeIdsExcept(rejoining : ?Types.SubscriptionId, now : Types.Timestamp) : [Principal] {
+		public func heldNodeIdsExcept(
+			rejoining : ?Types.SubscriptionId,
+			now : Types.Timestamp,
+			engineHolds : Types.Quote -> Bool
+		) : [Principal] {
 			let out = List.empty<Principal>();
 			for (q in Map.values(quotes)) {
-				if ((isLive(q, now) or not hasOpenCycle(q.subscription_id)) and rejoining != ?q.subscription_id) {
+				let holds = if (hasOpenCycle(q.subscription_id)) isLive(q, now) else engineHolds(q);
+				if (holds and rejoining != ?q.subscription_id) {
 					for (n in q.nodes.vals()) { List.add(out, n.node_id) };
 				};
 			};

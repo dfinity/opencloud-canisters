@@ -1,5 +1,6 @@
-/// The cycles ledger (ICRC-1), as far as the processor uses it: its balance
-/// and one transfer method. Only the fields read are declared.
+/// The cycles ledger (ICRC-1), as far as the processor uses it: its balance,
+/// one transfer method, and the ICRC-2 approval that lets the engine canister
+/// take a purchase's cycles (`buyEngine`). Only the fields read are declared.
 
 import Nat "mo:core/Nat";
 import Nat64 "mo:core/Nat64";
@@ -31,10 +32,36 @@ module {
 
 	public type TransferResult = { #Ok : Nat; #Err : TransferError };
 
+	public type ApproveArgs = {
+		from_subaccount : ?Blob;
+		spender : Types.LedgerAccount;
+		amount : Nat;
+		expected_allowance : ?Nat;
+		expires_at : ?Nat64;
+		fee : ?Nat;
+		memo : ?Blob;
+		created_at_time : ?Nat64;
+	};
+
+	public type ApproveError = {
+		#BadFee : { expected_fee : Nat };
+		#InsufficientFunds : { balance : Nat };
+		#AllowanceChanged : { current_allowance : Nat };
+		#Expired : { ledger_time : Nat64 };
+		#TooOld;
+		#CreatedInFuture : { ledger_time : Nat64 };
+		#Duplicate : { duplicate_of : Nat };
+		#TemporarilyUnavailable;
+		#GenericError : { error_code : Nat; message : Text };
+	};
+
+	public type ApproveResult = { #Ok : Nat; #Err : ApproveError };
+
 	public type Ledger = actor {
 		icrc1_balance_of : shared query Types.LedgerAccount -> async Nat;
 		icrc1_fee : shared query () -> async Nat;
 		icrc1_transfer : TransferArgs -> async TransferResult;
+		icrc2_approve : ApproveArgs -> async ApproveResult;
 	};
 
 	public func at(id : Principal) : Ledger = actor (Principal.toText(id));

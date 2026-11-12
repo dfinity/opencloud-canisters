@@ -46,7 +46,8 @@ The operator has grown past the original skeleton. Today it hosts:
    whole member list, sent to the engine canister so it can list the engine
    for every member. See "Member reports" below.
 10. **IIG registration** (`Iig.mo`) — the engine's IIG account and its API
-    key, registered by the operator itself. See "IIG registration" below.
+    key, registered by the operator itself, and the account's balance. See
+    "IIG registration" and "IIG account" below.
 11. **Inference** (`Inference.mo`) — `inference_request`, one endpoint for the
     engine's canisters to call the OpenAI-style inference provider that is on.
     See "Inference" below.
@@ -589,6 +590,19 @@ says who claimed it, and only IIG's operators reset a claim.
   IIG gets them in the order the operator sends them, so only the last
   `createIigClaim` returns its link (an earlier one is `#err(#BadRequest)`),
   and an answer never replaces the copy of a later call's.
+
+## IIG account
+
+- **`getIigAccount`** (`ManageInference`) — IIG's account view,
+  `GET /v1/account` (the `iig` provider's base URL plus `/account`), with the
+  engine's IIG key. IIG's status and body as they came: JSON with the balance
+  (`balanceMicroUsd`), the spend, the standing alerts (a low balance among
+  them) and the last 50 calls.
+- Non-replicated, like `inference_request`, so the caller treats the body as
+  unverified. At most 64 KiB.
+- Without an IIG account, or without the `iig` provider, it is
+  `#err(#BadRequest)`; a failed outcall is `#err(#Internal)`. A 401 right after
+  a key rotation clears within 15 seconds.
 
 ## Inference
 

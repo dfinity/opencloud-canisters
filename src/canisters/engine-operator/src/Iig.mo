@@ -3,8 +3,9 @@
 /// The operator registers its own engine with IIG (the Internet Intelligence
 /// Gateway) from a timer, and IIG checks the caller against the
 /// engine-canister's `getEngineOperatorBySubnet`. It also asks IIG for the
-/// engine owner's claim link. The contract is `../iig-engine-registration.did`,
-/// mirrored below. See the README, "IIG registration" and "IIG claim".
+/// engine owner's claim link, and reads the account's view over HTTP. The
+/// contract is `../iig-engine-registration.did`, mirrored below. See the
+/// README, "IIG registration", "IIG claim" and "IIG account".
 
 import Array "mo:core/Array";
 import Blob "mo:core/Blob";
@@ -16,6 +17,8 @@ import Nat8 "mo:core/Nat8";
 import Principal "mo:core/Principal";
 import Text "mo:core/Text";
 import Time "mo:core/Time";
+
+import Inference "./Inference";
 
 module {
 
@@ -140,6 +143,26 @@ module {
 
 	/// The header IIG's routers read usage tags (`key=value`) from.
 	public let TAGS_HEADER : Text = "x-iig-tags";
+
+	// --- the account view ---------------------------------------------------
+
+	/// Under the `iig` provider's base URL, which ends in `/v1`.
+	let ACCOUNT_PATH : Text = "/account";
+
+	/// The view lists the last 50 calls, about 20 KB.
+	let ACCOUNT_MAX_RESPONSE_BYTES : Nat64 = 65_536;
+
+	/// Non-replicated: the view changes with every call, so replicas would not agree.
+	public func accountRequest(baseUrl : Text, apiKey : Text) : Inference.OutcallArgs {
+		{
+			url = baseUrl # ACCOUNT_PATH;
+			max_response_bytes = ?ACCOUNT_MAX_RESPONSE_BYTES;
+			method = #get;
+			headers = [{ name = "Authorization"; value = "Bearer " # apiKey }];
+			body = null;
+			is_replicated = ?false;
+		};
+	};
 
 	// --- timing -------------------------------------------------------------
 

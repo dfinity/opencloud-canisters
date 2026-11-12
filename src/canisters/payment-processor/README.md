@@ -42,11 +42,12 @@ the billing account **the engine canister names for the engine at delivery**
 (`getEngineFunding`), never one anyone passes in, under memo
 `sha256(reference)`. Every one of those reads is a **replicated** outcall:
 every node calls Stripe and the answers go through consensus, so no single
-node can say a payment happened. Nothing is charged that the account cannot
-fund: `not_accepting` comes before Stripe is asked, against the balance less
-journaled transfers and promised fundings. A payment for an engine gone,
-being deleted, or whose reservation is still pending past its `expires_at`
-is refunded instead (`failed { not_delivered; refunded }`).
+node can say a payment happened. Nothing is offered that the account cannot
+fund now: `not_accepting` comes before Stripe is asked, against the balance
+less journaled transfers and promised fundings — paid and not yet
+delivered, a charge under way, and an open Checkout page. A payment for an
+engine gone, being deleted, or whose reservation is still pending past its
+`expires_at` is refunded instead (`failed { not_delivered; refunded }`).
 
 Once a delivery lands (any funding: a purchase, funds added, a top-up, an
 open invoice paid later), the processor calls the engine canister's
@@ -56,6 +57,103 @@ Best effort: a bounded-wait call (`EngineCanister.TICK_TIMEOUT_SECONDS`),
 whose refusal or failure is only logged; the engine canister's own pass,
 every five minutes, picks the deposit up anyway. An engine canister that
 does not take ticks from the processor refuses it, harmlessly.
+
+### Authorizing first (`authorize_payments`)
+
+Opening a page costs its payer nothing, so pages left open can keep the float
+from every paying buyer, and a purchase's reservation holds its nodes while
+nobody has paid. With the setting `authorize_payments` on (a controller's
+`setSettings`; off by default, which is all of the above), nothing scarce is
+held until a card is authorized:
+
+- Every page is made with `payment_intent_data[capture_method]=manual`, so
+  Stripe only **authorizes** the card, and an open or authorized page holds
+  nothing of the float (it is still kept from a withdrawal). A page a code
+  makes free has no card to authorize.
+- Such a page asks Stripe for no invoice: Stripe refuses
+  `invoice_creation` on a payment it does not take at once. The processor
+  makes the invoice itself once it took the payment, as a record (see _The
+  invoice after a charge_), with a page's discount on a line of its own, so
+  `payments` links an invoice as for any page; Stripe's receipt meanwhile.
+- Once the processor's own read of the session finds its payment intent
+  `requires_capture`, the order is `#authorized` and the processor secures
+  what the payment buys before it takes it (`captureClaimed`): the engine is
+  still there (a purchase's reservation not ended), the account can send the
+  cycles past the journaled transfers and the fundings promised
+  (`Status.canCover`). For a purchase it then **buys the engine** with its
+  cycles before it takes the money (`buyFor`): it lets the engine canister
+  take the order's cycles and the ledger's fee (`icrc2_approve`, spender the
+  engine canister with the order's memo as subaccount, an hour), and calls
+  `buyEngine`, which takes them into the engine's billing account and starts
+  the engine only if its nodes are free, holding none meanwhile. The
+  transfer carries the order's memo and its opening as its deduplication
+  time, so a retry after a lost answer is answered what the first did; the
+  funding is journaled settled at its block, and nothing is sent again after
+  the capture. The order is written in doubt before the call
+  (`buysInDoubt`, migration `20261111_000000_PurchasesInDoubt`): a call
+  whose answer never comes may have bought the engine, so until the same
+  request answers again the order is neither refused for the float nor
+  released, and a capture that gives up meanwhile leaves it for a person. Then it **captures** the payment intent
+  (`POST /v1/payment_intents/{id}/capture`, a key per attempt): the
+  capture's answer is the confirmation, and the order is `#paid` and funded.
+  Funds added to a running engine are captured first and their cycles sent
+  after, as any payment's. A free purchase page is bought the same way, with
+  nothing to capture, and waits for a refill when the account is short.
+- Bought and then not taken — Stripe refused or released the capture, the
+  capture gave up after its retries, the payment was refunded before the
+  processor knew it took it — the engine is built on the processor's cycles:
+  the order stays `#authorized` with its `review_reason`, nothing captures
+  or releases it, and a person decides with `reviewOrder`: `fund` once the
+  payment was taken another way (the order is paid and funded by the
+  purchase's journaled transfer, nothing sent again), `cancel` to write it
+  off (the card released, the engine kept). A fresh authorization's capture
+  is not refused in practice.
+- Refused before the buy, the order is `#cancelled` and its card released
+  (`POST /v1/payment_intents/{id}/cancel`, a `#releaseAuthorization` job):
+  the funding reads `failed { nodes_taken; refunded = false }` when another
+  buyer got the nodes first (`buyEngine` answered `nodes_taken`; cycles it
+  had taken in that race it sent back), `failed { not_accepting; refunded =
+false }` when the account cannot pay the cycles, `failed { canceled }` when the
+  reservation or the engine ended. Nothing is charged, and nothing is
+  captured after a refusal.
+- An order that applied a promotion code and delivered nothing (refused
+  here, or refunded after it was paid) used the code up if it was
+  single-use: Stripe redeems a code when the page completes. A pass on the
+  worker tick (`replacementsPass`) reads the code
+  (`GET /v1/promotion_codes/{id}`); still `active`, nothing is done; used
+  up, it issues the payer a code of their own for the same coupon
+  (`POST /v1/promotion_codes`, `customer` theirs, `max_redemptions = 1`,
+  key `<order>:replace-code`), with the used code's minimum spend and expiry
+  (one expired since is not replaced). The code they typed stands for it from then
+  on: `quote` and `fund` apply the newest one issued to them for it, and
+  `fund` issues one still due before it prices. One Stripe will not issue is
+  left in the log (`needs_review`) for a person to issue by hand.
+- What could not be asked (Stripe, the engine canister) is asked again by a
+  `#capture` job, each time from the top; after its retries, about four
+  hours, the card is released, days before Stripe lets an authorization
+  lapse (7 days for most online card payments). The order stays
+  `#authorized` (its funding `pending`, its cycles still promised) until
+  Stripe confirms the release, and only then ends `not_accepting`: a capture
+  whose every answer was lost may have taken the payment, which a refused
+  release reads, and the order goes on as any payment (delivered, or
+  refunded when its reservation lapsed meanwhile). The release job is
+  never given up (`Jobs.isDurable`), and while the order is `#authorized` a
+  refused cancel whose intent reads anything else is read again, hourly at
+  most: Stripe cancels an uncaptured intent itself once its authorization
+  lapses, so the order always ends.
+- A payment that lands when the account no longer covers it (funds added,
+  one taken while another drew on the float) waits for a refill
+  (`float_short` in the log, the funding `pending`): its job sends it once
+  the account can, and leaves it for a person (`needsReview`, `reviewOrder`
+  `fund` once refilled) after its retries, about five hours. A purchase paid
+  on a page that took the money at once (opened before the setting was
+  turned on) is bought the same way when its cycles go, and refunded when
+  its nodes were taken or its reservation lapsed first.
+
+Turning it off again is the rollback, after the engine canister's
+reservations hold their nodes again (`setReservationsHoldNodes(true)`): new
+pages take the payment at once and hold the float, and an order authorized
+before keeps its way to a capture.
 
 ## Reads every replica agrees on
 
@@ -118,7 +216,9 @@ can ask nothing of anyone; it answers off what the canister keeps:
   quote as not applied until the next read. `allows_nano` is the coupon's
   `metadata.allow_nano`.
 - **The cover.** `quote` refuses (`not_accepting`) cycles the balance reading,
-  less what is spoken for, does not cover; `fund` reads the balance itself.
+  less what is spoken for (an unpaid page speaks for nothing while the
+  processor authorizes payments first), does not cover; `fund` reads the
+  balance itself.
   The reading is taken again on every minute's confirmation pass, so a float
   refilled shows within a minute.
 - **The most a charge may be.** $10,000, the fee in, before a discount
@@ -139,10 +239,12 @@ controllers) sends cycles to `withdraw_account` — the **only** destination,
 nominated by a controller through `setSettings` — so a stolen admin key can
 reach no account of its own, and a cutover that is rolled back strands
 nothing. `null` sends everything it may: the balance less the journaled
-transfers and the fundings open or paid, less the ledger fee each of those
-still owes and the one the withdrawal itself owes. **Cycles promised to a
-funding can never be withdrawn**, so a funding admitted is still delivered
-afterwards;
+transfers, the fundings promised and the pages still open or authorized,
+less the ledger fee each of those still owes and the one the withdrawal
+itself owes.
+**Cycles promised to a funding can never be withdrawn**, so a funding
+admitted is still delivered afterwards, and neither can what an open page
+would need once paid;
 asking for more is `InsufficientFunds`, asking with nothing to send is
 `BadRequest`, and asking with no account nominated is `NotConfigured`. Pausing
 does not stop it — a processor being wound down is paused first.
@@ -190,7 +292,10 @@ is the least a caller needs.
   saves the card it takes. Refused with a code, or for a reserved engine,
   whose purchase pays on its page. A reserved engine's page closes five minutes before the
   reservation (at most a day; a reservation too close to its end for Stripe's
-  30 minutes is refused). One funding per engine: an unpaid page is ended on
+  30 minutes is refused), and sooner if the reservation is cancelled or
+  lapses: the confirmation pass ends the page, which no longer holds its
+  cycles from the float (or, authorized, the card is released). One funding
+  per engine: an unpaid page is ended on
   Stripe and replaced; a paid one is
   answered as is. A running engine the canister does not bill
   (`position = null`) and one being deleted are refused.
@@ -314,10 +419,12 @@ waiting on its owner): that one keeps showing until it is paid or voided.
 whatever the mode, and answers the day's funding (the open invoice when that
 was paid again).
 
-**The invoice after a charge.** Only for a charge paid by a payment intent
-alone, made between 2026-10-19 and the invoice charge: once its cycles are
-sent, a pass on the worker tick makes its invoice as a record (migration 8 `RecordInvoices`): a
-draft stamped `metadata.record`, its line, paid out of band straight from the
+**The invoice after a charge.** For a charge paid by a payment intent
+alone, made between 2026-10-19 and the invoice charge, once its cycles are
+sent, and for a page whose card was only authorized, once its payment is
+captured (unless it is refunded in full first), a pass on the worker tick
+makes its invoice as a record (migration 8 `RecordInvoices`): a
+draft stamped `metadata.record`, its line (and a page's discount below it), paid out of band straight from the
 draft, so it is never open and never payable. `payments` links its page; the
 webhook ignores its `invoice.paid`. A failure only leaves the document late:
 the pass resumes where it stopped, and leaves a record after ten failed tries,
@@ -382,7 +489,7 @@ site has one kind, and each kind one priority:
 | `funding_deferred`       | warning  | a paid order's funding waits on the engine canister                                                                                                         |
 | `mismatch`               | warning  | a session, payment intent or invoice that is not the order's                                                                                                |
 | `rate_unusable`          | warning  | the engine canister has no rate, or a rate of zero                                                                                                          |
-| `record_invoice_failed`  | warning  | a charge's record invoice left after its tries                                                                                                              |
+| `record_invoice_failed`  | warning  | a charge's or an authorized page's record invoice left after its tries                                                                                      |
 | `stripe_failed`          | warning  | a Stripe call a flow tries again or works around: no page yet, a charge or a payment again not answered, a read of the confirmation pass, the codes, a void |
 | `tick_refused`           | warning  | the engine canister refused a tick                                                                                                                          |
 | `transfer_held`          | warning  | a transfer held until the account covers it                                                                                                                 |
@@ -486,10 +593,10 @@ the engine canister's rate held (read and fetched when it was read, source
 `20261109_000000_AuthorizePayments` adds the settings' `authorize_payments`
 (off) and re-emits every order and job at states and kinds that also have
 `#authorized`, `#capture` and `#releaseAuthorization`;
-`20261110_000000_NoAuthorizePayments` withdraws that flow again: it drops the
-setting, reads an authorized order as `#cancelled` and drops capture and
-release jobs, so dev (which ran the first) and prod (which runs both in one
-upgrade) end on v0.29.6's shapes. Orders,
+`20261110_000000_NoAuthorizePayments` withdrew that flow in v0.29.9 (drops
+the setting, reads an authorized order as `#cancelled`, drops capture and
+release jobs); `20261110_000100_AuthorizePaymentsAgain` brings it back, off,
+the same way the first did, and mints `codeReplacements` empty. Orders,
 payers, card handles, the journal and the Stripe secrets are carried as they
 are: prod's processor is upgraded into it, not reinstalled.
 

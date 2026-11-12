@@ -442,10 +442,13 @@ or a commit point of its own.
    smallest quoted node by `ResourceLimits.mo`),
    opens cycle 0 and prepays its first day, even
    past `expires_at`. Only an account still short after
-   `expires_at` lapses: terminated on the spot (no subnet was built). The
+   `expires_at` lapses: terminated on the spot (no subnet was built), unless
+   a payment for it is being taken (see **Holding nodes for a payment**). The
    quote holds its nodes until a tick decides it, however late, so cycles
-   that landed within the hour always find them; a failed balance read
-   decides nothing. `tickSubscription` on a reservation that ended — lapsed
+   that landed within the hour always find them — with
+   `reservationsHoldNodes` off, only once paid for, and a covered quote some
+   of whose nodes were taken meanwhile waits, unbuilt, for its owner to move
+   it; a failed balance read decides nothing. `tickSubscription` on a reservation that ended — lapsed
    or cancelled — is refused with that reason, so the buyer's console knows
    to reserve again. Once funds are proven the build is owed: a refused
    `create_engine` is retried by the periodic pass, and the nodes stay held
@@ -1548,6 +1551,74 @@ cooldowns are: an upgrade forgets them. A platform admin reserving for an
 owner is not bound, and its cancels count for nobody. `ReservationLimits.mo`
 holds the rules; `test/ReservationLimits.test.mo` pins them.
 
+**Buying a reserved engine.** Whether an unpaid engine reservation holds
+its nodes is a platform admin's switch, `reservationsHoldNodes`
+(`setReservationsHoldNodes`, `getReservationsHoldNodes`, open to anyone),
+minted on by migration 30: every reservation holds its nodes from the moment
+it is made, as above. Off, an engine's `#Pending` quote holds them only once
+its account covers the quote (its last reading, `Billing.engineQuoteHolds`),
+so `listHeldNodeIds`, `listAvailableNodes` and the free-node check of a
+reserve or a join leave unpaid reservations' nodes free, and a reserve or a
+move of one holds no node while it runs either (`Lifecycle.refuseToMove`,
+no in-flight hold); an addition's reservation on a running engine holds its
+nodes either way. A quote then fixes a price and an account, and the nodes
+go to the first buyer to pay.
+
+`buyEngine(args)` is how a buyer pays and gets them in one call: it takes
+`amount` cycles (at least the quote's `required`) from the caller's account
+into the engine's billing account with `icrc2_transfer_from`, out of an
+allowance the caller gave this canister (`spender_subaccount` names which of
+its subaccounts), and starts the engine on them. The quote has to stand
+(else `BadRequest` opening `quote_expired:`). Its nodes are checked
+(`Lifecycle.takenToBuy`: another engine, a reservation its account covers,
+an addition's quote, a line reserved — `nodes_taken`, nothing moved; another
+purchase or a join claiming them this moment, `Lifecycle.claimedInFlight` —
+`Claims.BUSY`, asked again). Then the caller's allowance and balance are
+read on the ledger: short of `amount` and its fee is `transfer_failed` and
+nothing is held, so no one claims a node without the cycles to pay for it.
+Checked again after those reads, the row and the nodes are claimed for this
+call alone (`Lifecycle.holdToBuy`), so a second purchase of any of them in
+these seconds is `Claims.BUSY` before it takes anything; the cycles are
+taken, and the message the transfer's answer lands in moves the row to
+`#ReadyToCreate` (`Lifecycle.startBought`); the claim ends with the call.
+Two buyers never both pay for a node. Should the nodes be found taken once
+the cycles landed all the same, they go straight back to the caller, the
+ledger's fee less, and the answer is `nodes_taken` with the block that sent
+them; a return the ledger refuses stays owed (`Purchases`), sent again
+on a repeat of the call and by the tick pass first thing; until it lands
+the reservation is not built on them, holds no node with them (the owed
+cycles and their fees come off its balance in `engineQuoteHolds`), and a
+fresh purchase of it is `Claims.BUSY`. A refused transfer is
+`transfer_failed`, nothing moved. A bought engine is built at once (a
+zero-delay timer drives the row) rather than at the next pass. Anyone may
+pay for a reservation; the engine is its owner's. With `created_at_time`, a
+call repeated with the same caller, engine and time answers what the first
+did (one made while the first is still running is `Claims.BUSY`, asked
+again), and the ledger deduplicates the transfer on it. A purchase that bought
+its engine is kept for good, so a repeat however late (a processor asking
+again after an outage) is answered bought; the other outcomes are kept two
+days (`Purchases.KEEP_NS`), past the ledger's window. The payment
+processor buys a card purchase's engine this way before it charges the
+card.
+
+A covered quote some of whose nodes are taken — by an engine, a bought one
+included, or an addition's reservation (`Lifecycle.takenFrom`) — is not
+built: possible only for a reservation that did not hold them, paid by a
+plain transfer while the switch was off. Its tick answers `#BadRequest`
+opening `nodes_taken: ` with those nodes; the check runs whichever way the
+switch is set and the tick pass counts the answer as gone through. Another
+reservation still `#Pending` never stands in the way of a build, so of two
+paid for on one node the first whose tick sees its money, or whose
+`buyEngine` lands first, is built, never neither. Such a reservation cannot
+be cancelled (its account covers it): its owner calls `reserveEngine` again
+under the same id on other nodes, which moves the reservation onto them —
+priced now, standing an hour from now, on the same subscription and so the
+same billing account, the record's name and the quote's replica version and
+subnet admins unchanged. A re-request on another node set moves a `#Pending`
+reservation whenever the switch is off or some of its nodes are taken;
+otherwise a live quote is answered unchanged, as before. The switch and the
+purchases are stable state (migration 30).
+
 The registry client has no row: it is internal (see
 [Registry client](#registry-client)), so each endpoint that calls it sets
 the gate — remembering that a registry read is an outbound call spending
@@ -1844,11 +1915,18 @@ Schema evolution uses moc's **enhanced multi-migration** (built with
   canary and nothing to upgrade from, and `operatorChecks`, empty) →
   `20261109_000100_PaymentHolds` (adds `reservationsHoldNodes`, minted on,
   `paymentProcessors`, empty, and `paymentHolds`, empty) →
-  `20261110_000000_NoPaymentHolds` (drops those three again: the flow they
-  served was withdrawn, and every unpaid reservation holds its nodes, as it
-  always did; dev ran the step before, prod runs both in one upgrade) →
+  `20261110_000000_NoPaymentHolds` (drops those three when the flow was
+  withdrawn in v0.29.9; dev ran the step before, prod ran both in one
+  upgrade) →
   `20261110_000100_OperatorInferenceDefaultModel` (gives each stored
-  provider a `default_model`, `null` until the backend's config has one).
+  provider a `default_model`, `null` until the backend's config has one) →
+  `20261111_000000_OperatorPlatformAdmin` (splits new operators' platform
+  admin, `operatorPlatformAdmin`, off the uploaded `operatorWasm`) →
+  `20261111_000100_EnginePurchases` (adds `reservationsHoldNodes`, minted
+  on, and `purchases`, empty, for `buyEngine`; folded while it had reached
+  no environment that was kept from a first shape, `20261110_000200_PaymentHoldsAgain`,
+  that re-added the three payment-hold fields, so a stack that applied that
+  shape is reinstalled).
   Each step that a later migration consumes freezes the shape it wrote
   (`Init.V1Engine`, `Subscriptions.V2Engine` / `V1Subscription` /
   `V1Transition`, `EngineOperator.V3Engine`, `Marketplace.V1PriceEntry`,

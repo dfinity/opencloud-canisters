@@ -783,6 +783,77 @@ module {
 		extra_subnet_admins : [Principal];
 	};
 
+	/// The cycles ledger's refusal of an `icrc2_transfer_from` (ICRC-2).
+	public type TransferFromError = {
+		#BadFee : { expected_fee : Nat };
+		#BadBurn : { min_burn_amount : Nat };
+		#InsufficientFunds : { balance : Nat };
+		#InsufficientAllowance : { allowance : Nat };
+		#TooOld;
+		#CreatedInFuture : { ledger_time : Nat64 };
+		#Duplicate : { duplicate_of : Nat };
+		#TemporarilyUnavailable;
+		#GenericError : { error_code : Nat; message : Text };
+	};
+
+	/// `buyEngine`'s arguments: the reserved engine, and the transfer that
+	/// pays for it, taken from the caller's account with an allowance the
+	/// caller gave this canister (`icrc2_approve`).
+	public type BuyEngineArgs = {
+		engine_id : EngineId;
+		/// Cycles taken into the engine's billing account: at least the
+		/// quote's `required`; more is runway.
+		amount : CyclesAmount;
+		/// The caller's subaccount they come from; `null` is the default one.
+		from_subaccount : ?Blob;
+		/// The subaccount of this canister the allowance names as spender;
+		/// `null` is the default one.
+		spender_subaccount : ?Blob;
+		/// The ledger fee the caller pays on top; `null` is the ledger's.
+		fee : ?Nat;
+		memo : ?Blob;
+		/// The transfer's deduplication time. With it, a call repeated with
+		/// the same caller, engine and time answers what the first did
+		/// rather than paying again.
+		created_at_time : ?Nat64;
+	};
+
+	/// `buyEngine`'s answer.
+	public type BuyEngineResult = {
+		/// The cycles landed at `block` and the engine is built from them.
+		#bought : { subscription_id : SubscriptionId; block : Nat };
+		/// Some of the quote's nodes are someone else's, nothing is built and
+		/// nothing kept: `returned` is the block that sent the cycles back,
+		/// when another buyer took the nodes while they were being taken.
+		#nodes_taken : { nodes : [Principal]; returned : ?Nat };
+		/// The caller's allowance or balance is short (read before anything is
+		/// claimed), or the ledger refused the transfer: nothing moved.
+		#transfer_failed : TransferFromError;
+		#err : EngineError;
+	};
+
+	/// What became of a `buyEngine` call that gave a deduplication time,
+	/// kept so a repeat answers the same (`Purchases`).
+	public type Purchase = {
+		subscription_id : SubscriptionId;
+		/// The transfer that brought the cycles.
+		block : Nat;
+		outcome : PurchaseOutcome;
+		at : Timestamp;
+	};
+
+	public type PurchaseOutcome = {
+		#bought;
+		/// Its nodes were taken while the cycles landed: `amount` goes back to
+		/// `to`, at `block` once sent, `null` while that is still owed.
+		#returned : {
+			nodes : [Principal];
+			to : { owner : Principal; subaccount : ?Blob };
+			amount : CyclesAmount;
+			block : ?Nat;
+		};
+	};
+
 	public type ReserveEngineArgs = {
 		id : EngineId;
 		metadata : Metadata;

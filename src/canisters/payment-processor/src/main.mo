@@ -79,6 +79,7 @@ import ProcessorApi "./migrations/20261016_000000_ProcessorApi";
 import FundTopups "./migrations/20261018_000000_FundTopups";
 import ImportedPayments "./migrations/20261018_000200_ImportedPayments";
 import RecordInvoices "./migrations/20261019_000000_RecordInvoices";
+import AuthorizePaymentsAgain "./migrations/20261110_000100_AuthorizePaymentsAgain";
 
 shared actor class PaymentProcessor(initArgs : ?Types.InitArgs) = self {
 
@@ -132,6 +133,13 @@ shared actor class PaymentProcessor(initArgs : ?Types.InitArgs) = self {
 	/// reads their default method last found it (`CustomerDiscounts`): what
 	/// Stripe takes off their top-ups, which the forecast prices after.
 	var customerDiscounts : Map.Map<Principal, Types.CustomerDiscount>;
+	/// The codes issued in place of codes orders used up and did not deliver
+	/// on, by order (`AuthorizePaymentsAgain`).
+	var codeReplacements : AuthorizePaymentsAgain.V1CodeReplacementStore;
+	/// Authorized purchases whose `buyEngine` got no answer, by order, with
+	/// when it was first asked (`PurchasesInDoubt`): their engine may be
+	/// bought, so only the same request asked again decides them ([buyFor]).
+	var buysInDoubt : Map.Map<Types.OrderId, Types.Timestamp>;
 	/// The discounts invoices took off, by id (`Discounts.Used`): what a
 	/// customer read coming back late must not undo.
 	transient let usedDiscounts : Discounts.Used = Map.empty<Text, Types.OrderId>();
@@ -253,6 +261,10 @@ shared actor class PaymentProcessor(initArgs : ?Types.InitArgs) = self {
 				case null settings.webhook_tolerance_seconds;
 			};
 			emails = switch (args.emails) { case (?v) v; case null settings.emails };
+			authorize_payments = switch (args.authorize_payments) {
+				case (?v) v;
+				case null settings.authorize_payments;
+			};
 		};
 	};
 
@@ -356,11 +368,61 @@ shared actor class PaymentProcessor(initArgs : ?Types.InitArgs) = self {
 	/// What `status().accepting` says: payments taken, at a usable rate.
 	func acceptingNow() : Bool = acceptingPayments() and usableRate() != null;
 
-	func statusFigures() : Status.Figures = {
-		balance = switch (balanceReading) { case (?r) r.balance; case null 0 };
-		pending = journal.pendingCycles(ledgerFee);
-		committed = orderService.committedCycles(ledgerFee);
-		fee = ledgerFee;
+	/// The account's figures as the processor promises against them now:
+	/// unpaid pages hold the float unless it authorizes payments first.
+	func statusFigures() : Status.Figures = floatFigures(not settings.authorize_payments);
+
+	/// With `pagesHold`, an unpaid page's cycles are promised from the moment
+	/// it opens; without, they are kept from a withdrawal only, and the
+	/// payments being taken (`capturingCycles`) are promised while they are.
+	func floatFigures(pagesHold : Bool) : Status.Figures = floatFiguresExcept(pagesHold, null);
+
+	/// `floatFigures` as the order `except` sees them: what it promises
+	/// itself is not counted against it.
+	func floatFiguresExcept(pagesHold : Bool, except : ?Types.OrderId) : Status.Figures {
+		let committed = orderService.committedCycles(ledgerFee);
+		let unpaid = orderService.unpaidPageCycles(ledgerFee);
+		{
+			balance = switch (balanceReading) { case (?r) r.balance; case null 0 };
+			pending = journal.pendingCycles(ledgerFee);
+			committed = if (pagesHold) committed + unpaid else committed + capturingCycles(except);
+			unpaid = if (pagesHold) 0 else unpaid;
+			fee = ledgerFee;
+		};
+	};
+
+	/// The authorized orders whose payment is being taken, with their
+	/// cycles: promised from the float check until each reads paid, so
+	/// nothing else is admitted against them across the hold and the
+	/// capture. Several at once: the worker, the confirmation pass and a
+	/// `fund` that finds a page authorized each take the one they read.
+	transient let capturing = Map.empty<Types.OrderId, Nat>();
+
+	/// The cycles of the authorized orders being taken now, and of those
+	/// whose capture is queued to be tried again or whose card is being
+	/// released after it gave up: a capture whose answer was lost may have
+	/// taken the payment, so its cycles stay promised until a read says
+	/// which. The queue is stable, so an upgrade keeps them
+	/// promised too. `except` is the order asking, left out.
+	func capturingCycles(except : ?Types.OrderId) : Nat {
+		var total = 0;
+		let counted = Map.empty<Types.OrderId, ()>();
+		let count = func(id : Types.OrderId) {
+			if (?id == except or Map.get(counted, Text.compare, id) != null) return;
+			switch (orderService.get(id)) {
+				case (?o) if (o.state == #authorized) {
+					total += o.cycles + ledgerFee;
+					Map.add(counted, Text.compare, id, ());
+				};
+				case null {};
+			};
+		};
+		for (id in Map.keys(capturing)) count(id);
+		for (job in Map.values(jobs)) switch (job.kind) {
+			case (#capture { order_id } or #releaseAuthorization { order_id }) count(order_id);
+			case _ {};
+		};
+		total;
 	};
 
 	// --- monitoring (`/metrics`, `/logs`) --------------------------------------------
@@ -444,8 +506,9 @@ shared actor class PaymentProcessor(initArgs : ?Types.InitArgs) = self {
 
 	/// Whether the account, less what is already spoken for, covers `cycles`
 	/// more, as it stands now.
-	func coversNow(cycles : Nat) : Types.Result<()> {
-		let figures = statusFigures();
+	func coversNow(cycles : Nat) : Types.Result<()> = covers(statusFigures(), cycles);
+
+	func covers(figures : Status.Figures, cycles : Nat) : Types.Result<()> {
 		if (Status.canCover(figures, cycles)) return #ok(());
 		let available = Status.available(figures);
 		log(#float_short, "account short: " # Nat.toText(cycles) # " needed, " # Nat.toText(available) # " available");
@@ -495,7 +558,11 @@ shared actor class PaymentProcessor(initArgs : ?Types.InitArgs) = self {
 			case null {};
 		};
 		let previousEngine = settings.engine_canister;
+		let previousAuthorize = settings.authorize_payments;
 		applySettings(args);
+		if (settings.authorize_payments != previousAuthorize) {
+			log(#admin, "authorize_payments " # (if (settings.authorize_payments) "on" else "off") # " by " # Principal.toText(caller));
+		};
 		// A new engine canister's rate is fetched now: until then the processor
 		// prices nothing (or at the old one's), and the timer is up to 15
 		// minutes away. A failed fetch leaves that to the timer.
@@ -885,6 +952,7 @@ shared actor class PaymentProcessor(initArgs : ?Types.InitArgs) = self {
 			promotion_code = order.promotion_code_id;
 			save_card = args.save_card;
 			free = order.total_cents == 0;
+			authorize = settings.authorize_payments;
 			expires_at = switch (order.page_expires_at) {
 				case (?at) Int64.toInt(at) / Dates.NANOS_PER_SECOND;
 				case null Pricing.expiresAt(nowSeconds(), null, settings.checkout_expiry_seconds);
@@ -921,7 +989,9 @@ shared actor class PaymentProcessor(initArgs : ?Types.InitArgs) = self {
 	type JobResult = { #done; #retry : Text; #failed : Text };
 
 	/// What a charge is described as on Stripe: on its invoice and its line.
-	func chargeDescription(order : Types.OrderRecord, args : Types.ChargeArgs) : Text = args.description # (if (order.fee_cents == 0) "" else " (includes a fee of " # Pricing.dollars(order.fee_cents) # ")");
+	func chargeDescription(order : Types.OrderRecord, args : Types.ChargeArgs) : Text = describedWithFee(order, args.description);
+
+	func describedWithFee(order : Types.OrderRecord, description : Text) : Text = description # (if (order.fee_cents == 0) "" else " (includes a fee of " # Pricing.dollars(order.fee_cents) # ")");
 
 	/// Charge the order through its invoice (slim payments §14): a draft, its
 	/// line, finalized, then paid off-session on the card read for it, each
@@ -1324,17 +1394,21 @@ shared actor class PaymentProcessor(initArgs : ?Types.InitArgs) = self {
 	/// The cycles at the processor's rate, its fee and a code's verdict. A
 	/// query, so it reads the code off the catalogue the processor keeps; and
 	/// advisory, like any quote: `fund` prices again, and looks the code up.
-	public query func quote(args : Api.QuoteArgs) : async Api.Result<Api.Quote> {
+	public shared query ({ caller }) func quote(args : Api.QuoteArgs) : async Api.Result<Api.Quote> {
 		switch (Pricing.cyclesProblem(args.cycles)) { case (?r) return #err(#invalid(r)); case null {} };
 		switch (codeProblem(args.code)) { case (?r) return #err(#invalid(r)); case null {} };
 		if (not acceptingPayments()) return #err(#not_accepting);
 		let ?rate = usableRate() else return #err(#unavailable("no exchange rate"));
 		let money = moneyAt(args.cycles, rate);
-		let promo = switch (trimmedCode(args.code)) {
+		// A signed-in caller's code stands for the replacement they were
+		// issued, if any.
+		let typed = trimmedCode(args.code);
+		let code = if (Principal.isAnonymous(caller)) typed else codeFor(caller, typed);
+		let promo = switch (code) {
 			case null null;
-			case (?code) {
+			case (?c) {
 				if (catalogueReadAt == null) return #err(#unavailable("the promotion codes have not been read yet"));
-				Map.get(catalogue, Text.compare, Text.toLower(code));
+				Map.get(catalogue, Text.compare, Text.toLower(c));
 			};
 		};
 		// What no charge may be (below Stripe's minimum, past the most one
@@ -1388,7 +1462,7 @@ shared actor class PaymentProcessor(initArgs : ?Types.InitArgs) = self {
 		switch (order.state, order.request) {
 			case (#open, #page _) #unpaid;
 			case (#requiresAction, _) #unpaid;
-			case ((#open or #paid or #needsReview), _) #pending;
+			case ((#open or #paid or #needsReview or #authorized), _) #pending;
 			case _ #none;
 		};
 	};
@@ -1447,7 +1521,7 @@ shared actor class PaymentProcessor(initArgs : ?Types.InitArgs) = self {
 		let ?current = orderService.get(order.id) else return #none;
 		switch (current.state) {
 			case (#cancelled or #expired or #declined) #none;
-			case (#open or #requiresAction) #unavailable("the declined top-up's invoice is still open; retry");
+			case (#open or #requiresAction or #authorized) #unavailable("the declined top-up's invoice is still open; retry");
 			case (#paid or #funded or #needsReview or #undeliverable or #refunded) #paid(current);
 		};
 	};
@@ -1524,9 +1598,9 @@ shared actor class PaymentProcessor(initArgs : ?Types.InitArgs) = self {
 		// A running engine the canister does not bill (free, a voucher's) has
 		// nothing for cycles to pay.
 		if (not reserved and f.position == null) return #err(#invalid("the engine canister does not bill this engine"));
-		// The engine canister's end, never the buyer's: a page holds its cycles
-		// in `committed` until it closes, so an end the buyer chose could keep
-		// the float from every other buyer for a day off a free reservation.
+		// The engine canister's end, never the buyer's: a purchase is delivered
+		// only before it (`deliverBy`), so a page left open past it would take
+		// a payment only to refund it.
 		let reservationEnd = if (reserved) f.reservation_expires_at else null;
 		if (reserved and reservationEnd == null) return #err(#invalid("the engine's reservation has lapsed; reserve it again"));
 		let pageExpiry = switch (Pricing.fundingPageExpiry(nowSeconds(), reservationEnd, settings.checkout_expiry_seconds)) {
@@ -1567,7 +1641,9 @@ shared actor class PaymentProcessor(initArgs : ?Types.InitArgs) = self {
 			};
 			let ?rate = await* currentRate() else return #err(#unavailable("no exchange rate"));
 			let money = moneyAt(args.cycles, rate);
-			let code = trimmedCode(args.code);
+			let typed = trimmedCode(args.code);
+			await* replaceDueFor(payer, typed);
+			let code = codeFor(payer, typed);
 			let (q, promo) = switch (await* priced(money, code)) {
 				case (#ok result) result;
 				case (#err e) return #err(Api.refusalOf(e));
@@ -2139,14 +2215,16 @@ shared actor class PaymentProcessor(initArgs : ?Types.InitArgs) = self {
 
 	/// The cycles fundings of the engine hold now, as `committed` counts them:
 	/// its last top-up's (an invoice waiting on its owner, say) and its latest
-	/// funding's (funds being added), while open or paid and not yet delivered.
+	/// funding's (funds added on the saved card, or paid on a page), until
+	/// they are delivered. An unpaid page holds none while the processor
+	/// authorizes payments first.
 	func heldCycles(r : Topups.Record) : Nat {
 		let latest = Map.get(fundings, Text.compare, r.engine_id);
 		var held = 0;
 		for (id in [r.last_order, if (latest == r.last_order) null else latest].vals()) {
 			switch (id) {
 				case (?i) switch (orderService.get(i)) {
-					case (?order) if (Orders.isPromised(order.state)) held += order.cycles;
+					case (?order) if (Orders.holdsCycles(order, not settings.authorize_payments)) held += order.cycles;
 					case null {};
 				};
 				case null {};
@@ -2678,8 +2756,15 @@ shared actor class PaymentProcessor(initArgs : ?Types.InitArgs) = self {
 	public shared ({ caller }) func reviewOrder(orderId : Types.OrderId, decision : Types.ReviewDecision) : async Types.Result<Types.Order> {
 		switch (requireAdmin(caller)) { case (#err e) return #err(e); case (#ok) {} };
 		let ?order = orderService.get(orderId) else return #err(#NotFound(orderId));
-		if (order.state != #needsReview) return #err(#BadRequest("the order is not in review"));
+		// An authorized purchase whose engine was bought and whose payment was
+		// not taken stays authorized (an authorization is not a payment), left
+		// for a person by its reason ([refuseOrReview]).
+		let boughtUncharged = order.state == #authorized and order.review_reason != null and (boughtBlock(orderId) != null or Map.containsKey(buysInDoubt, Text.compare, orderId));
+		if (order.state != #needsReview and not boughtUncharged) return #err(#BadRequest("the order is not in review"));
 		if (not claim(orderId)) return #err(#Busy);
+		if (boughtUncharged) {
+			try { return await* reviewBought(order, decision) } finally release(orderId);
+		};
 		try {
 			switch (decision) {
 				case (#cancel) {
@@ -2698,6 +2783,45 @@ shared actor class PaymentProcessor(initArgs : ?Types.InitArgs) = self {
 		} finally release(orderId);
 	};
 
+	/// A person's decision on a purchase bought and not charged: `fund`, the
+	/// payment taken another way (Stripe's dashboard, say), records it paid,
+	/// and its funding is the purchase's journaled transfer, sent nothing
+	/// again; `cancel` writes it off, the engine kept on the processor's
+	/// cycles, and releases a card still authorized. One whose purchase is
+	/// in doubt is asked again first for `fund`, which goes on only once it
+	/// reads bought. The caller holds the order's claim.
+	func reviewBought(order : Types.OrderRecord, decision : Types.ReviewDecision) : async* Types.Result<Types.Order> {
+		switch (decision) {
+			case (#cancel) {
+				let ?moved = transition({ order with review_reason = null }, #cancelled) else return #err(#BadRequest("cannot cancel"));
+				releaseAuthorization(moved, null);
+				log(#order, order.id # ": bought and not charged; written off by a person");
+				#ok(Orders.view(moved));
+			};
+			case (#fund) {
+				if (boughtBlock(order.id) == null) {
+					let to = switch (await* readEngineFunding(order.target.engine_id, null, ?EngineCanister.TICK_TIMEOUT_SECONDS)) {
+						case (#ok f) EngineCanister.ledgerAccount(f.billing_account);
+						case (#gone) return #err(#BadRequest("the engine is gone from the engine canister"));
+						case (#unavailable reason) return #err(#BadRequest(reason # "; ask again"));
+					};
+					switch (await* buyFor(order, to)) {
+						case (#bought _) {};
+						case other return #err(#BadRequest("the purchase does not read bought: " # debug_show (other)));
+					};
+				};
+				let ?current = orderService.get(order.id) else return #err(#NotFound(order.id));
+				let ?paid = transition({ current with review_reason = null }, #paid) else return #err(#BadRequest("cannot fund"));
+				log(#order, order.id # ": bought and not charged; recorded paid by a person");
+				await* fundOrDefer(paid);
+				switch (orderService.get(order.id)) {
+					case (?o) #ok(Orders.view(o));
+					case null #err(#NotFound(order.id));
+				};
+			};
+		};
+	};
+
 	public shared ({ caller }) func runWorker() : async Types.Result<Nat> {
 		switch (requireAdmin(caller)) { case (#err e) return #err(e); case (#ok) {} };
 		// The rate and the codes too: an operator who just minted codes need
@@ -2706,6 +2830,7 @@ shared actor class PaymentProcessor(initArgs : ?Types.InitArgs) = self {
 		let confirmed = await* confirmPass();
 		let ran = await* runJobs();
 		await* recordsPass();
+		await* replacementsPass();
 		#ok(confirmed + ran);
 	};
 
@@ -2713,8 +2838,9 @@ shared actor class PaymentProcessor(initArgs : ?Types.InitArgs) = self {
 	/// canister is not a one-way door; `null` sends everything it may. That
 	/// account is the only destination — a stolen admin key cannot name
 	/// another — and the amount is bounded by `Status.withdrawable`: the
-	/// balance less the journaled transfers and the orders open or paid, less
-	/// the ledger fee each of those still owes and the one this transfer owes.
+	/// balance less the journaled transfers, the orders promised and the
+	/// pages still open, less the ledger fee each of those still owes and the
+	/// one this transfer owes.
 	/// So **cycles promised to an order can never be withdrawn**: an order
 	/// admitted is still delivered afterwards. Pausing does not stop a
 	/// withdrawal — a processor being wound down is paused first.
@@ -2740,7 +2866,10 @@ shared actor class PaymentProcessor(initArgs : ?Types.InitArgs) = self {
 				case null Status.withdrawable(statusFigures());
 			};
 			if (cycles == 0) return #err(#BadRequest("nothing to withdraw"));
-			switch (coversNow(cycles)) { case (#err e) return #err(e); case (#ok) {} };
+			switch (covers(Status.forWithdrawal(statusFigures()), cycles)) {
+				case (#err e) return #err(e);
+				case (#ok) {};
+			};
 			let intent = journal.createWithdrawal(to, cycles, now());
 			log(#withdrawal, "withdrawing " # Nat.toText(cycles) # " cycles to " # Principal.toText(to.owner) # ", by " # Principal.toText(caller));
 			switch (await* settle(intent)) {
@@ -3040,7 +3169,7 @@ shared actor class PaymentProcessor(initArgs : ?Types.InitArgs) = self {
 			switch (balanceReading) { case (?r) at(Int64.toInt(r.at)); case null nat(0) }
 		) #
 		Metrics.gauge(p # "float_pending_cycles", "Cycles journaled to transfers not yet settled, fees in.", nat(figures.pending)) #
-		Metrics.gauge(p # "float_committed_cycles", "Cycles promised to fundings open or paid and not yet sent, fees in.", nat(figures.committed)) #
+		Metrics.gauge(p # "float_committed_cycles", "Cycles promised to fundings not yet sent, fees in: paid or being charged, and pages open unless payments are authorized first.", nat(figures.committed)) #
 		Metrics.gauge(
 			p # "forecast_runs_short_at_timestamp_seconds",
 			"When the free cycles stop covering the top-ups forecast; absent when they cover them all.",
@@ -3261,6 +3390,12 @@ shared actor class PaymentProcessor(initArgs : ?Types.InitArgs) = self {
 	type Payment = {
 		object_id : Text;
 		paid : Bool;
+		/// A page's card authorized and not taken yet (its payment intent
+		/// `requires_capture`): not paid, whatever the session's status says.
+		authorized : Bool;
+		/// What Stripe refunded of the payment, as a payment intent's charge
+		/// says it; 0 where the read does not say.
+		refunded_cents : Nat;
 		status : Text;
 		gross_cents : Nat;
 		total_cents : Nat;
@@ -3287,9 +3422,12 @@ shared actor class PaymentProcessor(initArgs : ?Types.InitArgs) = self {
 
 	func readSession(json : Json.Value) : Payment {
 		let status = switch (Json.text(json, ["payment_status"])) { case (?s) s; case null "unknown" };
+		let authorized = Json.text(json, ["payment_intent", "status"]) == ?"requires_capture";
 		{
 			object_id = switch (Json.text(json, ["id"])) { case (?id) id; case null "" };
-			paid = Json.text(json, ["mode"]) == ?"payment" and (status == "paid" or status == "no_payment_required");
+			paid = Json.text(json, ["mode"]) == ?"payment" and (status == "paid" or status == "no_payment_required") and not authorized;
+			authorized;
+			refunded_cents = 0;
 			status;
 			gross_cents = switch (Json.nat(json, ["amount_subtotal"])) { case (?n) n; case null 0 };
 			total_cents = switch (Json.nat(json, ["amount_total"])) { case (?n) n; case null 0 };
@@ -3322,6 +3460,11 @@ shared actor class PaymentProcessor(initArgs : ?Types.InitArgs) = self {
 		{
 			object_id = switch (Json.text(json, ["id"])) { case (?id) id; case null "" };
 			paid = status == "succeeded";
+			authorized = false;
+			refunded_cents = switch (Json.nat(json, ["latest_charge", "amount_refunded"])) {
+				case (?n) n;
+				case null 0;
+			};
 			status;
 			gross_cents = amount;
 			total_cents = switch (Json.nat(json, ["amount_received"])) { case (?n) n; case null 0 };
@@ -3346,9 +3489,11 @@ shared actor class PaymentProcessor(initArgs : ?Types.InitArgs) = self {
 	};
 
 	/// A session read off Stripe, applied to its order: paid, it is checked
-	/// and funded; expired, the order expires; an async payment that failed
-	/// declines it. Acts only when the session is stamped as this processor's
-	/// and names `orderId`. The caller holds the order's claim.
+	/// and funded; its card only authorized, the processor secures what it
+	/// pays for before it takes it (`authorizeClaimed`); expired, the order
+	/// expires; an async payment that failed declines it. Acts only when the
+	/// session is stamped as this processor's and names `orderId`. The caller
+	/// holds the order's claim.
 	func applySessionClaimed(orderId : Types.OrderId, json : Json.Value, asyncFailed : Bool) : async* () {
 		let ?order = ownedOrder(orderId, json) else return;
 		let p = readSession(json);
@@ -3356,7 +3501,18 @@ shared actor class PaymentProcessor(initArgs : ?Types.InitArgs) = self {
 			log(#mismatch, orderId # ": session " # p.object_id # " is not the order's; ignored");
 			return;
 		};
-		if (p.paid) return await* applyPaymentClaimed(order, p);
+		// Authorized, the order is its capture job's alone: the job reads the
+		// payment intent, whose `amount_received` says what was taken, where a
+		// session only repeats the total the page asked for.
+		if (order.state == #authorized) return;
+		if (p.authorized) return await* authorizeClaimed(order, p);
+		if (p.paid) {
+			// A free purchase takes no payment, but holds its nodes before it
+			// is delivered, as an authorized one does; one refused stays
+			// refused, however often its session is read again.
+			if ((settings.authorize_payments or refusedAuthorization(order)) and order.kind == #purchase and p.total_cents == 0) return await* authorizeClaimed(order, p);
+			return await* applyPaymentClaimed(order, p);
+		};
 		if (not Orders.isOpen(order.state)) return;
 		if (Json.text(json, ["status"]) == ?"expired") {
 			ignore transition(order, #expired);
@@ -3424,6 +3580,8 @@ shared actor class PaymentProcessor(initArgs : ?Types.InitArgs) = self {
 		{
 			object_id = switch (Json.text(json, ["id"])) { case (?id) id; case null "" };
 			paid = status == "paid";
+			authorized = false;
+			refunded_cents = 0;
 			status;
 			gross_cents = subtotal;
 			total_cents = total;
@@ -3589,6 +3747,34 @@ shared actor class PaymentProcessor(initArgs : ?Types.InitArgs) = self {
 				return null;
 			};
 		};
+		let (withRefs, refusal) = withPayment(existing, p);
+		// Paid on Stripe whatever the checks find: its coupon is spent.
+		discountUsed(existing, p.discounts);
+		switch (refusal) {
+			case (?reason) {
+				log(#needs_review, existing.id # " needs review: " # reason);
+				flagForReview(withRefs, reason);
+				return null;
+			};
+			case null {};
+		};
+		// What is delivered is the cycles the order was opened for: the fee is
+		// the processor's, the discount its cost.
+		let ?paid = transition(withRefs, #paid) else return null;
+		log(#order, paid.id # ": paid " # Nat.toText(p.total_cents) # " cents");
+		if (paid.card_saved) {
+			ignore jobQueue.add(#setDefaultIfNone({ order_id = paid.id }), now(), 0);
+			kick<system>();
+		};
+		?paid;
+	};
+
+	/// The order with what a confirming read says of its payment — who paid
+	/// and with what, its Stripe ids, what Stripe took off and what it
+	/// charges — and what the processor checks before anything moves: the
+	/// currency, the subtotal and total against the order's, and the payer's
+	/// own customer. The reason it refuses the payment for, if any.
+	func withPayment(existing : Types.OrderRecord, p : Payment) : (Types.OrderRecord, ?Text) {
 		let card : ?Types.CardHandle = switch (existing.request, existing.stripe.customer, p.payment_method) {
 			// A page's card is the payer's only once it sits on their customer:
 			// saved by this page, or saved before.
@@ -3633,31 +3819,510 @@ shared actor class PaymentProcessor(initArgs : ?Types.InitArgs) = self {
 			updated_at = now();
 		};
 		switch (p.payment_intent) { case (?pi) orderService.refer(pi, existing.id); case null {} };
-		// Paid on Stripe whatever the checks below find: its coupon is spent.
-		discountUsed(existing, p.discounts);
-		// What the processor checks before anything moves.
 		var refusal : ?Text = null;
 		if (p.currency != "usd") refusal := ?("currency " # p.currency);
 		if (p.gross_cents != existing.price_cents + existing.fee_cents) refusal := ?("subtotal " # Nat.toText(p.gross_cents) # " cents, expected " # Nat.toText(existing.price_cents + existing.fee_cents));
 		if (p.total_cents + p.discount_cents != p.gross_cents) refusal := ?"total, discount and subtotal do not add up";
 		if (p.customer != existing.stripe.customer) refusal := ?"paid by a customer that is not the payer's";
+		(withRefs, refusal);
+	};
+
+	// --- authorized payments -----------------------------------------------------------
+
+	/// A page's card authorized, on the processor's own read of its session:
+	/// checked as a payment is, then the order waits on the processor
+	/// (`#authorized`) while it secures what the payment buys, and the
+	/// payment is taken at once when it can be (`captureClaimed`), else by its
+	/// job. A free purchase page comes here too, with nothing to take: its
+	/// nodes are held before it is delivered. A payment that fails the checks
+	/// is released, never taken, and left for a person to see; an
+	/// authorization on an order that ended is released. The caller holds
+	/// the order's claim.
+	func authorizeClaimed(existing : Types.OrderRecord, p : Payment) : async* () {
+		switch (existing.state) {
+			case (#open) {};
+			case (#authorized) return;
+			case _ {
+				if (p.authorized and endedUnpaid(existing.state)) releaseAuthorization(existing, p.payment_intent);
+				return;
+			};
+		};
+		let (withRefs, refusal) = withPayment(existing, p);
 		switch (refusal) {
 			case (?reason) {
-				log(#needs_review, existing.id # " needs review: " # reason);
-				flagForReview(withRefs, reason);
-				return null;
+				log(#needs_review, existing.id # " needs review: " # reason # "; its card is released");
+				ignore refuseAuthorized({ withRefs with review_reason = ?reason }, null, reason);
+				return;
 			};
 			case null {};
 		};
-		// What is delivered is the cycles the order was opened for: the fee is
-		// the processor's, the discount its cost.
-		let ?paid = transition(withRefs, #paid) else return null;
-		log(#order, paid.id # ": paid " # Nat.toText(p.total_cents) # " cents");
-		if (paid.card_saved) {
-			ignore jobQueue.add(#setDefaultIfNone({ order_id = paid.id }), now(), 0);
-			kick<system>();
+		let ?authorized = transition(withRefs, #authorized) else return;
+		log(#order, authorized.id # ": " # (if (p.authorized) "card authorized for " # Nat.toText(p.total_cents) # " cents" else "free") # "; securing what it pays for");
+		switch (await* captureClaimed(authorized.id, 0)) {
+			case (#retry reason) {
+				log(#funding_deferred, authorized.id # ": payment not taken yet (" # reason # "); retrying in a job");
+				let job : Jobs.Kind = #capture({ order_id = authorized.id });
+				ignore jobQueue.add(job, now(), Jobs.backoffSeconds(job, 0));
+			};
+			case (#failed reason) log(#job_failed, authorized.id # ": " # reason);
+			case (#done) {};
 		};
-		?paid;
+	};
+
+	/// Take an authorized order's payment once what it pays for is secured:
+	/// the engine still there to take the cycles (a purchase's reservation
+	/// not ended), the account able to send them past what is promised
+	/// already, and a purchase's engine bought with them on the engine
+	/// canister ([buyFor]: its cycles landed and its nodes free, none held
+	/// meanwhile). Taken, the order is paid, and its cycles go as any
+	/// payment's — a purchase's went already. Refused before the buy, its
+	/// card is released (`refuseAuthorized`) and never taken after; after it,
+	/// a person settles it ([refuseOrReview]). What could not be asked is asked again (`#retry`),
+	/// each time from the top; the job's last retry releases the card
+	/// (`giveUp`), days before Stripe's authorization would lapse. `attempt`
+	/// keys the capture; a retry reads the payment intent first, so a capture
+	/// whose answer was lost is found taken rather than released. The caller
+	/// holds the order's claim.
+	func captureClaimed(orderId : Types.OrderId, attempt : Nat) : async* JobResult {
+		let ?order = orderService.get(orderId) else return #done;
+		if (order.state != #authorized or releasing(order)) return #done;
+		let read = await* readEngineFunding(order.target.engine_id, null, ?EngineCanister.TICK_TIMEOUT_SECONDS);
+		// What changed across the read (a refund recorded, an email forgotten)
+		// is kept: every step below works on the order as stored now.
+		let ?current = orderService.get(orderId) else return #done;
+		if (current.state != #authorized) return #done;
+		let f = switch (read) {
+			case (#unavailable reason) return #retry(reason);
+			case (#gone) return refuseOrReview(current, null, "the engine is gone from the engine canister");
+			case (#ok f) f;
+		};
+		// A retry: the last capture may have taken the payment with its answer
+		// lost on the way. What Stripe says of it comes before any check that
+		// would release it.
+		if (attempt > 0 and current.total_cents > 0) {
+			let #ok config = stripeConfig() else return #retry("stripe api key not configured");
+			let ?intent = current.stripe.payment_intent else return refuseOrReview(current, null, "no payment intent to take");
+			switch (await* Stripe.send(config, Stripe.retrievePaymentIntent(intent))) {
+				case (#ok json) {
+					let intentRead = readIntent(json);
+					if (intentRead.paid) return await* captured(orderId, ?intentRead);
+					if (intentRead.status == "canceled") {
+						let ?latest = orderService.get(orderId) else return #done;
+						if (boughtBlock(orderId) != null) return refuseOrReview(latest, null, "its authorization was released on Stripe");
+						log(#order, orderId # ": its authorization was released on Stripe; nothing taken");
+						// The page completed: a single-use code it applied is used up.
+						switch (transition(latest, #cancelled)) {
+							case (?ended) codeSpent(ended);
+							case null {};
+						};
+						return #done;
+					};
+				};
+				case (#err f) return #retry(Stripe.failureText(f));
+			};
+		};
+		let ?checked = orderService.get(orderId) else return #done;
+		if (checked.state != #authorized) return #done;
+		// A purchase whose cycles were bought on an earlier attempt is only
+		// left to charge: the engine is built on them.
+		let bought = boughtBlock(orderId);
+		let free = checked.total_cents == 0;
+		// A purchase asked with no answer may be bought: its cycles may have
+		// left, and the engine canister reads it as built. Only the same
+		// request asked again decides it, before anything is refused.
+		let inDoubt = Map.containsKey(buysInDoubt, Text.compare, orderId);
+		if (bought == null and not inDoubt) {
+			if (EngineCanister.ending(f.state)) return refuseAuthorized(checked, null, "the engine is being deleted");
+			if (f.subscription_id != checked.target.subscription_id) return refuseAuthorized(checked, null, "the engine canister names subscription " # Nat.toText(f.subscription_id) # " for " # checked.target.engine_id # ", not " # Nat.toText(checked.target.subscription_id));
+			// A reservation its buyer moved to other nodes while the page was open
+			// stands on a new quote (its end moves with it), whose amount this
+			// payment was not made for: released, so the buyer pays the new quote
+			// on a new page.
+			if (checked.kind == #purchase and EngineCanister.reserved(f.state) and f.reservation_expires_at != deliverBy(checked)) {
+				return refuseAuthorized(checked, ?Api.NOT_ACCEPTING, "the reservation was moved to other nodes since its page opened");
+			};
+			switch (deliverBy(checked)) {
+				case (?deadline) if (EngineCanister.reserved(f.state) and now() >= deadline) return refuseAuthorized(checked, null, "the reservation lapsed before the payment was taken");
+				case null {};
+			};
+			// Buying the engine spends an approval's fee besides the transfer's
+			// ([buyFor]): both are covered before anything is approved, or the
+			// approval would spend what the purchase then lacks. A free page
+			// takes nothing: it is bought as any payment, and waits for a
+			// refill should the account be short.
+			let needed = checked.cycles + (if (checked.kind == #purchase) purchaseApprovalFee() else 0);
+			if (not Status.canCover(floatFiguresExcept(false, ?orderId), needed)) {
+				if (free) return #retry("the account cannot pay its cycles yet");
+				log(#float_short, orderId # ": authorized, and the account cannot send its " # Nat.toText(checked.cycles) # " cycles; releasing the card");
+				return refuseAuthorized(checked, ?Api.NOT_ACCEPTING, "the account cannot send its cycles");
+			};
+		};
+		Map.add(capturing, Text.compare, orderId, checked.cycles);
+		try {
+			// The engine is bought before the card is charged: the cycles go
+			// only to an engine whose nodes are free, and the card is charged
+			// only for cycles that went.
+			if (checked.kind == #purchase and bought == null) {
+				let buy = await* buyFor(checked, EngineCanister.ledgerAccount(f.billing_account));
+				let ?latest = orderService.get(orderId) else return #done;
+				if (latest.state != #authorized) return #done;
+				switch (buy) {
+					case (#bought _) {};
+					case (#taken nodes) return refuseAuthorized(latest, ?Api.NODES_TAKEN, Nat.toText(nodes.size()) # " of its nodes are held for another");
+					case (#ended reason) return refuseAuthorized(latest, null, "the engine canister would not sell it: " # reason);
+					// A free page has no card to release: it waits for a refill,
+					// until its reservation lapses.
+					case (#short reason) {
+						if (free) return #retry("the account cannot pay its cycles yet: " # reason);
+						log(#float_short, orderId # ": authorized, and the account cannot pay its " # Nat.toText(latest.cycles) # " cycles (" # reason # "); releasing the card");
+						return refuseAuthorized(latest, ?Api.NOT_ACCEPTING, "the account cannot send its cycles");
+					};
+					case (#unavailable reason) return #retry(reason);
+				};
+			};
+			let ?secured = orderService.get(orderId) else return #done;
+			if (secured.state != #authorized) return #done;
+			if (free) return await* captured(orderId, null);
+			let #ok config = stripeConfig() else return #retry("stripe api key not configured");
+			let ?intent = secured.stripe.payment_intent else return refuseOrReview(secured, null, "no payment intent to take");
+			switch (await* Stripe.send(config, Stripe.capturePaymentIntent(secured, intent, attempt))) {
+				case (#ok json) {
+					let taken = readIntent(json);
+					if (taken.paid) return await* captured(orderId, ?taken);
+					#retry("the capture answered " # taken.status);
+				};
+				case (#err f) {
+					if (Stripe.isTransient(f)) return #retry(Stripe.failureText(f));
+					// Refused for its state: taken already (an answer lost on the
+					// way), released, or lapsed. The intent says which.
+					log(#stripe_refused, orderId # ": capture refused (" # Stripe.failureText(f) # "); reading the payment intent");
+					switch (await* Stripe.send(config, Stripe.retrievePaymentIntent(intent))) {
+						case (#ok json) {
+							let read = readIntent(json);
+							if (read.paid) return await* captured(orderId, ?read);
+							let ?latest = orderService.get(orderId) else return #done;
+							if (latest.state != #authorized) return #done;
+							if (read.status == "canceled") {
+								if (boughtBlock(orderId) != null) return refuseOrReview(latest, null, "its authorization was released on Stripe");
+								log(#order, orderId # ": its authorization was released on Stripe; nothing taken");
+								switch (transition(latest, #cancelled)) {
+									case (?ended) codeSpent(ended);
+									case null {};
+								};
+								return #done;
+							};
+							refuseOrReview(latest, null, "Stripe refused the capture: " # Stripe.failureText(f));
+						};
+						case (#err g) #retry(Stripe.failureText(g));
+					};
+				};
+			};
+		} finally Map.remove(capturing, Text.compare, orderId);
+	};
+
+	/// An authorized order whose payment Stripe took (`p`), or a free one
+	/// with nothing to take (`null`): paid, and its cycles sent as any
+	/// payment's. One taken for another amount than its total is left for a
+	/// person. The caller holds the order's claim.
+	func captured(orderId : Types.OrderId, p : ?Payment) : async* JobResult {
+		let ?current = orderService.get(orderId) else return #done;
+		let withReceipt = switch (p) {
+			case (?taken) ({
+				current with receipt_url = switch (taken.receipt_url) {
+					case (?u) ?u;
+					case null current.receipt_url;
+				};
+				updated_at = now();
+			});
+			case null current;
+		};
+		let ?paid = transition(withReceipt, #paid) else return #done;
+		log(#order, orderId # ": paid " # Nat.toText(switch (p) { case (?taken) taken.total_cents; case null 0 }) # " cents");
+		// Refunded on Stripe before the processor knew it had the payment (a
+		// capture whose answer was lost), its refund event handled or not yet:
+		// nothing is sent, a person decides.
+		let refundedOnStripe = switch (p) { case (?taken) taken.refunded_cents; case null 0 };
+		if (Orders.refundedCents(paid) > 0 or refundedOnStripe > 0) {
+			let reason = if (boughtBlock(orderId) != null) "refunded on Stripe after its engine was bought with its cycles" else "refunded on Stripe before its cycles were sent";
+			log(#needs_review, orderId # " needs review: " # reason);
+			flagForReview(paid, reason);
+			return #done;
+		};
+		switch (p) {
+			case (?taken) if (taken.total_cents != paid.total_cents) {
+				let reason = "taken " # Nat.toText(taken.total_cents) # " cents, expected " # Nat.toText(paid.total_cents);
+				log(#needs_review, orderId # " needs review: " # reason);
+				flagForReview(paid, reason);
+				return #done;
+			};
+			case null {};
+		};
+		if (paid.card_saved) ignore jobQueue.add(#setDefaultIfNone({ order_id = paid.id }), now(), 0);
+		// Stripe makes no invoice for a payment it did not take at once: the
+		// processor makes it now that it took it, as a record.
+		let taken = switch (p) { case (?_) true; case null false };
+		if (taken and paid.stripe.invoice == null and Map.get(records, Text.compare, orderId) == null) {
+			Map.add(records, Text.compare, orderId, { invoice = null; stage = #due; attempts = 0; updated_at = now() });
+		};
+		await* fundOrDefer(paid);
+		#done;
+	};
+
+	/// An authorized order that will not take its payment: ended
+	/// (`#cancelled`), its card released, its funding failed with `code`
+	/// where the payer has something to do about it (`nodes_taken`,
+	/// `not_accepting`). Nothing was charged.
+	func refuseAuthorized(order : Types.OrderRecord, code : ?Text, reason : Text) : JobResult {
+		log(#order, order.id # ": payment not taken: " # reason);
+		let decline = switch (code) {
+			case (?c) ?Declines.decline(c, null);
+			case null order.decline;
+		};
+		switch (transition({ order with decline }, #cancelled)) {
+			case (?ended) {
+				releaseAuthorization(ended, null);
+				codeSpent(ended);
+			};
+			case null {};
+		};
+		#done;
+	};
+
+	/// An order the processor refused once its card was authorized (or, free,
+	/// its nodes found taken): a refusal that stands whatever the setting
+	/// says later.
+	func refusedAuthorization(order : Types.OrderRecord) : Bool {
+		order.state == #cancelled and (
+			switch (order.decline) {
+				case (?{ code }) code == Api.NODES_TAKEN or code == Api.NOT_ACCEPTING;
+				case null false;
+			}
+		);
+	};
+
+	/// An authorized order that is no longer to be captured: its card is being
+	/// released after its capture gave up (the release job is in the stable
+	/// queue), or a person was left to settle it. Nothing captures it.
+	func releasing(order : Types.OrderRecord) : Bool {
+		order.review_reason != null or jobQueue.queuedFor(order.id, func k = switch (k) { case (#releaseAuthorization _) true; case _ false });
+	};
+
+	/// Release, in a job, the card authorized for an order that will not
+	/// take it: on the payment intent the order records, or `intent`, read
+	/// off its session. A free order authorized nothing.
+	func releaseAuthorization(order : Types.OrderRecord, intent : ?Text) {
+		if (order.stripe.payment_intent == null) switch (intent) {
+			case (?pi) {
+				put({
+					order with stripe = { order.stripe with payment_intent = ?pi };
+					updated_at = now();
+				});
+				orderService.refer(pi, order.id);
+			};
+			case null return;
+		};
+		if (jobQueue.queuedFor(order.id, func k = switch (k) { case (#releaseAuthorization _) true; case _ false })) return;
+		ignore jobQueue.add(#releaseAuthorization({ order_id = order.id }), now(), 0);
+	};
+
+	/// How long the allowance a purchase gives the engine canister stands:
+	/// long past the call it is given for, and no longer.
+	transient let APPROVAL_NS : Nat = 3_600_000_000_000;
+
+	/// The cycles ledger's fee when the processor has not read it yet.
+	transient let FALLBACK_LEDGER_FEE : Nat = 100_000_000;
+
+	/// Pay for an authorized purchase's engine before its card is charged:
+	/// let the engine canister take the order's cycles and the ledger's fee
+	/// (`icrc2_approve`, the spender's subaccount the order's memo), then
+	/// `buyEngine`, which takes them into the engine's billing account and
+	/// starts the engine only if its nodes are free, holding none meanwhile.
+	/// The transfer carries the order's memo and its opening as its
+	/// deduplication time, so a retry after a lost answer is answered what
+	/// the first did. Bounded-wait: an engine canister that never answers
+	/// holds nothing of the processor's. Bought, the funding is journaled
+	/// settled at its block, so the delivery after the charge sends nothing
+	/// again ([fundOrder]).
+	/// What the approval [buyFor] gives the engine canister costs the
+	/// account, on top of the purchase's cycles and its transfer's fee.
+	func purchaseApprovalFee() : Nat = Nat.max(ledgerFee, FALLBACK_LEDGER_FEE);
+
+	func buyFor(order : Types.OrderRecord, to : Types.LedgerAccount) : async* EngineCanister.Buy {
+		let #ok engine = engineCanisterId() else return #unavailable("engine canister not configured");
+		let #ok l = ledger() else return #unavailable("cycles ledger not configured");
+		let fee = purchaseApprovalFee();
+		// A purchase in doubt is asked again before anything else: its first
+		// request may have spent the allowance and the account, so a fresh
+		// approval could be refused for an engine already bought. A first
+		// request that never ran is answered `transfer_failed` (its allowance
+		// lapsed) at worst, which settles the doubt; the next attempt
+		// approves again.
+		let inDoubt = Map.containsKey(buysInDoubt, Text.compare, order.id);
+		if (not inDoubt) {
+			let approved = try {
+				await l.icrc2_approve({
+					from_subaccount = null;
+					spender = { owner = engine; subaccount = ?order.memo };
+					amount = order.cycles + fee;
+					expected_allowance = null;
+					expires_at = ?Nat.toNat64(Int.abs(Time.now()) + APPROVAL_NS);
+					fee = null;
+					memo = null;
+					created_at_time = null;
+				});
+			} catch (e) {
+				return #unavailable("the cycles ledger could not be asked for the approval: " # Error.message(e));
+			};
+			switch (approved) {
+				case (#Ok _) spentFromReading(fee);
+				case (#Err(#InsufficientFunds { balance })) return #short("the account holds " # Nat.toText(balance) # " cycles");
+				case (#Err e) return #unavailable("the cycles ledger refused the approval: " # debug_show (e));
+			};
+		};
+		let args : EngineCanister.BuyEngineArgs = {
+			engine_id = order.target.engine_id;
+			amount = order.cycles;
+			from_subaccount = null;
+			spender_subaccount = ?order.memo;
+			fee = null;
+			memo = ?order.memo;
+			created_at_time = ?Int64.toNat64(order.opened_at);
+		};
+		// Written before the call: an answer that never comes leaves it, so
+		// the order is decided by the same request asked again, never refused
+		// or released while its engine may be bought.
+		if (not Map.containsKey(buysInDoubt, Text.compare, order.id)) Map.add(buysInDoubt, Text.compare, order.id, now());
+		let answer = try {
+			await (with timeout = EngineCanister.TICK_TIMEOUT_SECONDS) EngineCanister.at(engine).buyEngine(args);
+		} catch (e) {
+			log(#engine_canister_failed, order.id # ": the purchase of " # order.target.engine_id # " was not answered: " # Error.message(e));
+			return #unavailable("the engine canister could not be asked to sell the engine: " # Error.message(e));
+		};
+		// Answered for good: no longer in doubt. Anything else is asked again
+		// as it was.
+		if (EngineCanister.decided(answer)) Map.remove(buysInDoubt, Text.compare, order.id);
+		let buy = EngineCanister.buyOf(answer);
+		switch (buy) {
+			case (#bought block) {
+				if (journal.forOrder(order.id) == null) {
+					let intent = journal.create(#funding({ order_id = order.id }), to, order.cycles, order.memo, now());
+					journal.put({ intent with attempts = 1; fee = ?fee; state = #settled({ block }) });
+				};
+				log(#order, order.id # ": bought " # order.target.engine_id # " with " # Nat.toText(order.cycles) # " cycles at block " # Nat.toText(block));
+			};
+			case _ {};
+		};
+		buy;
+	};
+
+	/// The block an authorized purchase's cycles landed at, bought from the
+	/// engine canister before its payment was taken ([buyFor]).
+	func boughtBlock(orderId : Types.OrderId) : ?Nat {
+		switch (journal.forOrder(orderId)) {
+			case (?{ state = #settled { block } }) ?block;
+			case _ null;
+		};
+	};
+
+	/// [refuseAuthorized], unless the order's cycles were bought already: the
+	/// engine is built on them, so a payment then not taken is left for a
+	/// person, who takes it another way or ends the engine.
+	func refuseOrReview(order : Types.OrderRecord, code : ?Text, reason : Text) : JobResult {
+		switch (boughtBlock(order.id)) {
+			case (?block) {
+				let why = "its cycles were delivered at block " # Nat.toText(block) # " and its payment was not taken: " # reason;
+				log(#needs_review, order.id # " needs review: " # why);
+				flagForReview(order, why);
+				#done;
+			};
+			case null refuseAuthorized(order, code, reason);
+		};
+	};
+
+	/// Take what left the processor's account off its balance reading, until
+	/// the next read.
+	func spentFromReading(cycles : Nat) {
+		switch (balanceReading) {
+			case (?r) balanceReading := ?{
+				r with balance = if (r.balance > cycles) Nat.sub(r.balance, cycles) else 0
+			};
+			case null {};
+		};
+	};
+
+	/// Release the card authorized for an order that ended without taking
+	/// it (`releaseAuthorization`): Stripe cancels the payment intent, and
+	/// the payer's bank lets the hold go. A cancel refused is read back:
+	/// released already is done; taken already is a payment that landed
+	/// late; anything else is read again while the order is authorized, and
+	/// left for a person once it ended. The caller holds the order's claim.
+	func releaseClaimed(orderId : Types.OrderId, attempt : Nat) : async* JobResult {
+		let ?order = orderService.get(orderId) else return #done;
+		// An authorized order whose capture gave up is released before it is
+		// ended: it ends refused once Stripe confirms the release.
+		let pending = order.state == #authorized;
+		if (not endedUnpaid(order.state) and not pending) return #done;
+		let ?intent = order.stripe.payment_intent else return #done;
+		let #ok config = stripeConfig() else return #retry("stripe api key not configured");
+		let released = func() {
+			let ?current = orderService.get(orderId) else return;
+			if (current.state == #authorized) ignore refuseAuthorized(current, ?Api.NOT_ACCEPTING, "its payment could not be taken, and its card is released");
+		};
+		switch (await* Stripe.send(config, Stripe.cancelPaymentIntent(order, intent, attempt))) {
+			case (#ok _) {
+				log(#order, orderId # ": its card authorization is released");
+				released();
+				#done;
+			};
+			case (#err f) {
+				if (Stripe.isTransient(f)) return #retry(Stripe.failureText(f));
+				switch (await* Stripe.send(config, Stripe.retrievePaymentIntent(intent))) {
+					case (#ok json) {
+						let read = readIntent(json);
+						if (read.status == "canceled") {
+							released();
+							return #done;
+						};
+						// Taken after all while the order still waited on it.
+						if (read.paid and pending) return await* captured(orderId, ?read);
+						// Taken before the processor released it (a capture whose
+						// answer was lost): a payment on an ended order, delivered or
+						// refunded as any is.
+						if (read.paid) {
+							let ?current = orderService.get(orderId) else return #done;
+							if (Orders.refundedCents(current) > 0 or read.refunded_cents > 0) {
+								let reason = "taken although released, and refunded on Stripe since";
+								log(#needs_review, orderId # " needs review: " # reason);
+								// Through paid, as `captured` does: review takes a paid
+								// order, and the funding reads it as on its way.
+								switch (transition(current, #paid)) {
+									case (?paid) flagForReview(paid, reason);
+									case null flagForReview(current, reason);
+								};
+								return #failed(reason);
+							};
+							// The intent's amount is the page's total after its code:
+							// checked against the subtotal and discount the
+							// authorization was checked on.
+							await* applyPaymentClaimed(current, { read with gross_cents = current.price_cents + current.fee_cents; discount_cents = current.discount_cents });
+							return #done;
+						};
+						let reason = "Stripe did not release the authorization (" # Stripe.failureText(f) # "); its payment intent reads " # read.status;
+						log(#stripe_refused, orderId # ": " # reason);
+						// Still authorized, review cannot hold it and nothing else
+						// would end it: read again until Stripe cancels it (the
+						// authorization lapses) or takes it.
+						if (pending) return #retry(reason);
+						switch (orderService.get(orderId)) {
+							case (?current) flagForReview(current, reason);
+							case null {};
+						};
+						#failed(reason);
+					};
+					case (#err g) #retry(Stripe.failureText(g));
+				};
+			};
+		};
 	};
 
 	/// Keep the payer's email in step with the latest seen, so a payer with
@@ -3684,9 +4349,22 @@ shared actor class PaymentProcessor(initArgs : ?Types.InitArgs) = self {
 	/// The engine as the engine canister answers for it, with `who`'s role on
 	/// it when one is named.
 	func engineFunding(engineId : Types.EngineId, who : ?Principal) : async* EngineRead {
+		await* readEngineFunding(engineId, who, null);
+	};
+
+	/// The engine as `engineFunding` reads it, waiting at most `timeout`
+	/// seconds when one is named: a capture holds its order's claim across
+	/// the read, so an engine canister that does not answer must leave it to
+	/// a retry rather than hold the claim.
+	func readEngineFunding(engineId : Types.EngineId, who : ?Principal, timeout : ?Nat32) : async* EngineRead {
 		let #ok engine = engineCanisterId() else return #unavailable("engine canister not configured");
+		let args = { engine_id = engineId; principal = who };
 		try {
-			switch (await EngineCanister.at(engine).getEngineFunding({ engine_id = engineId; principal = who })) {
+			let answer = switch (timeout) {
+				case (?seconds) await (with timeout = seconds) EngineCanister.at(engine).getEngineFunding(args);
+				case null await EngineCanister.at(engine).getEngineFunding(args);
+			};
+			switch (answer) {
 				case (#ok f) #ok(f);
 				case (#err(?#NotFound)) #gone;
 				case (#err _) #unavailable("the engine canister refused to answer for " # engineId);
@@ -3718,6 +4396,20 @@ shared actor class PaymentProcessor(initArgs : ?Types.InitArgs) = self {
 		};
 	};
 
+	/// Whether the reservation a purchase was opened for has ended: the engine
+	/// canister knows its subscription no more (lapsed or cancelled, `#gone`),
+	/// is deleting it, or names another under the engine's id. `false` when
+	/// the engine canister cannot be asked (`#unavailable`).
+	func reservationEnded(order : Types.OrderRecord) : async* Bool {
+		// Bounded: the confirmation pass waits on it, and every other open
+		// order, the balance and the capture sweep wait on the pass.
+		switch (await* readEngineFunding(order.target.engine_id, null, ?EngineCanister.TICK_TIMEOUT_SECONDS)) {
+			case (#gone) true;
+			case (#unavailable _) false;
+			case (#ok f) EngineCanister.ending(f.state) or f.subscription_id != order.target.subscription_id;
+		};
+	};
+
 	/// Journal the order's transfer and send it, to the billing account the
 	/// engine canister names for the engine now — never to one anyone passed
 	/// in (§3.2) — and only while the engine can still take the cycles: one
@@ -3730,7 +4422,17 @@ shared actor class PaymentProcessor(initArgs : ?Types.InitArgs) = self {
 		};
 		switch (journal.forOrder(order.id)) {
 			case (?intent) {
-				ignore await* settle(intent);
+				switch (intent.state) {
+					// Bought before its payment was taken ([buyFor]): the cycles
+					// are on the engine's account already, and are not sent again.
+					case (#settled { block }) {
+						switch (onSettled(intent, block)) {
+							case (?subscriptionId) ignore tickEngine<system>(subscriptionId, { again = true });
+							case null {};
+						};
+					};
+					case _ ignore await* settle(intent);
+				};
 				return #done;
 			};
 			case null {};
@@ -3749,6 +4451,45 @@ shared actor class PaymentProcessor(initArgs : ?Types.InitArgs) = self {
 			case (?deadline) if (EngineCanister.reserved(f.state) and now() >= deadline) return undeliverable(order, "the reservation lapsed before the cycles could be delivered");
 			case null {};
 		};
+		// A page held nothing of the float while it was unpaid, so its payment
+		// can find the account short. It waits for a refill, sent again by its
+		// job, and a purchase whose reservation lapses meanwhile is refunded by
+		// the check above. A purchase bought here pays an approval's fee too,
+		// unless one in doubt is asked again on the allowance it already gave.
+		let buying = settings.authorize_payments and order.kind == #purchase and EngineCanister.reserved(f.state);
+		let approval = if (buying and not Map.containsKey(buysInDoubt, Text.compare, order.id)) purchaseApprovalFee() else 0;
+		if (settings.authorize_payments and not Status.canSend(statusFigures(), order.cycles + approval)) {
+			log(#float_short, order.id # ": paid, and the account cannot send its " # Nat.toText(order.cycles) # " cycles yet; waiting for a refill");
+			return #deferred("the account is short of the order's cycles");
+		};
+		// A purchase paid on a page that took the money at once (opened before
+		// the setting was turned on) is bought as an authorized one is
+		// ([buyFor]), while quotes may hold no node: its cycles go only to an
+		// engine whose nodes are free, and the payment goes back otherwise.
+		if (buying) {
+			let buy = await* buyFor(order, EngineCanister.ledgerAccount(f.billing_account));
+			let ?latest = orderService.get(order.id) else return #done;
+			switch (buy) {
+				case (#bought block) {
+					let ?intent = journal.forOrder(order.id) else return #done;
+					if (latest.state == #paid) switch (onSettled(intent, block)) {
+						case (?subscriptionId) ignore tickEngine<system>(subscriptionId, { again = true });
+						case null {};
+					};
+					return #done;
+				};
+				case (#taken _) {
+					if (latest.state != #paid) return #done;
+					return undeliverable(latest, "its nodes were taken before its cycles could be delivered");
+				};
+				// No reservation to buy any more, since the read above: the next
+				// attempt reads the engine again, refunding one gone and funding
+				// one that started.
+				case (#ended reason) return #deferred(reason);
+				case (#short reason) return #deferred(reason);
+				case (#unavailable reason) return #deferred(reason);
+			};
+		};
 		let intent = journal.create(#funding({ order_id = order.id }), EngineCanister.ledgerAccount(f.billing_account), order.cycles, order.memo, now());
 		ignore await* settle(intent);
 		#done;
@@ -3758,10 +4499,11 @@ shared actor class PaymentProcessor(initArgs : ?Types.InitArgs) = self {
 	func undeliverable(order : Types.OrderRecord, reason : Text) : Funding {
 		log(#undeliverable, order.id # ": " # reason # "; refunding");
 		switch (transition(order, #undeliverable)) {
-			case (?_) {
+			case (?ended) {
 				ordersUndeliverable += 1;
 				// A page a code made free charged nothing to refund.
 				if (order.total_cents > 0) ignore jobQueue.add(#refund({ order_id = order.id }), now(), 0);
+				codeSpent(ended);
 			};
 			case null {};
 		};
@@ -3835,7 +4577,13 @@ shared actor class PaymentProcessor(initArgs : ?Types.InitArgs) = self {
 	func onSettled(intent : Types.Intent, block : Nat) : ?Types.SubscriptionId {
 		switch (balanceReading) {
 			case (?r) {
-				let spent = intent.amount + (switch (intent.fee) { case (?f) f; case null 0 });
+				// A transfer sent without a fee paid the ledger's: leaving it out
+				// would let the reading over-promise one fee per transfer until
+				// the next read, and `canSend` would pass a payment it cannot send.
+				// `canSend` gates a payment only while the processor authorizes
+				// payments first; otherwise the reading moves as it always has.
+				let defaultFee = if (settings.authorize_payments) ledgerFee else 0;
+				let spent = intent.amount + (switch (intent.fee) { case (?f) f; case null defaultFee });
 				balanceReading := ?{ r with balance = if (r.balance > spent) r.balance - spent else 0 };
 			};
 			case null {};
@@ -3882,7 +4630,8 @@ shared actor class PaymentProcessor(initArgs : ?Types.InitArgs) = self {
 		};
 		// A charge paid by a payment intent alone, before invoices, gets its
 		// invoice after it, as a record; a page's and an invoice charge's
-		// Stripe made.
+		// Stripe made, but for a page whose card was only authorized, queued
+		// when its payment was taken (`captured`).
 		switch (funded.request) {
 			case (#charge _) if (funded.stripe.invoice == null and Map.get(records, Text.compare, order_id) == null) {
 				Map.add(records, Text.compare, order_id, { invoice = null; stage = #due; attempts = 0; updated_at = now() });
@@ -3942,10 +4691,11 @@ shared actor class PaymentProcessor(initArgs : ?Types.InitArgs) = self {
 		due;
 	};
 
-	/// Make the invoice of each charge whose cycles were sent, as a record
-	/// (slim payments §12): a draft, its line, marked paid out of band. It
-	/// never takes money, so a failure only leaves the document late, and the
-	/// next tick goes on where this one stopped.
+	/// Make the invoice of each charge whose cycles were sent, and of each
+	/// authorized page whose payment was taken, as a record (slim payments
+	/// §12): a draft, its line (and a page's discount below it), marked paid
+	/// out of band. It never takes money, so a failure only leaves the
+	/// document late, and the next tick goes on where this one stopped.
 	func recordsPass() : async* () {
 		if (recordsRunning) return;
 		let #ok config = stripeConfig() else return;
@@ -3971,23 +4721,40 @@ shared actor class PaymentProcessor(initArgs : ?Types.InitArgs) = self {
 			Map.remove(records, Text.compare, orderId);
 			return;
 		};
-		let #charge args = order.request else {
+		// Refunded in full before its record was made (a purchase whose
+		// cycles could not be sent): there is no payment left to invoice.
+		if (order.total_cents > 0 and Orders.refundedCents(order) >= order.total_cents) {
 			Map.remove(records, Text.compare, orderId);
 			return;
 		};
+		let description = switch (order.request) {
+			case (#charge args) chargeDescription(order, args);
+			case (#page args) describedWithFee(order, args.description);
+		};
+		// A page's code: what it took off is a line of its own, so the record
+		// comes to what the payment took.
+		let subtotal = order.price_cents + order.fee_cents;
+		let discount : Nat = if (subtotal > order.total_cents) subtotal - order.total_cents else 0;
 		let ?customer = order.stripe.customer else return leaveRecord(orderId, "the order has no customer");
 		if (not claim(orderId)) return;
 		try {
 			label steps loop {
 				let ?r = Map.get(records, Text.compare, orderId) else return;
 				let request = switch (r.stage, r.invoice) {
-					case (#due, _) Stripe.createRecordInvoice(order, processor, customer, chargeDescription(order, args));
-					case (#created, ?invoice) Stripe.createRecordLine(order, processor, invoice, customer, chargeDescription(order, args));
+					case (#due, _) Stripe.createRecordInvoice(order, processor, customer, description);
+					case (#created, ?invoice) Stripe.createRecordLine(order, processor, invoice, customer, description);
 					case (#lined, ?invoice) Stripe.payRecordOutOfBand(order, invoice);
 					case ((#paid or #failed _), _) return;
 					case (_, null) return leaveRecord(orderId, "no invoice id");
 				};
-				switch (await* sendRounds(config, request)) {
+				var answer = await* sendRounds(config, request);
+				switch (answer, r.stage, r.invoice) {
+					case (#ok _, #created, ?invoice) if (discount > 0) {
+						answer := await* sendRounds(config, Stripe.createRecordDiscountLine(order, processor, invoice, customer, discount));
+					};
+					case _ {};
+				};
+				switch (answer) {
 					case (#ok json) {
 						let next = switch (r.stage) {
 							case (#due) {
@@ -4025,6 +4792,176 @@ shared actor class PaymentProcessor(initArgs : ?Types.InitArgs) = self {
 		let ?r = Map.get(records, Text.compare, orderId) else return;
 		Map.add(records, Text.compare, orderId, { r with stage = #failed(reason); updated_at = now() });
 		log(#record_invoice_failed, orderId # ": its invoice was not made: " # reason);
+	};
+
+	// --- promotion codes used up by orders that did not deliver ------------------------------
+
+	/// Replacements worked on a worker tick, at most: two calls each.
+	transient let REPLACEMENTS_A_TICK : Nat = 5;
+	/// Failed tries of one replacement before it is left, with Stripe's answer.
+	transient let REPLACEMENT_ATTEMPTS : Nat = 10;
+	transient var replacementsRunning = false;
+
+	/// An order that applied a promotion code and then delivered nothing
+	/// (refused before its payment was taken, or refunded after): Stripe
+	/// redeemed the code when the page completed and will not again if it was
+	/// single-use. Queued for `replacementsPass`, which reads the code and,
+	/// used up, issues the payer one of their own; the code they typed then
+	/// stands for it (`replacementFor`). A page that never completed redeemed
+	/// nothing and never comes here.
+	func codeSpent(order : Types.OrderRecord) {
+		let ?replaced = order.promotion_code_id else return;
+		let #page args = order.request else return;
+		let ?typed = trimmedCode(args.promotion_code) else return;
+		let ?customer = order.stripe.customer else return;
+		if (Map.get(codeReplacements, Text.compare, order.id) != null) return;
+		Map.add(
+			codeReplacements,
+			Text.compare,
+			order.id,
+			{
+				order_id = order.id;
+				payer = order.payer;
+				customer;
+				code = originalCode(order.payer, typed);
+				replaced;
+				stage = #due;
+				attempts = 0;
+				created_at = now();
+				updated_at = now();
+			}
+		);
+		log(#order, order.id # ": its promotion code is checked for a replacement");
+	};
+
+	/// The code a payer first typed, when `typed` is a replacement issued to
+	/// them: a replacement used up in turn is replaced under the same code.
+	func originalCode(payer : Principal, typed : Text) : Text {
+		let upper = Text.toUpper(typed);
+		for (r in Map.values(codeReplacements)) {
+			if (r.payer == payer) switch (r.stage) {
+				case (#issued { promotion_code }) if (Text.toUpper(promotion_code) == upper) return r.code;
+				case _ {};
+			};
+		};
+		upper;
+	};
+
+	/// The newest replacement issued to `payer` for the code they typed, if
+	/// any: what a quote or a page for them prices and applies instead.
+	func replacementFor(payer : Principal, typed : Text) : ?(Text, AuthorizePaymentsAgain.V1CodeReplacement) {
+		let upper = Text.toUpper(typed);
+		var found : ?(Text, AuthorizePaymentsAgain.V1CodeReplacement) = null;
+		for (r in Map.values(codeReplacements)) {
+			if (r.payer == payer and r.code == upper) switch (r.stage, found) {
+				case (#issued { promotion_code }, null) found := ?(promotion_code, r);
+				case (#issued { promotion_code }, ?(_, best)) if (r.created_at > best.created_at) found := ?(promotion_code, r);
+				case _ {};
+			};
+		};
+		found;
+	};
+
+	/// The code to price and apply for what `payer` typed: their replacement
+	/// when there is one, else what they typed.
+	func codeFor(payer : Principal, code : ?Text) : ?Text {
+		let ?typed = code else return null;
+		switch (replacementFor(payer, typed)) {
+			case (?(replacement, _)) ?replacement;
+			case null ?typed;
+		};
+	};
+
+	/// A replacement still due for what `payer` typed, issued now rather than
+	/// at the next tick: they may be back on the builder within seconds.
+	func replaceDueFor(payer : Principal, code : ?Text) : async* () {
+		let ?typed = code else return;
+		let upper = Text.toUpper(typed);
+		let #ok config = stripeConfig() else return;
+		let #ok processor = processorId() else return;
+		let due = List.empty<Types.OrderId>();
+		for (r in Map.values(codeReplacements)) {
+			if (r.payer == payer and r.code == upper and r.stage == #due) List.add(due, r.order_id);
+		};
+		for (id in List.values(due)) await* replaceOne(config, processor, id);
+	};
+
+	func replacementsPass() : async* () {
+		if (replacementsRunning) return;
+		let #ok config = stripeConfig() else return;
+		let #ok processor = processorId() else return;
+		replacementsRunning := true;
+		try {
+			let due = List.empty<Types.OrderId>();
+			label pick for ((id, r) in Map.entries(codeReplacements)) {
+				if (List.size(due) >= REPLACEMENTS_A_TICK) break pick;
+				if (r.stage == #due) List.add(due, id);
+			};
+			for (id in List.values(due)) await* replaceOne(config, processor, id);
+		} finally replacementsRunning := false;
+	};
+
+	/// Read the used code; still redeemable, nothing to do; used up, issue
+	/// the payer one of their own for its coupon, priced at once from the
+	/// answer. Each step is keyed by the order, so a retry is the same code.
+	func replaceOne(config : Stripe.Config, processor : Text, orderId : Types.OrderId) : async* () {
+		let ?r = Map.get(codeReplacements, Text.compare, orderId) else return;
+		if (r.stage != #due) return;
+		let ?order = orderService.get(orderId) else return leaveReplacement(orderId, "the order is gone");
+		let key = "replace:" # orderId;
+		if (not claim(key)) return;
+		try {
+			let read = await* sendRounds(config, Stripe.retrievePromotionCode(r.replaced));
+			let json = switch (read) {
+				case (#ok json) json;
+				case (#err f) return failedReplacement(orderId, f);
+			};
+			if (Stripe.promotionCodeActive(json)) {
+				Map.add(codeReplacements, Text.compare, orderId, { r with stage = #notNeeded; attempts = 0; updated_at = now() });
+				log(#order, orderId # ": its promotion code can still be redeemed; nothing to replace");
+				return;
+			};
+			let ?coupon = Stripe.promotionCodeCoupon(json) else return leaveReplacement(orderId, "the code names no coupon");
+			let restrictions = Stripe.promotionCodeRestrictions(json);
+			// A code past its own expiry could not have been used again: its
+			// replacement would not be either.
+			switch (restrictions.expires_at) {
+				case (?at) if (at <= nowSeconds()) {
+					Map.add(codeReplacements, Text.compare, orderId, { r with stage = #notNeeded; attempts = 0; updated_at = now() });
+					log(#order, orderId # ": its promotion code has expired since; nothing to replace");
+					return;
+				};
+				case _ {};
+			};
+			let made = switch (await* sendRounds(config, Stripe.createReplacementCode(order, processor, r.customer, coupon, r.replaced, restrictions))) {
+				case (#ok made) made;
+				case (#err f) return failedReplacement(orderId, f);
+			};
+			let ?id = Json.text(made, ["id"]) else return leaveReplacement(orderId, "a code without an id");
+			let ?text = Json.text(made, ["code"]) else return leaveReplacement(orderId, "a code without its text");
+			Map.add(codeReplacements, Text.compare, orderId, { r with stage = #issued({ promotion_code_id = id; promotion_code = text }); attempts = 0; updated_at = now() });
+			// Priced at once: the page asks Stripe nothing more about it, and
+			// `quote` reads it off the catalogue.
+			let found = Stripe.promotionCodeOfObject(made);
+			Map.add(promotionCache, Text.compare, text, (now(), found));
+			if (catalogueReadAt != null) catalogued(text, found);
+			log(#order, orderId # ": its used promotion code is replaced by " # id # " for the payer");
+		} finally release(key);
+	};
+
+	func failedReplacement(orderId : Types.OrderId, f : Stripe.Failure) {
+		let ?r = Map.get(codeReplacements, Text.compare, orderId) else return;
+		let attempts = r.attempts + 1;
+		if (not Stripe.isTransient(f) or attempts >= REPLACEMENT_ATTEMPTS) return leaveReplacement(orderId, Stripe.failureText(f));
+		Map.add(codeReplacements, Text.compare, orderId, { r with attempts; updated_at = now() });
+	};
+
+	/// A replacement that will not be issued: left, with why, for a person to
+	/// issue by hand.
+	func leaveReplacement(orderId : Types.OrderId, reason : Text) {
+		let ?r = Map.get(codeReplacements, Text.compare, orderId) else return;
+		Map.add(codeReplacements, Text.compare, orderId, { r with stage = #failed(reason); updated_at = now() });
+		log(#needs_review, orderId # ": its used promotion code was not replaced: " # reason);
 	};
 
 	// --- refunds and disputes --------------------------------------------------------------
@@ -4186,6 +5123,15 @@ shared actor class PaymentProcessor(initArgs : ?Types.InitArgs) = self {
 					};
 				} finally release(order_id);
 			};
+			// Attempt 0 was the capture tried as the authorization was read.
+			case (#capture { order_id }) {
+				if (not claim(order_id)) return #retry("order busy");
+				try { await* captureClaimed(order_id, job.attempts + 1) } finally release(order_id);
+			};
+			case (#releaseAuthorization { order_id }) {
+				if (not claim(order_id)) return #retry("order busy");
+				try { await* releaseClaimed(order_id, job.attempts) } finally release(order_id);
+			};
 		};
 	};
 
@@ -4220,16 +5166,50 @@ shared actor class PaymentProcessor(initArgs : ?Types.InitArgs) = self {
 		ran;
 	};
 
-	/// A job that will never succeed leaves its order for a person.
+	/// A job that will never succeed leaves its order for a person. An
+	/// authorization its capture could not secure in the job's retries is
+	/// released instead, not left on the payer's card until Stripe lets it
+	/// lapse. The release is durable (`Jobs.isDurable`): never given up.
 	func giveUp(kind : Jobs.Kind, reason : Text) {
 		let ?id = Jobs.orderOf(kind) else return;
 		let ?order = orderService.get(id) else return;
+		switch (kind, order.state) {
+			// The capture may have landed with every answer lost: the order
+			// stays authorized (its funding pending) while its card is released,
+			// and ends refused only once Stripe confirms the release
+			// (`releaseClaimed`); taken after all, it is a payment like any.
+			case (#capture _, #authorized) {
+				// Its engine bought already, or maybe: the card is not released
+				// under it.
+				if (Map.containsKey(buysInDoubt, Text.compare, id) and boughtBlock(id) == null) {
+					let why = "its purchase was asked and never answered, so its engine may be built: " # reason;
+					log(#needs_review, id # " needs review: " # why);
+					flagForReview(order, why);
+					return;
+				};
+				if (boughtBlock(id) != null) {
+					ignore refuseOrReview(order, null, "its payment was not taken after its retries (" # reason # ")");
+					return;
+				};
+				// A free page authorized no card: there is nothing to release
+				// and no payment that may have landed, so it ends refused now.
+				if (order.total_cents == 0) {
+					ignore refuseAuthorized(order, ?Api.NOT_ACCEPTING, "not bought after its retries (" # reason # ")");
+					return;
+				};
+				log(#funding_deferred, id # ": payment not taken after its retries (" # reason # "); releasing the card");
+				releaseAuthorization(order, null);
+				return;
+			};
+			case _ {};
+		};
 		flagForReview(order, reason);
 	};
 
 	func runWorkerTimer() : async () {
 		ignore await* runJobs();
 		await* recordsPass();
+		await* replacementsPass();
 	};
 
 	/// Void a declined charge's invoice, or a top-up's open one nothing wants
@@ -4385,6 +5365,16 @@ shared actor class PaymentProcessor(initArgs : ?Types.InitArgs) = self {
 					if (await* confirmOne(order.id, at)) read += 1;
 				} finally release(order.id);
 			};
+			// An authorized order whose capture was cut short (a trap, an
+			// upgrade) before its job was queued gets one; one being captured
+			// now holds its claim. Not one whose card is being released after
+			// its capture gave up, nor one left for a person (`releasing`).
+			for (order in orderService.authorizedOrders().vals()) {
+				if (not Map.containsKey(claims, Text.compare, order.id) and not releasing(order) and not jobQueue.queuedFor(order.id, func k = switch (k) { case (#capture _) true; case _ false })) {
+					log(#funding_deferred, order.id # ": authorized with no capture under way; retrying in a job");
+					ignore jobQueue.add(#capture({ order_id = order.id }), now(), 0);
+				};
+			};
 			// Forget the reads of orders no longer open.
 			for (id in Map.keys(Map.clone(lastChecked))) {
 				switch (orderService.get(id)) {
@@ -4425,6 +5415,17 @@ shared actor class PaymentProcessor(initArgs : ?Types.InitArgs) = self {
 				false;
 			};
 			case (#page _, ?session, _) {
+				// A purchase's page outlives its reservation when that is
+				// cancelled or lapses, and nothing could deliver it then: it is
+				// ended, not left holding its cycles until Stripe expires it.
+				if (order.kind == #purchase and (await* reservationEnded(order))) {
+					log(#order, orderId # ": its reservation ended; closing its page");
+					switch (await* closeClaimed(orderId, #cancelled)) {
+						case (#ok) {};
+						case (#err e) log(#stripe_failed, orderId # ": page not closed: " # debug_show (e));
+					};
+					return true;
+				};
 				switch (await* Stripe.send(config, Stripe.retrieveSession(session))) {
 					case (#ok json) await* applySessionClaimed(orderId, json, false);
 					case (#err f) log(#stripe_failed, orderId # ": session not read: " # Stripe.failureText(f));

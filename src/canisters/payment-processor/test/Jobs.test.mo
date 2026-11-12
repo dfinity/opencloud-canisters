@@ -31,8 +31,15 @@ assert Jobs.orderOf(#voidInvoice({ order_id = "order-2" })) == ?"order-2";
 assert Jobs.orderOf(#fundOrder({ order_id = "order-3" })) == ?"order-3";
 assert Jobs.orderOf(#refund({ order_id = "order-4" })) == ?"order-4";
 assert Jobs.orderOf(#setDefaultIfNone({ order_id = "order-5" })) == ?"order-5";
+assert Jobs.orderOf(#capture({ order_id = "order-6" })) == ?"order-6";
+assert Jobs.orderOf(#releaseAuthorization({ order_id = "order-7" })) == ?"order-7";
 assert Jobs.orderOf(confirm) == null and Jobs.orderOf(transfer) == null;
 assert Jobs.describe(collect) == "charge for order-1";
+assert Jobs.describe(#capture({ order_id = "order-6" })) == "capture order-6";
+// A capture is given up as any job is: its last retry releases the card
+// rather than leave it for a person (`giveUp`). The release is never given
+// up: it is all that ends that order.
+assert not Jobs.isDurable(#capture({ order_id = "order-6" })) and Jobs.isDurable(#releaseAuthorization({ order_id = "order-7" }));
 
 // Backoff grows and then holds. A delivery's confirmation starts seconds
 // apart — a buyer waits at the spinner on it, and a round of Stripe reads

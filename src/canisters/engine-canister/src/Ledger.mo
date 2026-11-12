@@ -2,6 +2,8 @@ import Nat "mo:core/Nat";
 import Nat64 "mo:core/Nat64";
 import Principal "mo:core/Principal";
 
+import Types "./Types";
+
 module {
 
 	public let DEFAULT_FEE : Nat = 100_000_000;
@@ -32,6 +34,26 @@ module {
 	};
 
 	public type TransferResult = { #Ok : Nat; #Err : TransferError };
+
+	/// ICRC-2's `icrc2_transfer_from`: `amount` from `from` to `to`, spent
+	/// out of the allowance `from` gave this canister's `spender_subaccount`.
+	public type TransferFromArgs = {
+		spender_subaccount : ?Blob;
+		from : Account;
+		to : Account;
+		amount : Nat;
+		fee : ?Nat;
+		memo : ?Blob;
+		created_at_time : ?Nat64;
+	};
+
+	public type TransferFromResult = { #Ok : Nat; #Err : Types.TransferFromError };
+
+	/// ICRC-2's `icrc2_allowance`: what `spender` may still take out of
+	/// `account`, and until when.
+	public type AllowanceArgs = { account : Account; spender : Account };
+
+	public type Allowance = { allowance : Nat; expires_at : ?Nat64 };
 
 	public type WithdrawArgs = {
 		amount : Nat;
@@ -115,6 +137,8 @@ module {
 	public type Ledger = actor {
 		icrc1_balance_of : Account -> async Nat;
 		icrc1_transfer : TransferArgs -> async TransferResult;
+		icrc2_transfer_from : TransferFromArgs -> async TransferFromResult;
+		icrc2_allowance : AllowanceArgs -> async Allowance;
 		withdraw : WithdrawArgs -> async WithdrawResult;
 		create_canister : CreateCanisterArgs -> async CreateCanisterResult;
 	};

@@ -25,6 +25,7 @@ import CustomerDiscounts "../src/migrations/20261023_000000_CustomerDiscounts";
 import RateFromEngineCanister "../src/migrations/20261026_000000_RateFromEngineCanister";
 import AuthorizePayments "../src/migrations/20261109_000000_AuthorizePayments";
 import NoAuthorizePayments "../src/migrations/20261110_000000_NoAuthorizePayments";
+import AuthorizePaymentsAgain "../src/migrations/20261110_000100_AuthorizePaymentsAgain";
 
 let billing : { owner : Principal; subaccount : ?Blob } = {
 	owner = Principal.fromText("q6cfj-fyaaa-aaaar-qb77q-cai");
@@ -404,6 +405,29 @@ do {
 	};
 	assert Map.size(narrowed.jobs) == 1;
 	assert Map.get(narrowed.jobs, Nat.compare, 3) == Map.get(oldJobs, Nat.compare, 3);
+
+	// --- the step that brings authorizing first back ------------------------------
+
+	// Off again, every order and job carried at the widened types, and no
+	// code replaced yet.
+	let again = AuthorizePaymentsAgain.migration({
+		var settings = narrowed.settings;
+		var orders = narrowed.orders;
+		var jobs = narrowed.jobs;
+	});
+	assert not again.settings.authorize_payments;
+	assert again.settings.name == s.name and again.settings.fee_bps == s.fee_bps and again.settings.emails == s.emails;
+	assert Map.size(again.orders) == 2 and Map.size(again.jobs) == 1;
+	assert Map.get(again.orders, Text.compare, "order-1") == ?{ paidOrder with state = #paid };
+	assert Map.get(again.orders, Text.compare, "order-2") == ?{
+		paidOrder with id = "order-2";
+		state = #cancelled;
+	};
+	switch (Map.get(again.jobs, Nat.compare, 3)) {
+		case (?job) assert job.kind == #fundOrder({ order_id = "order-1" }) and job.attempts == 2;
+		case null assert false;
+	};
+	assert Map.size(again.codeReplacements) == 0;
 };
 
 Debug.print("PAYMENT PROCESSOR MIGRATIONS OK");

@@ -4,18 +4,25 @@
 /// `getFundingPosition` — with positions a test sets (their reading stamped
 /// when set), engines it knows but does not bill yet (a reservation, with the
 /// end its quote stands until), engines being deleted, and who manages
-/// each; `rate`, the cycles/USD rate a test sets (none until it does); and `tickSubscription`, which only
-/// records who it was asked for (or refuses, as a test sets). The subaccount derivation is the real module's, so the
-/// suite checks the processor against the engine canister's own arithmetic.
+/// each; `rate`, the cycles/USD rate a test sets (none until it does); `tickSubscription`, which only
+/// records who it was asked for (or refuses, as a test sets); and
+/// `buyEngine`, which takes a reservation's cycles from the caller through
+/// the real cycles ledger (`icrc2_transfer_from`, out of the caller's
+/// allowance) into its billing account and answers it bought, or answers as
+/// a test sets, recording each ask. The subaccount derivation is the real
+/// module's, so the suite checks the processor against the engine canister's
+/// own arithmetic.
 /// Compiled at test time by `common::motoko::compile_actor`; not part of any
 /// build.
 
 import Array "mo:core/Array";
 import Int "mo:core/Int";
+import Int64 "mo:core/Int64";
 import Principal "mo:core/Principal";
 import Runtime "mo:core/Runtime";
 import Time "mo:core/Time";
 
+import Ledger "../../../engine-canister/src/Ledger";
 import Subaccounts "../../../engine-canister/src/Subaccounts";
 import Types "../../../engine-canister/src/Types";
 
@@ -189,6 +196,104 @@ persistent actor self {
 		ticks;
 	};
 
+	/// How a test has the next purchases answered: bought (the default:
+	/// the cycles taken from the caller as the real canister takes them), the
+	/// reservation's nodes taken by another before anything moved, a
+	/// refusal, a trap, or bought with its reply lost — the cycles taken and
+	/// the purchase recorded, then the call failed, once, as a bounded-wait
+	/// call whose answer never came.
+	public type BuyAnswer = {
+		#bought;
+		#taken : [Principal];
+		#refused : Types.EngineError;
+		#trap;
+		#lostReply;
+	};
+
+	/// The cycles ledger `buyEngine` takes the cycles through.
+	var ledger : ?Principal = null;
+	/// Every `buyEngine` asked, by the subscription it was for (0 when the
+	/// engine is no reservation the stub knows), whatever it answered.
+	var buys : [Types.SubscriptionId] = [];
+	/// Each reservation bought, and the block its cycles landed at:
+	/// `getEngineFunding` answers it `#ReadyToCreate`, and asked again it is
+	/// answered bought, as the real canister answers a repeat.
+	var bought : [(Types.SubscriptionId, Nat)] = [];
+	var buyAnswer : BuyAnswer = #bought;
+
+	public func setLedger(id : Principal) : async () {
+		ledger := ?id;
+	};
+
+	public func answerBuys(answer : BuyAnswer) : async () {
+		buyAnswer := answer;
+	};
+
+	func reservationOf(engineId : Types.EngineId) : ?Types.SubscriptionId {
+		for ((e, id) in reservedEngines.vals()) if (e == engineId) return ?id;
+		null;
+	};
+
+	func boughtBlock(id : Types.SubscriptionId) : ?Nat {
+		for ((s, b) in bought.vals()) if (s == id) return ?b;
+		null;
+	};
+
+	/// A reservation bought with the caller's cycles, as the real canister
+	/// buys one: refused when it is no reservation or its quote has ended,
+	/// the cycles taken into its billing account, and answered bought.
+	public shared ({ caller }) func buyEngine(args : Types.BuyEngineArgs) : async Types.BuyEngineResult {
+		let id = switch (reservationOf(args.engine_id)) {
+			case (?i) i;
+			case null 0;
+		};
+		buys := Array.concat(buys, [id]);
+		switch (boughtBlock(id)) {
+			case (?block) return #bought({ subscription_id = id; block });
+			case null ();
+		};
+		let loseReply = buyAnswer == #lostReply;
+		switch (buyAnswer) {
+			case (#trap) Runtime.trap("buyEngine fails");
+			case (#taken nodes) return #nodes_taken({ nodes; returned = null });
+			case (#refused e) return #err(e);
+			case (#bought) {};
+			// Once: the purchase after it is answered from its record.
+			case (#lostReply) buyAnswer := #bought;
+		};
+		if (id == 0 or Array.find<Types.SubscriptionId>(reserved, func r = r == id) == null) return #err(#BadRequest("the engine is not a reservation waiting for its payment"));
+		switch (endOf(args.engine_id)) {
+			case (?end) if (Time.now() > Int64.toInt(end)) return #err(#BadRequest("quote_expired: the reservation's quote has ended; reserve the engine again"));
+			case null return #err(#BadRequest("quote_expired: the reservation's quote has ended; reserve the engine again"));
+		};
+		let ?l = ledger else return #err(#Internal("no cycles ledger set"));
+		let answer = await Ledger.at(l).icrc2_transfer_from({
+			spender_subaccount = args.spender_subaccount;
+			from = { owner = caller; subaccount = args.from_subaccount };
+			to = { owner = Principal.fromActor(self); subaccount = ?Subaccounts.billing(id) };
+			amount = args.amount;
+			fee = args.fee;
+			memo = args.memo;
+			created_at_time = args.created_at_time;
+		});
+		let block = switch (answer) {
+			case (#Ok b) b;
+			case (#Err(#Duplicate { duplicate_of })) duplicate_of;
+			case (#Err e) return #transfer_failed(e);
+		};
+		bought := Array.concat(bought, [(id, block)]);
+		if (loseReply) {
+			// Kept past this await; the trap after it only fails the call.
+			await async ();
+			Runtime.trap("the reply was lost");
+		};
+		#bought({ subscription_id = id; block });
+	};
+
+	public query func asked() : async [Types.SubscriptionId] {
+		buys;
+	};
+
 	/// Replace the rate `rate` answers; null answers none.
 	public func setRate(args : ?SetRateArgs) : async () {
 		rateSet := args;
@@ -256,10 +361,10 @@ persistent actor self {
 			if (e == engineId) return #ok({
 				subscription_id = id;
 				billing_account = billingAccount(id);
-				state = if (teardown) #Deleting({ cause = #Canceled }) else #Pending;
+				state = if (teardown) #Deleting({ cause = #Canceled }) else if (boughtBlock(id) != null) #ReadyToCreate else #Pending;
 				position = null;
 				role = roleOf(id, args.principal);
-				reservation_expires_at = if (teardown) null else endOf(engineId);
+				reservation_expires_at = if (teardown or boughtBlock(id) != null) null else endOf(engineId);
 			});
 		};
 		#err(#NotFound);

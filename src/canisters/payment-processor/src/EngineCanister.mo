@@ -4,11 +4,13 @@
 /// which the top-up pass walks; and an engine's subscription, billing account,
 /// state and a principal's role on it (`getEngineFunding`, slim payments §5),
 /// which is where a direct funding's cycles go and who may act for a running
-/// engine; and the cycles/USD rate every processor sells at (`rate`). One
-/// update: `tickSubscription`, asked once a delivery lands, so
-/// the engine starts or shows the deposit at once. Only the fields read are
-/// declared; candid
-/// skips the rest of a record, so this stays decodable as the canister grows.
+/// engine; and the cycles/USD rate every processor sells at (`rate`). Two
+/// updates: `tickSubscription`, asked once a delivery lands, so the engine
+/// starts or shows the deposit at once; and `buyEngine`, which takes an
+/// authorized purchase's cycles from the processor's account and starts the
+/// engine before the card is charged. Only the fields read are
+/// declared; candid skips the rest of a record, so this stays decodable as
+/// the canister grows.
 /// Errors and states are declared `opt`, so a tag added on the engine
 /// canister decodes as `null` rather than failing the call.
 
@@ -127,6 +129,54 @@ module {
 		source : ?RateSource;
 	};
 
+	/// The engine canister's refusals, as its `EngineError` declares them; a
+	/// tag added later decodes as `null`.
+	public type EngineError = {
+		#NotFound;
+		#Unauthorized;
+		#NotVetted;
+		#AlreadyExists;
+		#SlugConflict : Text;
+		#BadRequest : Text;
+		#ControllerError : Text;
+		#InvalidTransition : Text;
+		#Internal : Text;
+	};
+
+	/// The cycles ledger's refusal of the transfer `buyEngine` asked for.
+	public type TransferFromError = {
+		#BadFee : { expected_fee : Nat };
+		#BadBurn : { min_burn_amount : Nat };
+		#InsufficientFunds : { balance : Nat };
+		#InsufficientAllowance : { allowance : Nat };
+		#TooOld;
+		#CreatedInFuture : { ledger_time : Nat64 };
+		#Duplicate : { duplicate_of : Nat };
+		#TemporarilyUnavailable;
+		#GenericError : { error_code : Nat; message : Text };
+	};
+
+	public type BuyEngineArgs = {
+		engine_id : Types.EngineId;
+		amount : Nat;
+		from_subaccount : ?Blob;
+		spender_subaccount : ?Blob;
+		fee : ?Nat;
+		memo : ?Blob;
+		created_at_time : ?Nat64;
+	};
+
+	/// What `buyEngine` answers: bought, the cycles landed at `block`; the
+	/// reservation's nodes someone else's, nothing kept (`returned`, the
+	/// block that sent the cycles back, when they had been taken); the
+	/// ledger's refusal of the transfer; or a refusal.
+	public type BuyEngineResult = {
+		#bought : { subscription_id : Types.SubscriptionId; block : Nat };
+		#nodes_taken : { nodes : [Principal]; returned : ?Nat };
+		#transfer_failed : ?TransferFromError;
+		#err : ?EngineError;
+	};
+
 	public type Engine = actor {
 		getFundingPosition : shared query Types.SubscriptionId -> async PositionResult;
 		getEngineFunding : shared query FundingArgs -> async FundingResult;
@@ -134,6 +184,55 @@ module {
 		/// The rate in force; `null` until the engine canister's first.
 		rate : shared query () -> async ?Rate;
 		tickSubscription : shared Types.SubscriptionId -> async TickResult;
+		/// Take a reserved engine's cycles out of the caller's allowance and
+		/// start it, only if its nodes are free.
+		buyEngine : shared BuyEngineArgs -> async BuyEngineResult;
+	};
+
+	/// How a `buyEngine` answer reads for the payment it was asked for.
+	public type Buy = {
+		/// The cycles landed at this block; the engine is built from them.
+		#bought : Nat;
+		/// Someone else holds these of the reservation's nodes: nothing kept.
+		#taken : [Principal];
+		/// No reservation to buy any more (lapsed, cancelled, gone), or one
+		/// this payment can never buy: the card is released.
+		#ended : Text;
+		/// The processor's account cannot pay the cycles.
+		#short : Text;
+		/// Not answered, or refused for now: asked again later.
+		#unavailable : Text;
+	};
+
+	/// Whether an answer settles what became of the purchase: bought, beaten
+	/// to its nodes, its transfer refused, or a refusal that holds whatever
+	/// was asked before. Not a write in flight (a call asked before may still
+	/// be buying it), an internal error (its cycles may be on their way back),
+	/// nor a refusal this processor cannot read.
+	public func decided(result : BuyEngineResult) : Bool {
+		switch (result) {
+			case (#bought _ or #nodes_taken _ or #transfer_failed _) true;
+			case (#err(?#BadRequest message)) not Text.startsWith(message, #text "another write is in flight");
+			case (#err(?(#NotFound or #InvalidTransition _ or #Unauthorized))) true;
+			case (#err _) false;
+		};
+	};
+
+	public func buyOf(result : BuyEngineResult) : Buy {
+		switch (result) {
+			case (#bought { block }) #bought(block);
+			case (#nodes_taken { nodes }) #taken(nodes);
+			case (#transfer_failed(?#InsufficientFunds { balance })) #short("the account holds " # debug_show (balance) # " cycles");
+			// Past the ledger's deduplication window with nothing moved (a buy
+			// that landed is answered from the engine canister's record).
+			case (#transfer_failed(?#TooOld)) #ended("the purchase's transfer is past the ledger's deduplication window");
+			case (#transfer_failed e) #unavailable("the cycles ledger refused the transfer: " # debug_show (e));
+			case (#err(?#BadRequest message)) {
+				if (Text.startsWith(message, #text "another write is in flight")) #unavailable(message) else #ended(message);
+			};
+			case (#err(?(#NotFound or #InvalidTransition _))) #ended(debug_show (result));
+			case (#err e) #unavailable("the engine canister refused the purchase: " # debug_show (e));
+		};
 	};
 
 	/// How long the processor waits on a tick: a bounded-wait call, so an

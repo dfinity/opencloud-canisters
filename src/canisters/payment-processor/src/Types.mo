@@ -74,6 +74,11 @@ module {
 		/// Whether Stripe emails this account's payers (receipts, failed
 		/// payments): what `info.features.emails` says.
 		emails : ?Bool;
+		/// Whether a page only authorizes the card, taken once the purchase's
+		/// nodes are held and the account can send the cycles; an open page
+		/// then holds nothing of the float. Off, a page takes the payment at
+		/// once and holds its cycles from the float while it is open.
+		authorize_payments : ?Bool;
 	};
 
 	public type Settings = {
@@ -90,6 +95,7 @@ module {
 		checkout_expiry_seconds : Nat;
 		webhook_tolerance_seconds : Nat;
 		emails : Bool;
+		authorize_payments : Bool;
 	};
 
 	/// Install and upgrade argument. Roles replace their lists, settings keep
@@ -202,6 +208,10 @@ module {
 	public type OrderState = {
 		#open;
 		#requiresAction;
+		/// A page whose card is authorized and not taken yet: the processor
+		/// holds the purchase's nodes and checks its account, then takes the
+		/// payment (`#paid`) or releases it (`#cancelled`).
+		#authorized;
 		#declined;
 		#paid;
 		#funded;

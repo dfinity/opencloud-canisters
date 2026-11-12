@@ -152,8 +152,8 @@ let cardA = "{" #
 "\"payment_status\":\"paid\",\"amount_subtotal\":12345,\"amount_total\":12345,\"currency\":\"usd\"," #
 "\"customer\":\"cus_1\",\"customer_details\":{\"email\":\"buyer@example.com\"}," #
 "\"total_details\":{\"amount_discount\":0},\"discounts\":[],\"invoice\":\"in_2\"," #
-"\"payment_intent\":{\"id\":\"pi_1\",\"object\":\"payment_intent\",\"status\":\"processing\"," #
-"\"amount_received\":0,\"client_secret\":\"pi_1_secret_one\",\"last_payment_error\":null," #
+"\"payment_intent\":{\"id\":\"pi_1\",\"object\":\"payment_intent\",\"status\":\"succeeded\"," #
+"\"amount_received\":12345,\"client_secret\":\"pi_1_secret_one\",\"last_payment_error\":null," #
 "\"payment_method\":{\"id\":\"pm_1\",\"object\":\"payment_method\",\"customer\":\"cus_1\"," #
 "\"created\":1760000000,\"card\":{\"brand\":\"visa\",\"last4\":\"4242\",\"checks\":{\"cvc_check\":null}}}," #
 "\"latest_charge\":{\"id\":\"ch_1\",\"object\":\"charge\",\"balance_transaction\":null," #
@@ -162,8 +162,8 @@ let cardA = "{" #
 "\"country\":\"CH\",\"three_d_secure\":null}}}}," #
 "\"metadata\":{\"order_id\":\"order-2\",\"processor\":\"dfinity\"}}";
 
-// A moment on: the intent has settled, the charge has its balance transaction,
-// the risk score was scored, and the payment method came back as a bare id.
+// A moment on: the charge has its balance transaction, the risk score was
+// scored, and the payment method came back as a bare id.
 let cardB = "{" #
 "\"id\":\"cs_live_b2\",\"object\":\"checkout.session\",\"mode\":\"payment\",\"status\":\"complete\"," #
 "\"payment_status\":\"paid\",\"amount_subtotal\":12345,\"amount_total\":12345,\"currency\":\"usd\"," #
@@ -190,8 +190,9 @@ do {
 	assert Json.text(s, ["payment_intent", "latest_charge", "receipt_url"]) == ?"https://pay.stripe.com/receipts/r1";
 	let card = Stripe.sessionCard(s);
 	assert card.brand == ?"visa" and card.last4 == ?"4242" and card.country == ?"CH";
-	// The intent's own status is not read of a session, and moves under a read.
-	assert Json.get(s, ["payment_intent", "status"]) == null;
+	// The intent's own status is read: `requires_capture` is a card only
+	// authorized, which the session's own fields do not tell from one paid.
+	assert Json.text(s, ["payment_intent", "status"]) == ?"succeeded";
 	assert Json.get(s, ["payment_intent", "latest_charge", "balance_transaction"]) == null;
 	assert Json.get(s, ["payment_intent", "latest_charge", "outcome"]) == null;
 };
