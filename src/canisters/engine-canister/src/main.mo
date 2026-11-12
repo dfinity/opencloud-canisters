@@ -69,8 +69,8 @@ import Xrc "./Xrc";
 //   * the actor body may still perform plain (non-async) state
 //     assignment, which is how install args seed platform admins /
 //     the engine controller below.
-// See `README.md` (Persistence & migration) and the `migrating-motoko-
-// enhanced` skill.
+// See `README.md` (Persistence & migration) and the `migrating-motoko-actors`
+// skill.
 shared ({ caller = installer }) actor class EngineCanister(
 	initArgs : {
 		platform_admins : [Principal];

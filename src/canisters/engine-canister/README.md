@@ -1876,7 +1876,7 @@ Then refresh the stable-type baseline once it lands:
 Migration field semantics (input record = old fields read, output
 record = new fields produced): a field in **both** is transformed; in
 **output only** is added; in **input only** is dropped; in **neither**
-is carried through unchanged. See the `migrating-motoko-enhanced`
+is carried through unchanged. See the `migrating-motoko-actors`
 skill.
 
 ## Development
