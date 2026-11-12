@@ -144,7 +144,7 @@ module {
 
 	// --- (de)serialization of variants <-> frozen text ---------------------
 
-	func statusToText(s : Types.ProposalStatus) : Text {
+	public func statusToText(s : Types.ProposalStatus) : Text {
 		switch (s) {
 			case (#open) "open";
 			case (#adopted) "adopted";
@@ -167,7 +167,7 @@ module {
 		#failed else if (t == "executed") #executed else if (t == "failed") #failed else if (t == "rejected") #rejected else if (t == "expired") #expired else if (t == "cancelled") #cancelled else #cancelled;
 	};
 
-	func ballotToText(b : Types.Ballot) : Text {
+	public func ballotToText(b : Types.Ballot) : Text {
 		switch (b) {
 			case (#approve) "approve";
 			case (#reject) "reject";

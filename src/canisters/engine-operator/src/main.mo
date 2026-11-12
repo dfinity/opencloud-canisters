@@ -43,6 +43,7 @@ import Inference "./Inference";
 import Management "./Management";
 import MemberReports "./MemberReports";
 import Nodes "./Nodes";
+import Oql "./Oql";
 import Protected "./Protected";
 import Proxy "./Proxy";
 import Registry "./Registry";
@@ -2655,6 +2656,39 @@ shared actor class EngineOperator(
 		} catch (e) {
 			nodesApi.recordError(subnetNodes, Error.message(e));
 		};
+	};
+
+	// --- OQL ------------------------------------------------------------
+	//
+	// The data surface for agents (service-discoverability): `schema` and
+	// `execute` over the operator's own reads, behind the same gates (see
+	// `Oql.mo`).
+
+	transient let oqlRegistry : Oql.Registry = Oql.registry({
+		members = func() = acl.members(members);
+		canisters = func() = Array.map<Principal, Types.CanisterRecord>(CanisterRegistry.ids(canisterRegistry), canisterRecord);
+		protectedCanisters = func() = protectedApi.list(protectedCanisters);
+		customDomains = func() = domainsApi.list(domains);
+		baseDomains = func() = domainsApi.list(baseDomains);
+		nodes = nodesView;
+		// The view's caller only fills `my_ballot`, which no entity has.
+		proposals = func() = viewsOf(governance.listAll(govState), selfId);
+		inferenceProviders = func() = Inference.list(inferenceProviders, func(id) = providerInferenceKey(id) != null);
+	});
+
+	func oqlAccess(caller : Principal) : Oql.Access = Oql.access(acl.isMember(members, caller));
+
+	/// The OQL catalogue: the entities the caller may read, with their fields
+	/// and edges, as JSON. A non-member sees only the public entities.
+	public shared query ({ caller }) func schema() : async Text {
+		Oql.schema(oqlRegistry, oqlAccess(caller));
+	};
+
+	/// Run one OQL query, a JSON object as text, and return its rows. Rejects
+	/// a query that does not parse, names an unknown entity or field, or starts
+	/// at an entity the caller may not read.
+	public shared query ({ caller }) func execute(q : Text) : async Oql.Result {
+		Oql.execute(oqlRegistry, q, oqlAccess(caller));
 	};
 
 	// --- http -----------------------------------------------------------

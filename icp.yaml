@@ -13,7 +13,7 @@ canisters:
         candid: ./src/canisters/engine-canister/engine-canister.did
         metadata:
           - name: 'motoko:version'
-            value: '1.11.0'
+            value: '1.14.0'
 
   - name: engine-operator
     recipe:
@@ -25,7 +25,7 @@ canisters:
         candid: ./src/canisters/engine-operator/engine-operator.did
         metadata:
           - name: 'motoko:version'
-            value: '1.11.0'
+            value: '1.14.0'
 
   - name: payment-processor
     recipe:
@@ -37,4 +37,4 @@ canisters:
         candid: ./src/canisters/payment-processor/payment_processor.did
         metadata:
           - name: 'motoko:version'
-            value: '1.11.0'
+            value: '1.14.0'

@@ -845,6 +845,26 @@ type GetGovernanceSettingsResponse = variant {
 
 type SetActionPolicyArgs = record { kind : opt text; policy : opt Policy };
 
+// --- OQL (Object Query Layer) ---
+// The data surface for agents, from the `caffeineai-oql` package (see
+// src/Oql.mo): `schema` returns the JSON catalogue of entities, fields and
+// edges, and `execute` runs one JSON query. The shapes are the package's,
+// not this file's wrapper convention, so OQL clients read them as-is.
+type OqlValue = variant {
+	"null";
+	"bool" : bool;
+	"nat" : nat;
+	"int" : int;
+	float : float64;
+	"text" : text;
+};
+
+type OqlCell = record { name : text; value : OqlValue };
+
+// One row is the list of its named cells; read cells by name. Page with
+// `offset` while `hasMore` is true.
+type OqlResult = record { rows : vec vec OqlCell; hasMore : bool };
+
 // --- HTTP interface ---
 // The IC HTTP gateway calls `http_request` (a query) to serve pages. The
 // operator serves the engine's custom-domain list at
@@ -1099,6 +1119,14 @@ service : (opt InitArgs) -> {
 	listProposals : (ListProposalsArgs) -> (ListProposalsResponse) query;
 	getGovernanceSettings : () -> (GetGovernanceSettingsResponse) query;
 	setActionPolicy : (SetActionPolicyArgs) -> (UnitResult);
+
+	// OQL. An entity keeps the gate of the read it projects: custom_domain,
+	// node and inference_provider are public, the rest are for engine members.
+	// schema lists only what the caller may read. execute rejects a query
+	// that does not parse, names an unknown entity or field, or starts at an
+	// entity the caller may not read.
+	schema : () -> (text) query;
+	execute : (text) -> (OqlResult) query;
 
 	// HTTP gateway entry point — serves /.well-known/ic-domains (certified)
 	// and sends / on to the engine's console page.

@@ -4,11 +4,12 @@ sha2 = "0.2.5"
 http-types = "1.0.1"
 ic-certification = "1.1.0"
 base64 = "1.0.1"
+caffeineai-oql = "0.8.1"
 
 # `icp.yaml`'s Motoko recipe runs `$(mops toolchain bin moc)`, so this pin is the
 # compiler every build uses.
 [toolchain]
-moc = "1.11.0"
+moc = "1.14.0"
 
 # For `mops check`; the release wasm comes from `icp build` (see `icp.yaml`).
 [canisters.engine-canister]

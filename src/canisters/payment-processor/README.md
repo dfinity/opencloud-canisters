@@ -561,7 +561,7 @@ processors), or name the processor.
 - `test/*.test.mo`: the pure rules, run by `payment_processor_tests::payment_processor_rules_*`
   through `moc -r`. On a seat worktree whose tool container finds no `moc`
   they skip silently; run them on the host with the pinned compiler:
-  `~/.cache/mops/moc/1.11.0/moc -r $(mops sources) src/canisters/payment-processor/test/<X>.test.mo`.
+  `~/.cache/mops/moc/1.14.0/moc -r $(mops sources) src/canisters/payment-processor/test/<X>.test.mo`.
 - `src/backend/tests/integration/payment_processor_tests.rs` (harness
   `common/payment_processor.rs`): PocketIC without auto progress, the real
   cycles ledger, an engine-canister stand-in compiled from
@@ -625,7 +625,7 @@ cp .icp/cache/artifacts/payment-processor /tmp/live.wasm         # then restore 
 ./local-env/manage.sh tool icp build payment-processor           # your build
 python3 scripts/deploy/wasm-metadata.py /tmp/live.wasm 'icp:private motoko:stable-types' >/tmp/live.most
 python3 scripts/deploy/wasm-metadata.py .icp/cache/artifacts/payment-processor 'icp:private motoko:stable-types' >/tmp/new.most
-~/.cache/mops/moc/1.11.0/moc --stable-compatible /tmp/live.most /tmp/new.most
+~/.cache/mops/moc/1.14.0/moc --stable-compatible /tmp/live.most /tmp/new.most
 ```
 
 `diff /tmp/live.most /tmp/new.most` is the review: every stable variable whose

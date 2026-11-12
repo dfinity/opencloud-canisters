@@ -59,6 +59,8 @@ The operator has grown past the original skeleton. Today it hosts:
     canister, the domains it is served from, written into the canister as
     `/.well-known/ic-domains` and `/.well-known/ii-alternative-origins`. See
     "Canister registry and domain files" below.
+15. **OQL** (`Oql.mo`) — `schema` and `execute`, the queries an agent on
+    ICP MCP reads the engine's data through. See "OQL" below.
 
 Everything else is future work: add methods to `main.mo` and mirror
 them in `engine-operator.did` as needs appear.
@@ -485,6 +487,47 @@ through `handle_ic00_request`), so the operator forwards them from its own
 the reply is not certified. A composite query can only inspect canisters
 hosted on the operator's own subnet, which is exactly the fleet these
 methods target.
+
+## OQL
+
+`schema` and `execute` are the operator's OQL surface (Object Query Layer,
+the [`caffeineai-oql`](https://mops.one/caffeineai-oql) package). ICP MCP
+finds them in `candid:service` and lets an agent ask one JSON query, with
+filters, joins over edges, aggregates and paging, where it would otherwise
+call several reads and filter the answers itself. The dialect is ICP MCP's:
+`{"start": <entity>, "where", "groupBy", "aggregate", "orderBy", "offset",
+"limit", "select"}`.
+
+Each entity projects a read the operator already has, behind that read's
+gate:
+
+| Entity               | Rows                                                      | Who reads |
+| -------------------- | --------------------------------------------------------- | --------- |
+| `member`             | `listMembers`                                             | members   |
+| `canister`           | `getCanisterRegistry`, plus `listProtectedCanisters`      | members   |
+| `canister_domain`    | each canister's domains in `getCanisterRegistry`          | members   |
+| `base_domain`        | `listBaseDomains`                                         | members   |
+| `proposal`           | `listProposals`, as `getProposal` reports them, no action | members   |
+| `ballot`             | each proposal's ballots                                   | members   |
+| `custom_domain`      | `listDomains`                                             | anyone    |
+| `node`               | `getNodes`                                                | anyone    |
+| `inference_provider` | `listInferenceProviders`                                  | anyone    |
+
+No secret is an entity: no key, no ACME account, no DNS API.
+
+The package's `Expose` mixin authorizes controllers and per-row owners only,
+so `main.mo` declares `schema` and `execute` itself and resolves access with
+`Oql.access`: the member entities keep the package's default level,
+`#controllerOnly`, but membership alone opens them, as it opens `listMembers`.
+A controller that is not a member (the engine canister) reads only the public
+entities, where the package's `Auth.resolve` would let it read them all.
+`schema` hides what the caller may not read; `execute` traps on it, as the
+package does.
+
+The registry is transient: entities are closures over the actor's state, so
+it is rebuilt on every install and upgrade and adds nothing to stable memory.
+Every entity has a `.sample`, so building it reads no state. Rows are computed
+on each query from the same views the read methods return.
 
 ## Subnet nodes
 
