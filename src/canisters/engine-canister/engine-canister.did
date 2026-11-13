@@ -1511,6 +1511,11 @@ service : (InitArgs) -> {
 	// 200 KB on mainnet. Each page is read afresh, so a node can change hands
 	// between two pages. Same gates, and the same null until caught up.
 	listAvailableNodesPage : (ListAvailableNodesPageArgs) -> (AvailableNodesPageResult) query;
+	// The nodes of the types offered to new engines that are already part of
+	// an engine: every live engine's subnet members off the registry copy, in
+	// listAvailableNodes' shape. A reservation's nodes are not listed. null
+	// until the copy has caught up. Open to anyone, as a query only.
+	listTakenNodes : () -> (AvailableNodesResult) query;
 	// How far the registry copy has got: cheap, to poll before reading the
 	// copy again. Open to anyone.
 	registryCopyStatus : () -> (RegistryCopyStatus) query;

@@ -1274,6 +1274,13 @@ it does.
   take in one reply: the ICP MCP connector cut it near 35 KB and could not
   decode the rest. A walk reads the node keys only from `start`, and decodes
   only the nodes it answers and the one after them.
+- **`listTakenNodes()`** answers the other side: the nodes of the offered
+  types that are already part of an engine, i.e. the members of every live
+  engine's subnet off the copy, in `listAvailableNodes`' shape. The console's
+  node picker lists them after the free ones, greyed out. A reservation's
+  nodes are not listed: it has no subnet, and nothing of a reservation never
+  built is public. One read instead of `getEngineNodes` per engine: about
+  125 nodes on mainnet (on 11-12). `null` until the copy has caught up; public.
 - **The backend's view of the registry.** `getRegistrySubnets()` answers
   every subnet `subnet_list` names (members, admins, type, halt, replica
   version, and its ranges off the routing table's shards), every datacenter
@@ -1295,8 +1302,9 @@ it does.
   the console's globe lights only the ones an engine could run in. About
   6 KB of Candid on mainnet (110 datacenters), where `getRegistrySubnets` is
   about 40 KB. `null` until the copy has caught up; public.
-- **Queries only.** `listAvailableNodes(Page)`, `getRegistrySubnets`,
-  `getRegistryNodes`, `listDataCenters` and `getEngineNodes` walk the copy. Run
+- **Queries only.** `listAvailableNodes(Page)`, `listTakenNodes`,
+  `getRegistrySubnets`, `getRegistryNodes`, `listDataCenters` and
+  `getEngineNodes` walk the copy. Run
   as an update (an ingress update call, or a call from another canister) the
   canister pays for the walk, so anyone could spend its cycles: they answer
   `BadRequest` when
@@ -1477,6 +1485,7 @@ Op gates:
 | `setExchangeRateCanister`          | platform admin                                                                                                       |
 | `listAvailableNodes`               | **public** (unauthenticated query); with an engine id, any role on the engine                                        |
 | `listAvailableNodesPage`           | as `listAvailableNodes`                                                                                              |
+| `listTakenNodes`                   | **public** (unauthenticated query only)                                                                              |
 | `registryCopyStatus`               | **public** (unauthenticated query)                                                                                   |
 | `getRegistrySubnets`               | **public** (unauthenticated query only)                                                                              |
 | `getRegistryNodes`                 | **public** (unauthenticated query only)                                                                              |

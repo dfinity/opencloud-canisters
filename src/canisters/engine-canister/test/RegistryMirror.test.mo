@@ -382,6 +382,45 @@ do {
 // A node an engine holds is not free.
 assert freeNodes(func(id) = Principal.equal(id, n2)).size() == 1;
 
+// --- an engine subnet's nodes ---
+
+// The members of the offered types, as a free node is listed: n1, but not n4,
+// a plain type4, nor n2, with no usable address. A subnet the list does not
+// name adds none.
+do {
+	let engineMirror = RegistryMirror.Service({
+		var version = 0;
+		var latest = 0;
+		values = Map.empty();
+	});
+	let engineSubnet = Principal.fromBlob("\04\04");
+	assert engineMirror.apply(
+		0,
+		{
+			latest = 1;
+			reached = ?1;
+			changes = [
+				("subnet_list", #set({ value = subnetList([engineSubnet]); version = 1 })),
+				(Registry.SUBNET_RECORD_KEY_PREFIX # Principal.toText(engineSubnet), #set({ value = subnetRecord([n1, n4, n2]); version = 1 })),
+				(Registry.NODE_OPERATOR_RECORD_KEY_PREFIX # Principal.toText(operator), #set({ value = operatorRecord; version = 1 })),
+				(nodeKey(n1), #set({ value = nodeRecord(8, "2001:db8::a", false); version = 1 })),
+				(nodeKey(n4), #set({ value = nodeRecord(7, "2001:db8::d", false); version = 1 })),
+				(nodeKey(n2), #set({ value = nodeRecord(8, "::", false); version = 1 }))
+			];
+		}
+	) == #ok(false);
+	assert engineMirror.subnetNodes([engineSubnet, subnet]) == [{
+		node_id = n1;
+		node_type = #type4_1;
+		operator;
+		provider;
+		dc = ?"zh1";
+		ip_address = "2001:db8::a";
+		sev_enabled = false;
+	}];
+	assert engineMirror.subnetNodes([]) == [];
+};
+
 // A page at a time, in key order: each page's `next` is where the following
 // one starts, and the pages add up to the whole list.
 do {

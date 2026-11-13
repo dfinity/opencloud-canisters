@@ -231,9 +231,28 @@ module {
 		/// (`getEngineNodes`). `null` for a node the copy lacks, of no priced
 		/// type, with no usable address, or whose operator is missing or names
 		/// no provider.
-		public func node(nodeId : Principal) : ?Types.AvailableNode {
+		public func node(nodeId : Principal) : ?Types.AvailableNode = lookup(nodeId, pricedType);
+
+		/// The members of `subnetIds`' subnets of the offered types, in the
+		/// shape a free node is listed in (`listTakenNodes`). Subnets the copy
+		/// doesn't list or can't read, and members [describe] rejects, add none.
+		public func subnetNodes(subnetIds : [Principal]) : [Types.AvailableNode] {
+			let out = List.empty<Types.AvailableNode>();
+			for (subnetId in subnetIds.vals()) {
+				let ?members = subnet(subnetId) else continue;
+				for (nodeId in members.node_ids.vals()) {
+					switch (lookup(nodeId, offeredType)) {
+						case (?node) List.add(out, node);
+						case null ();
+					};
+				};
+			};
+			List.toArray(out);
+		};
+
+		func lookup(nodeId : Principal, typed : ?Registry.NodeRewardType -> ?Types.NodeType) : ?Types.AvailableNode {
 			let ?value = Map.get(store.values, Text.compare, Registry.NODE_RECORD_KEY_PREFIX # Principal.toText(nodeId)) else return null;
-			describe(nodeId, value.value, pricedType);
+			describe(nodeId, value.value, typed);
 		};
 
 		/// A node record in the shape a node is listed in, when `typed` takes

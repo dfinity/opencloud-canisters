@@ -852,6 +852,22 @@ shared ({ caller = installer }) actor class EngineCanister(
 		};
 	};
 
+	/// The nodes of the types offered to new engines that are already part
+	/// of an engine: the members of every live engine's subnet off the
+	/// registry copy, in `listAvailableNodes`' shape. A reservation's nodes
+	/// are not listed: it has no subnet, and nothing of one never built is
+	/// public ([hiddenFrom]). `null` until the copy has caught up. Open to
+	/// anyone, as a query only (`QUERY_ONLY`).
+	public query func listTakenNodes() : async Types.Result<?Types.AvailableNodes> {
+		if (IC.isReplicated()) return #err(QUERY_ONLY);
+		if (not registryMirror.caughtUp()) return #ok(null);
+		let subnetIds = Array.filterMap<Types.Engine, Principal>(
+			engineService.all(),
+			func(engine) = if (Option.isNull(engine.deleted_at)) engine.subnet_id else null
+		);
+		#ok(?{ nodes = registryMirror.subnetNodes(subnetIds); registry_version = registryMirror.version() });
+	};
+
 	/// How far the registry copy has got: cheap, for a reader that keeps its
 	/// own view of the copy to poll before it reads the copy again. Open to
 	/// anyone.
