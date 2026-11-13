@@ -767,7 +767,7 @@ module {
 	/// `expires_at`, and what the billing account has to hold for them to be
 	/// taken (`required`). Two kinds, told apart by the subscription's state.
 	/// A `#Pending` subscription's quote reserves a whole engine before it is
-	/// funded (`reserveEngine`), and carries the parameters its build needs;
+	/// funded (`quoteEngine`), and carries the parameters its build needs;
 	/// an `#Active` subscription's quote reserves the nodes of a pending
 	/// addition (`reserveNodes`), at the prices the join will lock, with the
 	/// two build fields empty. A join consumes the addition's quote; the
@@ -863,7 +863,7 @@ module {
 		extra_subnet_admins : [Principal];
 	};
 
-	/// What one owner's own reservations may hold (`reserveEngine`), a
+	/// What one owner's own reservations may hold (`quoteEngine`), a
 	/// platform admin's setting (`setReservationLimits`). A platform admin
 	/// reserving for an owner is not bound.
 	public type ReservationLimits = {

@@ -540,11 +540,13 @@ module {
 		shape = #promotionCatalogue;
 	};
 
-	/// Codes a catalogue page lists, Stripe's most.
-	public let CATALOGUE_PAGE : Nat = 100;
+	/// Codes a catalogue page lists. An outcall is billed on its cap, so a
+	/// small page keeps a short catalogue cheap; a long one costs about the
+	/// same per code either way.
+	public let CATALOGUE_PAGE : Nat = 25;
 	/// A page of a hundred codes, each with its coupon expanded, runs to a
-	/// couple of hundred kilobytes raw.
-	let CATALOGUE : Nat64 = 524_288;
+	/// couple of hundred kilobytes raw: a quarter of that, with room to spare.
+	let CATALOGUE : Nat64 = 131_072;
 
 	/// Every code a `/v1/promotion_codes` page lists that reads as one; the
 	/// id the next page starts after — the page's last item, read as a code

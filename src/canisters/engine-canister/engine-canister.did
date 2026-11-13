@@ -207,11 +207,28 @@ type OperatorCheck = record {
 
 type OperatorCheckRow = record { engine_id : EngineId; check : OperatorCheck };
 
+// An operator whose upgrade to target failed in a roll-out pass, set aside so
+// the pass goes on to the others. failures: failed tries in a row on target;
+// error: why the last one failed; retry_at: when the pass tries it again,
+// the wait doubling with each failure; counted: whether it counts toward a
+// halt, false once a platform admin turned the roll-out on again after it.
+type OperatorSetAside = record {
+	operator : principal;
+	target : blob;
+	failures : nat;
+	error : text;
+	failed_at : Timestamp;
+	retry_at : Timestamp;
+	counted : bool;
+};
+
+type OperatorSetAsideRow = record { engine_id : EngineId; set_aside : OperatorSetAside };
+
 // Where the operator roll-out stands. halted: why the pass stopped, until a
 // platform admin turns it on again. upgrade_from: the module hashes an
 // operator may run to be upgraded, the latest last. target: the SHA-256 of
 // the wasm in place. left: the live engines whose operator is not known to
-// run it.
+// run it. set_aside: the operators set aside after a failed upgrade.
 type OperatorRollout = record {
 	settings : OperatorRolloutSettings;
 	halted : opt text;
@@ -219,6 +236,7 @@ type OperatorRollout = record {
 	target : opt blob;
 	left : vec EngineId;
 	operators : vec OperatorCheckRow;
+	set_aside : vec OperatorSetAsideRow;
 };
 
 type OperatorRolloutResult = variant { ok : OperatorRollout; err : EngineError };
@@ -626,7 +644,7 @@ type BilledEnginesPage = record {
 // hour after it was made), the account to fund, and what that account has to
 // hold for the nodes to be taken. Two kinds, told apart by the
 // subscription's state: a Pending subscription's quote reserves a whole
-// engine before it is funded (reserveEngine) and carries its build
+// engine before it is funded (quoteEngine) and carries its build
 // parameters; an Active subscription's quote reserves the nodes of a pending
 // addition (reserveNodes), with the two build fields empty. The activation
 // consumes the engine's quote, a join consumes the addition's, and a lapsed
@@ -716,7 +734,7 @@ type ReserveEngineArgs = record {
 	extra_subnet_admins : vec principal;
 };
 
-// What one owner's own reservations may hold (reserveEngine), a platform
+// What one owner's own reservations may hold (quoteEngine), a platform
 // admin's setting (setReservationLimits). A platform admin reserving for an
 // owner is not bound.
 type ReservationLimits = record {
@@ -1618,7 +1636,7 @@ service : (InitArgs) -> {
 	// Canister-managed billing (platform admin): the rows the canister bills
 	// itself. deleteEngine above, the owner's delete, ends these too.
 	//
-	// reserveEngine prices the node set from the registry + marketplace and
+	// quoteEngine prices the node set from the registry + marketplace and
 	// answers with a quote whose prices stand for an hour (it holds the nodes
 	// once its account covers it, see Quote); re-requesting a pending
 	// engine's live quote on the same node set returns it unchanged, any
@@ -1646,7 +1664,7 @@ service : (InitArgs) -> {
 	// subscription and so the same billing account, its name, replica version
 	// and subnet admins unchanged. On the same node set a live quote is
 	// answered unchanged.
-	// reserveEngine: any signed-in principal, for themselves - the owner is
+	// quoteEngine: any signed-in principal, for themselves - the owner is
 	// then the caller whatever the argument says, the id has to be the
 	// console's engine-<uuid v4>, and their reservations are held to
 	// getReservationLimits (nodes per reservation, reservations and nodes
@@ -1654,9 +1672,12 @@ service : (InitArgs) -> {
 	// a platform admin reserves for the owner it names, unbounded. An id
 	// another owner's record holds - a reservation of theirs that lapsed or
 	// was cancelled included - is AlreadyExists.
+	quoteEngine : (principal, ReserveEngineArgs) -> (QuoteResult);
+	// Deprecated: quoteEngine's former name, the same call, kept for one
+	// release so callers built before the rename keep working.
 	reserveEngine : (principal, ReserveEngineArgs) -> (QuoteResult);
 	// reserveNodes reserves nodes for an addition to a running engine, as
-	// reserveEngine reserves an engine's: priced from the registry and the
+	// quoteEngine reserves an engine's: priced from the registry and the
 	// marketplace (a node back on a line it left this cycle at that line's
 	// locked price), held from every other engine, and standing for an hour.
 	// The engine must be Active with an open cycle; a node already in its
@@ -1667,7 +1688,7 @@ service : (InitArgs) -> {
 	// price and consumes the reservation; a node new to the cycle that is not
 	// reserved is refused (a node back on its own line needs none).
 	reserveNodes : (ReserveNodesArgs) -> (QuoteResult);
-	// cancelReservation ends the engine's standing reservation and answers
+	// cancelQuote ends the engine's standing reservation and answers
 	// with it. A pending engine's goes the way a lapse goes: the quote is
 	// dropped, the never-built record soft-deleted and the subscription
 	// terminated Cancelled (UserCanceled on the log), the nodes free at
@@ -1676,6 +1697,9 @@ service : (InitArgs) -> {
 	// engine instead. So is a pending engine whose account covers the quote,
 	// or one a buyEngine is paying for this moment (BadRequest, retry).
 	// NotFound when nothing is reserved.
+	cancelQuote : (EngineId) -> (QuoteResult);
+	// Deprecated: cancelQuote's former name, the same call, kept for one
+	// release so callers built before the rename keep working.
 	cancelReservation : (EngineId) -> (QuoteResult);
 	// forceTerminateManagedSubscription is the platform-admin teardown: the
 	// subnet is deleted, every guarantee still running is paid at once, the
@@ -1772,7 +1796,7 @@ service : (InitArgs) -> {
 	// day-check: on, the engine is parked; off, it is deleted.
 	setFeatureFlags : (FeatureFlags) -> (UnitResult);
 	getFeatureFlags : () -> (FeatureFlags) query;
-	// The limits reserveEngine holds a user's own reservations to (platform
+	// The limits quoteEngine holds a user's own reservations to (platform
 	// admin to set; a node limit below an engine's smallest size, 4, is
 	// BadRequest). A lower limit ends no reservation that stands.
 	setReservationLimits : (ReservationLimits) -> (UnitResult);
@@ -1931,7 +1955,7 @@ service : (InitArgs) -> {
 	// admin or controller.
 	setOperatorWasm : (blob) -> (UnitResult);
 	getOperatorWasmHash : () -> (opt blob) query;
-	// New operators' platform admin and second controller, the backend that
+	// New operators' platform admin (never a controller), the backend that
 	// drives them; nothing is installed until one is named. Set:
 	// platform-admin only. getOperatorWasmUploader is its older name.
 	setOperatorPlatformAdmin : (principal) -> (UnitResult);

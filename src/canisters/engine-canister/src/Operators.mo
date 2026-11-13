@@ -18,9 +18,11 @@
 ///      owner and the operator, become the subnet's and the ACL's set
 ///      through the shell, and the creation is forgotten.
 ///
-/// The operator's controllers are this canister and the platform admin named
-/// for new operators (`setOperatorPlatformAdmin`), who is also its
-/// `#PlatformAdmin` and so can drive it.
+/// This canister is the operator's only controller. The platform admin named
+/// for new operators (`setOperatorPlatformAdmin`) is its `#PlatformAdmin` and
+/// drives it through its methods, not as a controller. A cloud-engine subnet's
+/// admins can still install into any canister on it, the operator included,
+/// so the controller list alone does not limit who changes its code.
 /// Every call into the engine's subnet is bounded-wait and carries no cycles,
 /// as a cloud engine requires.
 ///
@@ -52,7 +54,7 @@ module {
 	public type Wasm = { wasm : Blob; platform_admin : Principal };
 
 	/// An operator canister created for an engine, and the platform admin it
-	/// was created for: a controller, and the operator's `#PlatformAdmin`.
+	/// was created for: the operator's `#PlatformAdmin`.
 	public type Creation = { canister_id : Principal; platform_admin : Principal };
 
 	/// Engine → its operator canister, from its creation until it is a subnet
@@ -323,7 +325,7 @@ module {
 				case (null, ?recorded) return #ok(recorded);
 				case (null, null) {
 					let ?wasm = env.wasm() else return #err(#BadRequest("no engine-operator wasm uploaded or platform admin named"));
-					switch (await* Controller.createCanister(env.controller(), subnet, [env.self(), wasm.platform_admin])) {
+					switch (await* Controller.createCanister(env.controller(), subnet, [env.self()])) {
 						case (#err e) {
 							createFailed(id);
 							return #err(e);
@@ -401,7 +403,7 @@ module {
 		/// Install the uploaded wasm on the creation's canister unless it
 		/// already runs a module: an earlier attempt's install, which a later
 		/// step failed after. Its `#PlatformAdmin` is the one it was created
-		/// for, a controller, whoever was named since. The labels go on
+		/// for, whoever was named since. The labels go on
 		/// first, as the backend sets them; the install arguments are [initArgs].
 		func installWasm(id : Types.EngineId, creation : Creation, owner : Principal) : async* Types.Result<()> {
 			let canisterId = creation.canister_id;

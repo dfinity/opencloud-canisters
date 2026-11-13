@@ -17,19 +17,33 @@
 ///
 /// Only an operator running a wasm this canister held before the one in place
 /// (`Rollout.upgrade_from`) is upgraded. One running anything else, built and
-/// installed some other way, is left alone and reported. A failed install, or
-/// an operator left stopped, halts the roll-out until a platform admin turns
-/// it on again: the wasm may be at fault, and the next operators would fail
-/// the same way. An operator whose subnet does not answer, or that would not
-/// stop, is tried again [RETRY_NS] later, and the others go on. Every call
-/// into the engine's subnet is bounded-wait and carries no cycles, as a cloud
-/// engine requires.
+/// installed some other way, is left alone and reported. An operator whose
+/// subnet does not answer, or that would not stop, is tried again [RETRY_NS]
+/// later, and the others go on.
+///
+/// A failed install, or an operator left stopped, may be the wasm's fault or
+/// the operator's own: its engine's owner administers the subnet it runs on.
+/// On a canary it halts the roll-out until a platform admin turns it on
+/// again, since the platform chose the canaries to vouch for the wasm. Any
+/// other operator is set aside ([SetAside]): reported, and tried again after
+/// a wait that doubles with each failure in a row, from [RETRY_NS] up to
+/// [MAX_SET_ASIDE_NS], while the pass goes on to the others. A failed upgrade
+/// keeps the code the operator had, so the ones set aside keep running. Once
+/// the operators of [HALT_OWNERS] different engine owners are set aside on
+/// the same wasm, the wasm is the likelier cause, and the roll-out halts.
+/// Turning it on again excuses the operators set aside so far: they are tried
+/// at once and no longer count toward a halt, so an operator that keeps
+/// failing cannot hold the others back.
+///
+/// Every call into the engine's subnet is bounded-wait and carries no cycles,
+/// as a cloud engine requires.
 
 import Array "mo:core/Array";
 import Blob "mo:core/Blob";
 import Error "mo:core/Error";
 import Iter "mo:core/Iter";
 import Map "mo:core/Map";
+import Nat "mo:core/Nat";
 import Principal "mo:core/Principal";
 import Text "mo:core/Text";
 
@@ -75,6 +89,31 @@ module {
 
 	public type CheckRow = { engine_id : Types.EngineId; check : Check };
 
+	/// An operator whose upgrade to `target` failed in a pass, for a reason
+	/// that may be its own: the pass goes on to the others, and tries it
+	/// again from `retry_at`. Dropped once it runs the wasm in place.
+	public type SetAside = {
+		operator : Principal;
+		/// The SHA-256 of the wasm it failed to take.
+		target : Blob;
+		/// Failed tries in a row on `target`.
+		failures : Nat;
+		/// Why the last one failed.
+		error : Text;
+		failed_at : Types.Timestamp;
+		/// Not tried again before, unless a platform admin turns the
+		/// roll-out on again.
+		retry_at : Types.Timestamp;
+		/// Whether it counts toward a halt ([HALT_OWNERS]): `false` once a
+		/// platform admin turned the roll-out on again after it was set
+		/// aside, until a newer wasm fails on it.
+		counted : Bool;
+	};
+
+	public type SetAsides = Map.Map<Types.EngineId, SetAside>;
+
+	public type SetAsideRow = { engine_id : Types.EngineId; set_aside : SetAside };
+
 	/// `getOperatorRollout`'s answer.
 	public type Report = {
 		settings : Settings;
@@ -85,6 +124,8 @@ module {
 		/// The live engines whose operator is not known to run it.
 		left : [Types.EngineId];
 		operators : [CheckRow];
+		/// The operators set aside, on the wasm in place or one before it.
+		set_aside : [SetAsideRow];
 	};
 
 	/// The wasm in place, and its SHA-256: what an operator's module hash is
@@ -98,8 +139,9 @@ module {
 		/// Not upgraded, and not for the wasm's sake: its subnet did not
 		/// answer, it would not stop, or it runs a wasm not upgraded from.
 		#retry : Text;
-		/// The install failed, or the operator may be left stopped.
-		#halt : Text;
+		/// The install of `target` failed, or the operator may be left
+		/// stopped: the wasm may be at fault, or the operator.
+		#failed : { operator : Principal; target : Blob; error : Text };
 		/// Nothing was tried: no such engine, no operator, an install still
 		/// under way, no wasm, or an upgrade of it already in flight.
 		#refused : Types.EngineError;
@@ -111,6 +153,14 @@ module {
 
 	/// How long the pass waits to try an operator again after a `#retry`.
 	public let RETRY_NS : Types.Timestamp = 3_600_000_000_000;
+
+	/// The longest wait before an operator set aside is tried again.
+	public let MAX_SET_ASIDE_NS : Types.Timestamp = 86_400_000_000_000;
+
+	/// How many engine owners' operators must be set aside on one wasm for
+	/// the roll-out to halt. One owner can make its own operators fail; the
+	/// operators of several failing the same way point at the wasm.
+	public let HALT_OWNERS : Nat = 3;
 
 	/// How many hashes `upgrade_from` keeps; the oldest drop out.
 	public let MAX_UPGRADE_FROM : Nat = 20;
@@ -129,6 +179,77 @@ module {
 		let size : Int = all.size();
 		let kept = if (size > MAX_UPGRADE_FROM) Array.sliceToArray(all, size - MAX_UPGRADE_FROM, size) else all;
 		{ rollout with upgrade_from = kept };
+	};
+
+	/// How long an operator set aside after `failures` failed tries in a row
+	/// waits: [RETRY_NS], doubling with each, [MAX_SET_ASIDE_NS] at most.
+	public func backoff(failures : Nat) : Types.Timestamp {
+		var wait = RETRY_NS;
+		var n = 1;
+		while (n < failures and wait < MAX_SET_ASIDE_NS) {
+			wait *= 2;
+			n += 1;
+		};
+		if (wait > MAX_SET_ASIDE_NS) MAX_SET_ASIDE_NS else wait;
+	};
+
+	/// Set `id`'s `operator` aside after its upgrade to `target` failed with
+	/// `error` at `now`, and answer the entry. A failure on another operator
+	/// or another wasm starts the count again; an operator excused by
+	/// turning the roll-out on stays excused while it fails on the same wasm.
+	public func setAside(setAsides : SetAsides, id : Types.EngineId, operator : Principal, target : Blob, error : Text, now : Types.Timestamp) : SetAside {
+		let previous = switch (Map.get(setAsides, Text.compare, id)) {
+			case (?entry) if (entry.operator == operator and entry.target == target) ?entry else null;
+			case null null;
+		};
+		let entry : SetAside = switch (previous) {
+			case (?entry) {
+				let failures = entry.failures + 1;
+				{ entry with failures; error; failed_at = now; retry_at = now + backoff(failures) };
+			};
+			case null {
+				{
+					operator;
+					target;
+					failures = 1;
+					error;
+					failed_at = now;
+					retry_at = now + backoff(1);
+					counted = true;
+				};
+			};
+		};
+		Map.add(setAsides, Text.compare, id, entry);
+		entry;
+	};
+
+	/// How many engine owners have an operator set aside on `target` that
+	/// counts toward a halt: its engine still live, with the same operator.
+	public func failingOwners(setAsides : SetAsides, engine : Types.EngineId -> ?Types.Engine, target : Blob) : Nat {
+		var owners : [Principal] = [];
+		for ((id, entry) in Map.entries(setAsides)) {
+			if (entry.counted and entry.target == target) {
+				switch (engine(id)) {
+					case (?{ owner; deleted_at = null; engine_operator_id = ?operator }) {
+						if (operator == entry.operator and not Array.contains(owners, Principal.equal, owner)) {
+							owners := Array.concat(owners, [owner]);
+						};
+					};
+					case _ ();
+				};
+			};
+		};
+		owners.size();
+	};
+
+	/// How many owners' operators set aside on `target` halt the roll-out:
+	/// [HALT_OWNERS] or more, while `target` is still the wasm in place
+	/// (`current`). Failures on a wasm since replaced, from upgrades that
+	/// were under way at the upload, say nothing of the one rolling out now.
+	public func haltOwners(setAsides : SetAsides, engine : Types.EngineId -> ?Types.Engine, target : Blob, current : ?Blob) : ?Nat {
+		if (current != ?target) return null;
+		let owners = failingOwners(setAsides, engine, target);
+		if (owners >= HALT_OWNERS) ?owners else null;
 	};
 
 	/// The live engines with an operator and no install of it still under
@@ -156,12 +277,14 @@ module {
 		Array.map<Types.Engine, Types.EngineId>(waiting, func(engine) = engine.id);
 	};
 
-	/// The engines a pass upgrades next, in order: those [pending], unless a try of their operator ended in an error less than
-	/// [RETRY_NS] before `now` and is not `waived`. Canaries come first; the others wait until
+	/// The engines a pass upgrades next, in order: those [pending], but for
+	/// those not `waived` whose operator's last try ended in an error less
+	/// than [RETRY_NS] before `now`, or is set aside on `target` until after
+	/// `now`. Canaries come first; the others wait until
 	/// every upgradable canary runs `target` and, if this canister put it
 	/// there, has for [CANARY_SOAK_NS]. None while the roll-out is off or
 	/// halted.
-	public func select(engines : [Types.Engine], creations : Operators.Creations, checks : Checks, waived : Types.EngineId -> Bool, rollout : Rollout, target : Blob, now : Types.Timestamp) : [Types.EngineId] {
+	public func select(engines : [Types.Engine], creations : Operators.Creations, checks : Checks, setAsides : SetAsides, waived : Types.EngineId -> Bool, rollout : Rollout, target : Blob, now : Types.Timestamp) : [Types.EngineId] {
 		if (not rollout.settings.enabled or rollout.halted != null) return [];
 		let candidates = upgradable(engines, creations);
 		let isCanary = func(id : Types.EngineId) : Bool = Array.contains(rollout.settings.canaries, Text.equal, id);
@@ -177,10 +300,16 @@ module {
 			}
 		);
 		let resting = func(engine : Types.Engine) : Bool {
-			switch (Map.get(checks, Text.compare, engine.id)) {
-				case (?{ operator; checked_at; error = ?_ }) ?operator == engine.engine_operator_id and now - checked_at < RETRY_NS and not waived(engine.id);
+			if (waived(engine.id)) return false;
+			let failed = switch (Map.get(checks, Text.compare, engine.id)) {
+				case (?{ operator; checked_at; error = ?_ }) ?operator == engine.engine_operator_id and now - checked_at < RETRY_NS;
 				case _ false;
 			};
+			let setAside = switch (Map.get(setAsides, Text.compare, engine.id)) {
+				case (?entry) ?entry.operator == engine.engine_operator_id and entry.target == target and now < entry.retry_at;
+				case null false;
+			};
+			failed or setAside;
 		};
 		let waiting = Array.filter<Types.Engine>(candidates, func(engine) = onTarget(engine, checks, target) == null and not resting(engine));
 		let canaries = Array.filter<Types.Engine>(waiting, func(engine) = isCanary(engine.id));
@@ -190,6 +319,7 @@ module {
 
 	public class Service(
 		checks : Checks,
+		setAsides : SetAsides,
 		creations : Operators.Creations,
 		engines : Engines.Service,
 		env : {
@@ -206,9 +336,10 @@ module {
 		let upgrading = Map.empty<Types.EngineId, ()>();
 
 		// Engines whose failed try the next pass takes up at once rather than
-		// [RETRY_NS] after ([retryNow]), until it does. Their checks stay, so
-		// when a canary was upgraded is not lost. Transient: an upgrade of
-		// this canister waives nothing, and the waits restart.
+		// [RETRY_NS] after, or at its `retry_at` when set aside ([retryNow]),
+		// until it does. Their checks stay, so when a canary was upgraded is
+		// not lost. Transient: an upgrade of this canister waives nothing,
+		// and the waits restart.
 		let waivers = Map.empty<Types.EngineId, ()>();
 
 		/// [select] on this canister's engines.
@@ -216,7 +347,7 @@ module {
 			let rollout = env.rollout();
 			if (not rollout.settings.enabled or rollout.halted != null) return [];
 			let ?upload = env.upload() else return [];
-			select(engines.all(), creations, checks, func(id) = Map.containsKey(waivers, Text.compare, id), rollout, upload.hash, env.now());
+			select(engines.all(), creations, checks, setAsides, func(id) = Map.containsKey(waivers, Text.compare, id), rollout, upload.hash, env.now());
 		};
 
 		/// [pending] on this canister's engines; all of them before a wasm is
@@ -234,25 +365,59 @@ module {
 			Iter.toArray(Iter.map<(Types.EngineId, Check), CheckRow>(Map.entries(checks), func(entry) = { engine_id = entry.0; check = entry.1 }));
 		};
 
-		/// Forget the checks of engines that are gone or deleted.
-		public func forgetGone() {
-			let gone = Iter.toArray(
-				Iter.filter<Types.EngineId>(
-					Map.keys(checks),
-					func(id) = switch (engines.get(id)) {
-						case (?{ deleted_at = null }) false;
-						case _ true;
-					}
-				)
-			);
-			for (id in gone.vals()) Map.remove(checks, Text.compare, id);
+		public func listSetAside() : [SetAsideRow] {
+			Iter.toArray(Iter.map<(Types.EngineId, SetAside), SetAsideRow>(Map.entries(setAsides), func(entry) = { engine_id = entry.0; set_aside = entry.1 }));
 		};
 
-		/// Have the next pass try every operator whose last try ended in an
-		/// error at once rather than [RETRY_NS] after. Their checks stay.
+		/// Forget the checks, and the operators set aside, of engines that
+		/// are gone or deleted.
+		public func forgetGone() {
+			let isGone = func(id : Types.EngineId) : Bool = switch (engines.get(id)) {
+				case (?{ deleted_at = null }) false;
+				case _ true;
+			};
+			let gone = Iter.toArray(Iter.filter<Types.EngineId>(Map.keys(checks), isGone));
+			for (id in gone.vals()) Map.remove(checks, Text.compare, id);
+			let goneSetAside = Iter.toArray(Iter.filter<Types.EngineId>(Map.keys(setAsides), isGone));
+			for (id in goneSetAside.vals()) Map.remove(setAsides, Text.compare, id);
+		};
+
+		/// Have the next pass try at once every operator whose last try
+		/// ended in an error, or that is set aside. Their checks stay. Those
+		/// set aside so far no longer count toward a halt: a platform admin
+		/// has seen them and turned the roll-out on again.
 		public func retryNow() {
 			for ((id, check) in Map.entries(checks)) {
 				if (check.error != null) Map.add(waivers, Text.compare, id, ());
+			};
+			let excused = Iter.toArray(Map.entries(setAsides));
+			for ((id, entry) in excused.vals()) {
+				Map.add(waivers, Text.compare, id, ());
+				Map.add(setAsides, Text.compare, id, { entry with counted = false });
+			};
+		};
+
+		/// Record that a pass's upgrade of `id`'s `operator` to `target` failed
+		/// with `error` (`#failed`), and answer why the roll-out halts, if it
+		/// must: `id` is a canary, or, with it set aside, the operators of
+		/// [HALT_OWNERS] engine owners failed on `target`, still the wasm in
+		/// place ([haltOwners]). An operator that is no longer the live
+		/// engine's, replaced or deleted while the upgrade awaited, is not
+		/// set aside: its successor was never tried.
+		public func failed(id : Types.EngineId, operator : Principal, target : Blob, error : Text) : ?Text {
+			if (Array.contains(env.rollout().settings.canaries, Text.equal, id)) return ?error;
+			switch (engines.get(id)) {
+				case (?{ deleted_at = null; engine_operator_id = ?current }) if (current != operator) return null;
+				case _ return null;
+			};
+			ignore setAside(setAsides, id, operator, target, error, env.now());
+			let current = switch (env.upload()) {
+				case (?upload) ?upload.hash;
+				case null null;
+			};
+			switch (haltOwners(setAsides, engines.get, target, current)) {
+				case (?owners) ?(error # "; the operators of " # Nat.toText(owners) # " engine owners failed on this wasm");
+				case null null;
 			};
 		};
 
@@ -287,7 +452,7 @@ module {
 				// An earlier try may have left it stopped. It runs the wasm
 				// from now on, so a canary's soak starts again.
 				switch (await* start(operator)) {
-					case (?stopped) return halt(id, operator, status.module_hash, ?env.now(), stopped);
+					case (?stopped) return fail(id, operator, upload.hash, status.module_hash, ?env.now(), stopped);
 					case null return settle(id, operator, upload.hash, ?env.now());
 				};
 			};
@@ -308,7 +473,7 @@ module {
 				// A stop that timed out leaves it stopping: started again.
 				let stopFailed = "stop_canister on " # name # " failed: " # Error.message(e);
 				switch (await* start(operator)) {
-					case (?stopped) return halt(id, operator, status.module_hash, null, stopFailed # "; " # stopped);
+					case (?stopped) return fail(id, operator, upload.hash, status.module_hash, null, stopFailed # "; " # stopped);
 					case null return retry(id, operator, status.module_hash, stopFailed);
 				};
 			};
@@ -336,9 +501,9 @@ module {
 			let restarted = await* start(operator);
 			switch (installed, restarted) {
 				case (null, null) settle(id, operator, upload.hash, ?env.now());
-				case (null, ?stopped) halt(id, operator, ?upload.hash, ?env.now(), stopped);
-				case (?failed, null) halt(id, operator, null, null, failed);
-				case (?failed, ?stopped) halt(id, operator, null, null, failed # "; " # stopped);
+				case (null, ?stopped) fail(id, operator, upload.hash, ?upload.hash, ?env.now(), stopped);
+				case (?failed, null) fail(id, operator, upload.hash, null, null, failed);
+				case (?failed, ?stopped) fail(id, operator, upload.hash, null, null, failed # "; " # stopped);
 			};
 		};
 
@@ -368,6 +533,7 @@ module {
 				error = null;
 			};
 			Map.add(checks, Text.compare, id, check);
+			Map.remove(setAsides, Text.compare, id);
 			#ok(check);
 		};
 
@@ -391,9 +557,9 @@ module {
 			#retry(message);
 		};
 
-		func halt(id : Types.EngineId, operator : Principal, moduleHash : ?Blob, upgradedAt : ?Types.Timestamp, message : Text) : Outcome {
+		func fail(id : Types.EngineId, operator : Principal, target : Blob, moduleHash : ?Blob, upgradedAt : ?Types.Timestamp, message : Text) : Outcome {
 			record(id, operator, moduleHash, upgradedAt, message);
-			#halt(message);
+			#failed({ operator; target; error = message });
 		};
 	};
 };

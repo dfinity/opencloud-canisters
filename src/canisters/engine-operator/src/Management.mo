@@ -176,6 +176,41 @@ module {
 		sender_canister_version : ?Nat64;
 	};
 
+	// --- canister_info -----------------------------------------------------
+	//
+	// The canister's history, to tell whether a controller change landed
+	// between the operator's read of the controllers and its own write.
+
+	public type CanisterInfoArgs = {
+		canister_id : Principal;
+		num_requested_changes : ?Nat64;
+	};
+
+	public type ChangeOrigin = {
+		#from_user : { user_id : Principal };
+		#from_canister : { canister_id : Principal; canister_version : ?Nat64 };
+	};
+
+	/// Only the kinds that can set the controllers are declared (a
+	/// `settings_change` does when its `controllers` is set): under `opt`, any
+	/// other kind of change (code, snapshots, ones the IC adds later) decodes
+	/// as `null`.
+	public type ChangeDetails = {
+		#controllers_change : { controllers : [Principal] };
+		#settings_change : { controllers : ?[Principal] };
+	};
+
+	public type Change = {
+		origin : ChangeOrigin;
+		details : ?ChangeDetails;
+	};
+
+	public type CanisterInfoResult = {
+		total_num_changes : Nat64;
+		recent_changes : [Change];
+		controllers : [Principal];
+	};
+
 	public type Management = actor {
 		stop_canister : CanisterIdRecord -> async ();
 		delete_canister : CanisterIdRecord -> async ();
@@ -191,6 +226,7 @@ module {
 		/// method. The read-only `canisterStatus` endpoint uses the composite
 		/// binding below instead.
 		canister_status : CanisterStatusArgs -> async CanisterStatusResult;
+		canister_info : CanisterInfoArgs -> async CanisterInfoResult;
 		/// 32 bytes of subnet-generated randomness. The only source of
 		/// entropy available to a canister — there is no `Math.random`.
 		raw_rand : () -> async Blob;
@@ -269,9 +305,25 @@ module {
 		};
 	};
 
+	/// `canisterId`'s controllers, change count and last `changes` changes.
+	/// Fails (`#err(#Internal)`) rather than trapping if the call rejects.
+	///
+	/// `async*`, like `setControllers`: the caller acts on the answer in the
+	/// message that receives it, with no extra hop for a change to land in.
+	public func canisterInfo(canisterId : Principal, changes : Nat64) : async* Types.Result<CanisterInfoResult> {
+		try {
+			#ok(await management.canister_info({ canister_id = canisterId; num_requested_changes = ?changes }));
+		} catch (e) {
+			#err(#Internal(Error.message(e)));
+		};
+	};
+
 	/// Replace `canisterId`'s full controller list. Fails (`#err(#Internal)`)
 	/// rather than trapping on a management reject.
-	public func setControllers(canisterId : Principal, controllers : [Principal]) : async Types.Result<()> {
+	///
+	/// `async*`, so `update_settings` leaves in the caller's own message:
+	/// whatever the caller checked just before still holds when it is sent.
+	public func setControllers(canisterId : Principal, controllers : [Principal]) : async* Types.Result<()> {
 		try {
 			await management.update_settings({
 				canister_id = canisterId;

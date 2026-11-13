@@ -189,7 +189,7 @@ module {
 		/// fields, a name past `MAX_NAME_CHARS`, and a label the platform
 		/// could not issue ([checkLabel]). Public for a caller that has to
 		/// know before it clears what an earlier record left under the id
-		/// (`main.mo::reserveEngine`).
+		/// (`main.mo::quoteEngine`).
 		public func checkNew(id : Types.EngineId, metadata : Types.Metadata) : Types.Result<()> {
 			if (id.size() == 0) return #err(#BadRequest("id must not be empty"));
 			if (metadata.slug.size() == 0) return #err(#BadRequest("slug must not be empty"));

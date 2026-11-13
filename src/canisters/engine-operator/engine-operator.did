@@ -154,11 +154,13 @@ type DomainFilesStatus = variant {
 	failed : text;
 };
 
-// Times in ns since epoch.
+// Times in ns since epoch. current: the files last written hold the record's
+// domains; false until the first write after an upgrade.
 type DomainFiles = record {
 	status : opt DomainFilesStatus;
 	written_at : opt int;
 	checked_at : opt int;
+	current : opt bool;
 };
 
 type CanisterRecord = record {
@@ -456,7 +458,9 @@ type QueryStats = record {
 };
 
 // canisterStatus result — the fields the frontend renders, drawn from the
-// management canister's canister_status.
+// management canister's canister_status, plus created_by: the caller of the
+// create_canister or proxy call through which the operator created the
+// canister, null for one it did not create or created before it kept a record.
 type CanisterStatusResult = record {
 	status : opt CanisterStatus;
 	cycles : opt nat;
@@ -472,6 +476,7 @@ type CanisterStatusResult = record {
 	environment_variables : opt vec EnvironmentVariable;
 	memory_metrics : opt MemoryMetrics;
 	query_stats : opt QueryStats;
+	created_by : opt principal;
 };
 
 type CanisterStatusResponse = variant {

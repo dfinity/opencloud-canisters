@@ -35,7 +35,7 @@
 /// funded — [awaitFunding] activates it, or lapses it; an `#Active` row's
 /// reserves an addition until the change that takes it — made by
 /// [reserveAdditions], quoted off by [quoteAdditions] and consumed by
-/// [changeMembership]. [cancelReservation] ends either on request. A lapsed
+/// [changeMembership]. [cancelQuote] ends either on request. A lapsed
 /// quote holds nothing from the instant it lapses; the record is swept by
 /// the row's next step, and goes with the engine on a teardown or a drain.
 ///
@@ -284,8 +284,9 @@ module {
 		/// the tick ([Billing.heldNodeIdsExcept]), so a late start takes
 		/// nothing another engine was quoted. One that did not hold them —
 		/// unpaid until the money landed — may find some taken ([takenFrom]):
-		/// it is not built, and waits [nodesTaken] for its buyer to move it
-		/// onto other nodes. Cycles a `buyEngine` took
+		/// it is not built, holds none of its other nodes meanwhile
+		/// ([engineReservationHolds]), and waits [nodesTaken] for its buyer to
+		/// move it onto other nodes or cancel it. Cycles a `buyEngine` took
 		/// and owes back are not the buyer's to build on. A failed read
 		/// decides nothing: the next tick reads again. With no cycles ledger
 		/// configured nothing can have landed on the account, so the clock
@@ -1033,7 +1034,7 @@ module {
 		};
 
 		/// Reserve the nodes of an addition to a running engine, as
-		/// `reserveEngine` reserves an engine's: quoted as the change will quote
+		/// `quoteEngine` reserves an engine's: quoted as the change will quote
 		/// them ([quoteAdditions] — a node back on a line it left this cycle at
 		/// that line's locked price, every other node from the registry and the
 		/// marketplace), held from every other engine, and standing for
@@ -1113,7 +1114,7 @@ module {
 		/// is simply released. A funded engine waiting on its build is not a
 		/// reservation to cancel any more: its build is owed, and ending it is
 		/// a teardown. `#NotFound` when nothing is reserved.
-		public func cancelReservation(sub : Types.Subscription) : Types.Result<Types.Quote> {
+		public func cancelQuote(sub : Types.Subscription) : Types.Result<Types.Quote> {
 			let ?quote = billing.quote(sub.id) else return #err(#NotFound);
 			switch (sub.state) {
 				case (#Pending) {
@@ -1347,7 +1348,7 @@ module {
 		/// Refuse a node another engine holds ([heldList]) — and one a call in
 		/// flight is claiming ([hold]), with a refusal of its own, since that
 		/// call may yet let it go. Duplicates are refused too.
-		public func refuseHeldNodes(nodeIds : [Principal], rejoining : ?Types.SubscriptionId) : Types.Result<()> = refuseHeld(nodeIds, heldList(rejoining, null, engineReservationHolds));
+		public func refuseHeldNodes(nodeIds : [Principal], rejoining : ?Types.SubscriptionId) : Types.Result<()> = refuseHeld(nodeIds, heldList(rejoining, null, reservationHolds()));
 
 		func refuseHeld(nodeIds : [Principal], held : List.List<Principal>) : Types.Result<()> {
 			let seen = List.empty<Principal>();
@@ -1374,7 +1375,7 @@ module {
 		/// be refused until that call ends.
 		public func heldNodeIds(rejoining : ?Types.SubscriptionId) : [Principal] {
 			let unique = Map.empty<Principal, ()>();
-			for (n in List.values(heldList(rejoining, null, engineReservationHolds))) Map.add(unique, Principal.compare, n, ());
+			for (n in List.values(heldList(rejoining, null, reservationHolds()))) Map.add(unique, Principal.compare, n, ());
 			for (n in Map.keys(pendingHolds)) Map.add(unique, Principal.compare, n, ());
 			let out = List.empty<Principal>();
 			for (n in Map.keys(unique)) List.add(out, n);
@@ -1428,10 +1429,14 @@ module {
 		};
 
 		/// Whether an engine's quote holds its nodes: a `#Pending` row's as
-		/// [Billing.engineQuoteHolds] rules, off its account's last reading;
+		/// [Billing.engineQuoteHolds] rules, off its account's last reading,
+		/// as long as it can be built — one some of whose nodes another engine
+		/// took ([unbuildable]) holds none of the others, which would
+		/// otherwise stay off the market for as long as it waits on its owner;
 		/// any other row's — a `#ReadyToCreate` row's, its funds
-		/// proven and its build owed — always.
-		func engineReservationHolds(q : Types.Quote) : Bool {
+		/// proven and its build owed — always. `blocked`: the nodes that keep
+		/// any `#Pending` reservation from being built ([reservationHolds]).
+		func engineReservationHolds(q : Types.Quote, blocked : () -> Map.Map<Principal, ()>) : Bool {
 			switch (subscriptions.get(q.subscription_id)) {
 				case (?{ state = #Pending }) ();
 				case _ return true;
@@ -1446,8 +1451,40 @@ module {
 				case (?r) ?(if (r.balance > owed) Nat.sub(r.balance, owed) else 0);
 				case null null;
 			};
-			Billing.engineQuoteHolds(q, balance);
+			if (not Billing.engineQuoteHolds(q, balance)) return false;
+			let taken = blocked();
+			for (n in q.nodes.vals()) if (Map.containsKey(taken, Principal.compare, n.node_id)) return false;
+			true;
 		};
+
+		/// [engineReservationHolds] for one lookup of the held nodes. What
+		/// keeps a `#Pending` reservation from being built is the same for
+		/// every one of them — nothing of its own counts, its record and quote
+		/// holding nothing against a build ([blocksBuild]) — so it is gathered
+		/// once, when the first covered quote is asked about, not once a quote.
+		func reservationHolds() : Types.Quote -> Bool {
+			var gathered : ?Map.Map<Principal, ()> = null;
+			let blocked = func() : Map.Map<Principal, ()> {
+				switch (gathered) {
+					case (?b) b;
+					case null {
+						let b = Map.empty<Principal, ()>();
+						for (n in List.values(heldList(null, null, blocksBuild))) Map.add(b, Principal.compare, n, ());
+						gathered := ?b;
+						b;
+					};
+				};
+			};
+			func(q : Types.Quote) : Bool = engineReservationHolds(q, blocked);
+		};
+
+		/// The nodes of `nodeIds` that keep `sub`'s reservation from being
+		/// built for good, until it moves: another engine's record or subnet,
+		/// an addition's quote, a line reserved for its engine. Not a call in
+		/// flight claiming them, which lets them go within the call. What a
+		/// covered reservation holds nothing for ([engineReservationHolds]),
+		/// and may be cancelled for (`cancelQuote`).
+		public func unbuildable(sub : Types.Subscription, nodeIds : [Principal]) : [Principal] = takenBy(sub, nodeIds, blocksBuild, false);
 
 		/// Whether an engine's quote stands in the way of another reservation's
 		/// build: a `#Pending` row's never, since it is not built; any other
@@ -1475,7 +1512,7 @@ module {
 		/// claiming them ([claimedInFlight]), which may yet let them go: what
 		/// `buyEngine` checks before it takes the cycles, and again, its own
 		/// claim on them then held, once they landed.
-		public func takenToBuy(sub : Types.Subscription, nodeIds : [Principal]) : [Principal] = takenBy(sub, nodeIds, engineReservationHolds, false);
+		public func takenToBuy(sub : Types.Subscription, nodeIds : [Principal]) : [Principal] = takenBy(sub, nodeIds, reservationHolds(), false);
 
 		/// Whether a call in flight is claiming any of `nodeIds` ([hold]): a
 		/// purchase collecting its cycles, a reserve or a join persisting its
@@ -1499,12 +1536,12 @@ module {
 		/// one message, so two such calls racing over a node cannot both pass.
 		/// Release with [releaseHolds] in a `finally` — once the quote or the
 		/// cycle line is persisted, that is what holds the node.
-		public func hold(nodeIds : [Principal], rejoining : ?Types.SubscriptionId) : Types.Result<()> = holdAgainst(nodeIds, heldList(rejoining, null, engineReservationHolds));
+		public func hold(nodeIds : [Principal], rejoining : ?Types.SubscriptionId) : Types.Result<()> = holdAgainst(nodeIds, heldList(rejoining, null, reservationHolds()));
 
 		/// [hold], for `sub` moving its own `#Pending` reservation onto
-		/// `nodeIds` (`reserveEngine`): what that reservation holds, its quote
+		/// `nodeIds` (`quoteEngine`): what that reservation holds, its quote
 		/// and its record, is not held against it.
-		public func holdToMove(sub : Types.Subscription, nodeIds : [Principal]) : Types.Result<()> = holdAgainst(nodeIds, heldList(?sub.id, ?sub.engine_id, engineReservationHolds));
+		public func holdToMove(sub : Types.Subscription, nodeIds : [Principal]) : Types.Result<()> = holdAgainst(nodeIds, heldList(?sub.id, ?sub.engine_id, reservationHolds()));
 
 		/// [holdToMove], for `buyEngine` claiming `sub`'s nodes while it
 		/// collects their cycles: refused while anyone holds them or a call in
@@ -1515,7 +1552,7 @@ module {
 		/// onto `nodeIds`, holding nothing: what a move checks, since the quote
 		/// it persists holds no node either, so a move in flight never stands
 		/// in the way of a buyer ([takenToBuy]).
-		public func refuseToMove(sub : Types.Subscription, nodeIds : [Principal]) : Types.Result<()> = refuseHeld(nodeIds, heldList(?sub.id, ?sub.engine_id, engineReservationHolds));
+		public func refuseToMove(sub : Types.Subscription, nodeIds : [Principal]) : Types.Result<()> = refuseHeld(nodeIds, heldList(?sub.id, ?sub.engine_id, reservationHolds()));
 
 		func holdAgainst(nodeIds : [Principal], held : List.List<Principal>) : Types.Result<()> {
 			switch (refuseHeld(nodeIds, held)) {

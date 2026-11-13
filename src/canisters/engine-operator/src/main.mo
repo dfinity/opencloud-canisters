@@ -104,6 +104,14 @@ shared actor class EngineOperator(
 	// (de)serialize, unlike governance).
 	let protectedCanisters : Protected.Protected;
 
+	// Who asked for each canister the operator created, from the
+	// `AddCanisterCreators` migration: the caller of its `create_canister`
+	// or `proxy` call. Unlike the canister's controllers and environment
+	// variables, which whoever controls it can set to anything, only the
+	// operator writes this, so the console can tell whose canister claims to
+	// belong to an app (see `canisterStatus`).
+	let canisterCreators : Map.Map<Principal, Principal>;
+
 	// All-in-one node config — what a node needs to run its `ic-gateway` and
 	// terminate TLS for the engine. Added by the `AddNodeConfig` migration.
 	//
@@ -165,6 +173,14 @@ shared actor class EngineOperator(
 	transient let domainFileQueued = Set.empty<Principal>();
 	transient var domainFileDraining : Bool = false;
 	transient var domainFileWriting : ?Principal = null;
+	// Per canister, when the last pass a refresh forced started; the canisters whose queued pass a refresh forced; and the ones waiting
+	// for the next. See `refreshDomainFiles`.
+	transient let domainFileForcedAt = Map.empty<Principal, Int>();
+	transient let domainFileForced = Set.empty<Principal>();
+	transient let domainFileRefreshWaiting = Set.empty<Principal>();
+	// Passes ended so far, and per canister the count when its last one ended: `doProtect` tells from them whether one ended during its checks.
+	transient var domainFilePassesEnded : Nat = 0;
+	transient let domainFilePassEnded = Map.empty<Principal, Nat>();
 	transient let iigProgress : Iig.State = Iig.initState();
 	transient var iigTimer : ?Timer.TimerId = null;
 	transient var iigClaim : ?Iig.ClaimCopy = null;
@@ -375,9 +391,27 @@ shared actor class EngineOperator(
 			case null ();
 		};
 		switch (args.principal_id) {
-			case (?target) afterRosterChange<system>(manageToResult(acl.removeMember(members, caller, target)));
+			case (?target) revokeMember<system>(caller, target);
 			case null #err(#BadRequest("principal_id is required"));
 		};
+	};
+
+	/// Revoke `target`'s role, authorized by `authority`, and cancel their
+	/// open proposals: once adopted they would run with the owner's
+	/// authority, so they go with the role that let `target` submit them
+	/// (`Governance.evaluate` refuses them anyway; this keeps them out of the
+	/// voting queue at once).
+	func revokeMember<system>(authority : Principal, target : Principal) : Types.Result<()> {
+		let result = afterRosterChange<system>(manageToResult(acl.removeMember(members, authority, target)));
+		switch (result) {
+			case (#ok(())) {
+				for (p in governance.listOpen(govState).vals()) {
+					if (Principal.equal(p.proposer, target)) ignore governance.cancel(p);
+				};
+			};
+			case (#err(_)) ();
+		};
+		result;
 	};
 
 	/// Enroll `principal_id` as an `#EngineDeveloper` on the engine owner's
@@ -485,6 +519,7 @@ shared actor class EngineOperator(
 
 		try {
 			let reply = await Caffeine.management.create_canister({ settings = ?settings });
+			Map.add(canisterCreators, Principal.compare, reply.canister_id, caller);
 			#Ok({ block_id = 0; canister_id = reply.canister_id });
 		} catch (e) {
 			#Err(#FailedToCreate({ fee_block = null; refund_block = null; error = Error.message(e) }));
@@ -543,6 +578,7 @@ shared actor class EngineOperator(
 					settings = ?settings;
 					sender_canister_version = null;
 				});
+				Map.add(canisterCreators, Principal.compare, reply.canister_id, caller);
 				return #Ok({ result = to_candid (reply) });
 			} catch (e) {
 				return #Err(#CallFailed({ reason = Error.message(e) }));
@@ -557,6 +593,14 @@ shared actor class EngineOperator(
 			case (?reason) return #Err(#CallFailed({ reason }));
 			case null ();
 		};
+		// Checked before the hold as well, so a caller who does not control
+		// a canister can never hold it against those who do. `relayHeld`
+		// checks again under the hold, where no relayed controller change
+		// can slip in between the check and the call.
+		switch (await* controlRefusal(caller, targets)) {
+			case (?refused) return refused;
+			case null ();
+		};
 		switch (proxyLocks.hold(targets, Proxy.changesControllers(args.method))) {
 			case (?busy) return #Err(#CallFailed({ reason = "another proxy call on " # Principal.toText(busy) # " is in flight; retry once it completes" }));
 			case null ();
@@ -566,18 +610,28 @@ shared actor class EngineOperator(
 		};
 	};
 
-	/// The rest of a relayed call, its `targets` held: check the caller
-	/// controls each, then relay.
-	func relayHeld(caller : Principal, args : Proxy.ProxyArgs, targets : [Principal], managementId : Principal) : async* Proxy.ProxyResult {
+	/// Why `caller` may not act on `targets` through the proxy, if it may
+	/// not: it must be a controller of each.
+	func controlRefusal(caller : Principal, targets : [Principal]) : async* ?Proxy.ProxyResult {
 		for (t in targets.vals()) {
 			let controllers = switch (await Management.controllersOf(t)) {
 				case (#ok(cs)) cs;
-				case (#err(#Internal(m))) return #Err(#CallFailed({ reason = m }));
-				case (#err(_)) return #Err(#CallFailed({ reason = "cannot read the controllers of " # Principal.toText(t) }));
+				case (#err(#Internal(m))) return ?#Err(#CallFailed({ reason = m }));
+				case (#err(_)) return ?#Err(#CallFailed({ reason = "cannot read the controllers of " # Principal.toText(t) }));
 			};
 			if (not contains(controllers, caller)) {
-				return #Err(#CallFailed({ reason = "caller is not a controller of " # Principal.toText(t) }));
+				return ?#Err(#CallFailed({ reason = "caller is not a controller of " # Principal.toText(t) }));
 			};
+		};
+		null;
+	};
+
+	/// The rest of a relayed call, its `targets` held: check the caller
+	/// controls each, then relay.
+	func relayHeld(caller : Principal, args : Proxy.ProxyArgs, targets : [Principal], managementId : Principal) : async* Proxy.ProxyResult {
+		switch (await* controlRefusal(caller, targets)) {
+			case (?refused) return refused;
+			case null ();
 		};
 		// The awaits above let the member list and the protected set change.
 		if (not acl.hasPermission(members, caller, #CreateCanister)) return #Err(#UnauthorizedUser);
@@ -654,10 +708,18 @@ shared actor class EngineOperator(
 			func((d, source)) = { domain = ?d; source = ?source }
 		);
 		let s = Option.get(Map.get(domainFileSyncs, Principal.compare, id), DomainFiles.initSync());
+		let wanted = DomainFiles.contentHash(DomainFiles.uploads(CanisterRegistry.domainNamesOf(canisterRegistry, id), id, domainsApi.list(baseDomains)));
 		{
 			canister_id = ?id;
 			domains = ?domainsView;
-			domain_files = ?{ status = ?s.status; written_at = s.writtenAt; checked_at = s.checkedAt };
+			domain_files = ?{
+				// A write in flight settles whatever the last one found, an unsupported canister included.
+				status = ?(if (domainFileWriting == ?id) #pending else s.status);
+				written_at = s.writtenAt;
+				checked_at = s.checkedAt;
+				// A write in flight may carry names the registry has dropped since it started.
+				current = ?(s.writtenHash == ?wanted and domainFileWriting != ?id);
+			};
 		};
 	};
 
@@ -730,7 +792,8 @@ shared actor class EngineOperator(
 		};
 	};
 
-	/// Replace every platform subdomain on the engine. Platform admin (the backend) only.
+	/// Replace every platform subdomain on the engine. Platform admin (the backend) only. `BadRequest` names what was left out;
+	/// the rest is applied, so the caller reads the registry to learn where a name it moved ended up.
 	public shared ({ caller }) func setPlatformDomains(args : Types.SetPlatformDomainsArgs) : async Types.Result<()> {
 		if (not acl.isPlatformAdmin(members, caller)) return #err(#Unauthorized);
 		let ?mappings = args.mappings else return #err(#BadRequest("mappings is required"));
@@ -745,16 +808,18 @@ shared actor class EngineOperator(
 			};
 			List.add(normalized, (m.canister_id, List.toArray(names)));
 		};
-		switch (CanisterRegistry.setPlatformDomains(canisterRegistry, List.toArray(normalized))) {
-			case (#ok(changed)) {
-				queueDomainFiles<system>(changed);
-				#ok(());
-			};
-			case (#err(message)) #err(#BadRequest(message));
-		};
+		let outcome = CanisterRegistry.setPlatformDomains(
+			canisterRegistry,
+			List.toArray(normalized),
+			func(id) = protectedApi.contains(protectedCanisters, id)
+		);
+		// A refused set may still have taken names away, and the files must follow.
+		queueDomainFiles<system>(outcome.changed);
+		if (outcome.refused.size() > 0) return #err(#BadRequest(Text.join(outcome.refused.values(), "; ")));
+		#ok(());
 	};
 
-	/// Write the canister's files now, as after a deploy. Any member; `NotFound` if the registry lacks it.
+	/// Write the canister's files now, as after a deploy, or a minute after the last refresh of it. Any member; `NotFound` if the registry lacks it.
 	public shared ({ caller }) func refreshCanister(args : Types.RefreshCanisterArgs) : async Types.Result<()> {
 		if (not acl.isMember(members, caller)) return #err(#Unauthorized);
 		let ?canisterId = args.canister_id else return #err(#BadRequest("canister_id is required"));
@@ -762,8 +827,33 @@ shared actor class EngineOperator(
 		// A fresh record writes whatever the state hash says (a reinstall between the two uploads can leave a file missing
 		// behind an unchanged hash), and a write in flight records into the old one, so it cannot undo the refresh.
 		Map.add(domainFileSyncs, Principal.compare, canisterId, DomainFiles.initSync());
-		queueDomainFiles<system>([canisterId]);
+		refreshDomainFiles<system>(canisterId);
 		#ok(());
+	};
+
+	/// Forced passes on one canister start at least a minute apart; the refreshes in between share the next. Timed from when a forced pass
+	/// starts, not when it is queued, so a long queue cannot run two back to back. Unpaced, any member could keep a canister's files being
+	/// written back to back, and so keep `doProtect` refusing it.
+	func refreshDomainFiles<system>(id : Principal) {
+		if (Set.contains(domainFileRefreshWaiting, Principal.compare, id)) return;
+		let delay = DomainFiles.refreshDelay(Map.get(domainFileForcedAt, Principal.compare, id), Time.now());
+		if (delay == 0) {
+			// Already queued: that pass, once it starts, is the forced one.
+			Set.add(domainFileForced, Principal.compare, id);
+			queueDomainFiles<system>([id]);
+			return;
+		};
+		Set.add(domainFileRefreshWaiting, Principal.compare, id);
+		ignore Timer.setTimer<system>(
+			#nanoseconds(delay),
+			func() : async () {
+				Set.remove(domainFileRefreshWaiting, Principal.compare, id);
+				if (not CanisterRegistry.contains(canisterRegistry, id)) return;
+				// A sweep since the refresh may have filled the record it reset; reset it again so this pass writes too.
+				Map.add(domainFileSyncs, Principal.compare, id, DomainFiles.initSync());
+				refreshDomainFiles<system>(id);
+			}
+		);
 	};
 
 	func domainFileSync(id : Principal) : DomainFiles.Sync {
@@ -789,7 +879,7 @@ shared actor class EngineOperator(
 				// `finally` runs on a trap after an await too, so a pass that traps never blocks the next.
 				try { await* drainDomainFiles() } finally {
 					domainFileDraining := false;
-					domainFileWriting := null;
+					endDomainFilePass();
 				};
 			}
 		);
@@ -800,6 +890,8 @@ shared actor class EngineOperator(
 		label drain loop {
 			let ?id = Queue.popFront(domainFileQueue) else return;
 			Set.remove(domainFileQueued, Principal.compare, id);
+			let forced = Set.contains(domainFileForced, Principal.compare, id);
+			Set.remove(domainFileForced, Principal.compare, id);
 			if (not CanisterRegistry.contains(canisterRegistry, id)) continue drain;
 			let s = domainFileSync(id);
 			if (protectedApi.contains(protectedCanisters, id)) {
@@ -808,13 +900,21 @@ shared actor class EngineOperator(
 				continue drain;
 			};
 			domainFileWriting := ?id;
+			if (forced) Map.add(domainFileForcedAt, Principal.compare, id, Time.now());
 			let outcome = await* DomainFiles.sync(id, selfId, proxyLocks, s, CanisterRegistry.domainNamesOf(canisterRegistry, id), domainsApi.list(baseDomains));
-			domainFileWriting := null;
+			endDomainFilePass();
 			if (outcome == #gone) {
 				ignore CanisterRegistry.remove(canisterRegistry, id);
 				Map.remove(domainFileSyncs, Principal.compare, id);
 			};
 		};
+	};
+
+	func endDomainFilePass() {
+		let ?id = domainFileWriting else return;
+		domainFileWriting := null;
+		domainFilePassesEnded += 1;
+		Map.add(domainFilePassEnded, Principal.compare, id, domainFilePassesEnded);
 	};
 
 	// --- all-in-one node config ------------------------------------------
@@ -1791,9 +1891,10 @@ shared actor class EngineOperator(
 		};
 	};
 
-	/// Report a canister's status (the fields the frontend renders). Any
-	/// engine member may call it; a non-member gets `#err(#Unauthorized)`,
-	/// and a `null` `canister_id` is a `#BadRequest`.
+	/// Report a canister's status (the fields the frontend renders), and who
+	/// asked the operator to create it, when it did. Any engine member may
+	/// call it; a non-member gets `#err(#Unauthorized)`, and a `null`
+	/// `canister_id` is a `#BadRequest`.
 	public shared composite query ({ caller }) func canisterStatus(args : Types.CanisterStatusArgs) : async Types.Result<Types.CanisterStatusResult> {
 		if (not acl.isMember(members, caller)) {
 			return #err(#Unauthorized);
@@ -1837,6 +1938,7 @@ shared actor class EngineOperator(
 							request_payload_bytes_total = ?s.query_stats.request_payload_bytes_total;
 							response_payload_bytes_total = ?s.query_stats.response_payload_bytes_total;
 						};
+						created_by = Map.get(canisterCreators, Principal.compare, canisterId);
 					});
 				} catch (e) {
 					#err(#Internal(Error.message(e)));
@@ -1913,6 +2015,7 @@ shared actor class EngineOperator(
 	func doProtect(ids : [Principal]) : async Types.ProtectCanistersResponse {
 		let selfId = Principal.fromActor(self);
 		let failures = List.empty<Types.ProtectFailure>();
+		let passesBefore = domainFilePassesEnded;
 		// Precheck every canister first; only flip the set if all pass.
 		for (id in ids.vals()) {
 			switch (await Management.controllersOf(id)) {
@@ -1928,12 +2031,16 @@ shared actor class EngineOperator(
 		if (List.size(failures) > 0) {
 			return #failed({ failures = ?List.toArray(failures) });
 		};
-		// After the awaits, with none before the flip: a write that lands after the protect would bypass the proposals.
-		switch (domainFileWriting) {
-			case (?id) if (contains(ids, id)) {
+		// After the awaits, with none before the flip: a write that lands after the protect would bypass the proposals, and a pass that
+		// ended since the checks may have changed the controllers they read.
+		for (id in ids.vals()) {
+			let endedSince = switch (Map.get(domainFilePassEnded, Principal.compare, id)) {
+				case (?n) n > passesBefore;
+				case null false;
+			};
+			if (domainFileWriting == ?id or endedSince) {
 				return #err(#BadRequest("domain files are being written to " # Principal.toText(id) # "; retry shortly"));
 			};
-			case null ();
 		};
 		for (id in ids.vals()) {
 			ignore protectedApi.add(protectedCanisters, id);
@@ -1958,9 +2065,13 @@ shared actor class EngineOperator(
 					case (#err(e)) return #err(e);
 					case (#ok(cs)) cs;
 				};
+				// Re-checked on every canister: the beneficiary's role can be
+				// revoked while this loop awaits, and a governed handover
+				// must not outlive it.
+				if (not acl.hasPermission(members, beneficiary, #ManageProtectedCanisters)) return #err(#Unauthorized);
 				let next = if (contains(controllers, beneficiary)) controllers else Array.concat<Principal>(controllers, [beneficiary]);
 				let withSelf = if (contains(next, selfId)) next else Array.concat<Principal>(next, [selfId]);
-				switch (await Management.setControllers(id, withSelf)) {
+				switch (await* Management.setControllers(id, withSelf)) {
 					case (#err(e)) return #err(e);
 					case (#ok(())) {
 						ignore protectedApi.remove(protectedCanisters, id);
@@ -2012,13 +2123,14 @@ shared actor class EngineOperator(
 	//     removing protected ones. See `runAction`.
 
 	/// Stop + delete each id, then drop any that were protected from the set
-	/// (a deleted canister can no longer be controlled). Only the ids
-	/// actually deleted are pruned. Shared by the direct endpoint and the
-	/// governance executor.
+	/// (a deleted canister can no longer be controlled), and its creator. Only
+	/// the ids actually deleted are pruned. Shared by the direct endpoint and
+	/// the governance executor.
 	func doDelete(ids : [Principal]) : async Types.Result<()> {
 		let outcome = await Management.deleteCanisters(ids, Principal.fromActor(self));
 		for (id in outcome.deleted.vals()) {
 			ignore protectedApi.remove(protectedCanisters, id);
+			Map.remove(canisterCreators, Principal.compare, id);
 			ignore CanisterRegistry.remove(canisterRegistry, id);
 			Map.remove(domainFileSyncs, Principal.compare, id);
 		};
@@ -2305,7 +2417,7 @@ shared actor class EngineOperator(
 			};
 			case (#RemoveMember(args)) {
 				switch (args.principal_id) {
-					case (?target) afterRosterChange<system>(manageToResult(acl.removeMember(members, ownerAuthority, target)));
+					case (?target) revokeMember<system>(ownerAuthority, target);
 					case null #err(#BadRequest("principal_id is required"));
 				};
 			};
@@ -2371,7 +2483,7 @@ shared actor class EngineOperator(
 	/// admin set, executing any that adopt, then prunes settled history.
 	func sweepProposals() : async () {
 		for (p in governance.listOpen(govState).vals()) {
-			switch (governance.evaluate(p, currentAdmins())) {
+			switch (governance.evaluate(p, currentAdmins(), canPropose(p.proposer))) {
 				case (#adopted) await executeAdopted(p);
 				case (#settled(_)) ();
 			};
@@ -2441,7 +2553,7 @@ shared actor class EngineOperator(
 		};
 		// Lazy expiry: flip a stale-open proposal to #expired first, then
 		// reject the vote.
-		switch (governance.evaluate(p, currentAdmins())) {
+		switch (governance.evaluate(p, currentAdmins(), canPropose(p.proposer))) {
 			case (#adopted) {
 				// The proposal adopted on churn/deadline before this ballot —
 				// execute it and reject the now-moot vote.
@@ -2463,7 +2575,7 @@ shared actor class EngineOperator(
 		};
 		governance.recordVote(p, caller, ballot);
 		// Re-evaluate now that the ballot is in.
-		switch (governance.evaluate(p, currentAdmins())) {
+		switch (governance.evaluate(p, currentAdmins(), canPropose(p.proposer))) {
 			case (#adopted) await executeAdopted(p);
 			case (#settled(_)) ();
 		};
@@ -2503,7 +2615,7 @@ shared actor class EngineOperator(
 			case (?p) p;
 			case null return #err(#NotFound);
 		};
-		switch (governance.evaluate(p, currentAdmins())) {
+		switch (governance.evaluate(p, currentAdmins(), canPropose(p.proposer))) {
 			case (#adopted) await executeAdopted(p);
 			case (#settled(_)) ();
 		};

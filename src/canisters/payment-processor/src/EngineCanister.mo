@@ -14,8 +14,12 @@
 /// Errors and states are declared `opt`, so a tag added on the engine
 /// canister decodes as `null` rather than failing the call.
 
+import Array "mo:core/Array";
+import Blob "mo:core/Blob";
+import Nat "mo:core/Nat";
 import Principal "mo:core/Principal";
 import Text "mo:core/Text";
+import Sha256 "mo:sha2/Sha256";
 
 import Types "./Types";
 
@@ -268,6 +272,21 @@ module {
 	public func ledgerAccount(account : Account) : Types.LedgerAccount = {
 		owner = account.owner;
 		subaccount = ?account.subaccount;
+	};
+
+	/// The billing account the engine canister `engine` keeps for
+	/// subscription `id`, derived as it derives one (its `Subaccounts`):
+	/// `sha256("engine-canister/subaccount" · 0x01 · "billing" · id in
+	/// decimal)`. Where a purchase it answered bought landed, whatever has
+	/// become of its engine since: one gone has no `getEngineFunding` to say.
+	public func billingAccount(engine : Principal, id : Types.SubscriptionId) : Account {
+		let preimage = Array.flatten<Nat8>([
+			Blob.toArray(Text.encodeUtf8("engine-canister/subaccount")),
+			[1],
+			Blob.toArray(Text.encodeUtf8("billing")),
+			Blob.toArray(Text.encodeUtf8(Nat.toText(id)))
+		]);
+		{ owner = engine; subaccount = Sha256.fromBlob(#sha256, Array.toBlob(preimage)) };
 	};
 
 	/// Whether the engine is ending: being deleted or ended already. Its cycles

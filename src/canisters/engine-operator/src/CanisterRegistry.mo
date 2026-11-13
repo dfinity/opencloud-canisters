@@ -155,53 +155,86 @@ module {
 		};
 	};
 
-	/// Replace every platform domain; checks before it writes, and returns the canisters whose domains changed.
-	public func setPlatformDomains(r : Registry, mappings : [(Principal, [Text])]) : Outcome<[Principal]> {
+	/// What a platform set did: the canisters whose domains changed, those that lost one first, and what it left out.
+	public type PlatformOutcome = { changed : [Principal]; refused : [Text] };
+
+	/// Replace every platform domain. A name leaves the canister the set no longer maps it to even when other entries are
+	/// refused, so taking a name away never waits on an unrelated addition. Left out and reported: any move of a name a
+	/// pinned canister holds (its files change only through proposals, so its registry must not drift from them), a name
+	/// mapped to two canisters, and the additions of a canister that would go over the limits.
+	public func setPlatformDomains(r : Registry, mappings : [(Principal, [Text])], isPinned : Principal -> Bool) : PlatformOutcome {
+		let refused = List.empty<Text>();
 		let wanted = Map.empty<Text, Principal>();
+		// Names that stay exactly where they are.
+		let held = Map.empty<Text, ()>();
 		for ((id, domains) in mappings.values()) {
 			for (d in domains.values()) {
 				switch (Map.get(wanted, Text.compare, d)) {
 					case (?other) {
-						if (other != id) return #err(d # " is mapped to both " # Principal.toText(other) # " and " # Principal.toText(id));
+						if (other != id and not Map.containsKey(held, Text.compare, d)) {
+							List.add(refused, d # " is mapped to both " # Principal.toText(other) # " and " # Principal.toText(id));
+							Map.add(held, Text.compare, d, ());
+						};
 					};
 					case null Map.add(wanted, Text.compare, d, id);
 				};
 			};
 		};
-
-		// Each canister's count afterwards: its platform domains plus the owner domains none displaces.
-		let counts = Map.empty<Principal, Nat>();
-		for ((_, id) in Map.entries(wanted)) {
-			Map.add(counts, Principal.compare, id, Option.get(Map.get(counts, Principal.compare, id), 0) + 1);
-		};
 		for ((id, entry) in Map.entries(r)) {
-			for ((d, source) in Map.entries(entry.domains)) {
-				if (source == #owner and not Map.containsKey(wanted, Text.compare, d)) {
-					Map.add(counts, Principal.compare, id, Option.get(Map.get(counts, Principal.compare, id), 0) + 1);
+			if (isPinned(id)) {
+				for ((d, source) in Map.entries(entry.domains)) {
+					let moves = switch (source, Map.get(wanted, Text.compare, d)) {
+						case (_, ?target) target != id;
+						case (#platform, null) true;
+						case (#owner, null) false;
+					};
+					if (moves and not Map.containsKey(held, Text.compare, d)) {
+						List.add(refused, d # " stays on " # Principal.toText(id) # ": a protected canister changes only through proposals");
+						Map.add(held, Text.compare, d, ());
+					};
 				};
 			};
 		};
-		var newEntries = 0;
-		for ((id, count) in Map.entries(counts)) {
-			if (count > MAX_DOMAINS_PER_CANISTER) {
-				return #err("canister " # Principal.toText(id) # " would hold more than " # Nat.toText(MAX_DOMAINS_PER_CANISTER) # " domains");
-			};
-			if (not Map.containsKey(r, Principal.compare, id)) newEntries += 1;
+		for (d in Map.keys(held)) Map.remove(wanted, Text.compare, d);
+
+		// Each canister's count afterwards: the names wanted on it, the ones held where they are, and the owner domains none displaces.
+		let counts = Map.empty<Principal, Nat>();
+		func count(id : Principal) {
+			Map.add(counts, Principal.compare, id, Option.get(Map.get(counts, Principal.compare, id), 0) + 1);
 		};
-		if (Map.size(r) + newEntries > MAX_CANISTERS) {
-			return #err("the engine would hold domains for more than " # Nat.toText(MAX_CANISTERS) # " canisters");
+		for ((_, id) in Map.entries(wanted)) count(id);
+		for ((id, entry) in Map.entries(r)) {
+			for ((d, source) in Map.entries(entry.domains)) {
+				if (Map.containsKey(held, Text.compare, d) or (source == #owner and not Map.containsKey(wanted, Text.compare, d))) count(id);
+			};
+		};
+		let overLimit = Map.empty<Principal, ()>();
+		var newEntries = 0;
+		for ((id, n) in Map.entries(counts)) {
+			if (n > MAX_DOMAINS_PER_CANISTER) {
+				List.add(refused, "canister " # Principal.toText(id) # " would hold more than " # Nat.toText(MAX_DOMAINS_PER_CANISTER) # " domains");
+				Map.add(overLimit, Principal.compare, id, ());
+			} else if (not Map.containsKey(r, Principal.compare, id)) newEntries += 1;
+		};
+		let capped = Map.size(r) + newEntries > MAX_CANISTERS;
+		if (capped) List.add(refused, "the engine would hold domains for more than " # Nat.toText(MAX_CANISTERS) # " canisters");
+		func admitted(id : Principal) : Bool {
+			not Map.containsKey(overLimit, Principal.compare, id) and (not capped or Map.containsKey(r, Principal.compare, id));
 		};
 
-		// A domain wanted on the same canister stays (an owner one just changes source); the rest go.
-		let changed = Map.empty<Principal, ()>();
+		// A name wanted on the same canister stays (an owner one just changes source), a held one stays; the rest go.
+		let lost = Map.empty<Principal, ()>();
+		let gained = Map.empty<Principal, ()>();
 		let drops = List.empty<(Principal, Text)>();
 		for ((id, entry) in Map.entries(r)) {
 			for ((d, source) in Map.entries(entry.domains)) {
-				let keep = switch (source, Map.get(wanted, Text.compare, d)) {
-					case (_, ?target) target == id;
-					case (#platform, null) false;
-					case (#owner, null) true;
-				};
+				let keep = Map.containsKey(held, Text.compare, d) or (
+					switch (source, Map.get(wanted, Text.compare, d)) {
+						case (_, ?target) target == id;
+						case (#platform, null) false;
+						case (#owner, null) true;
+					}
+				);
 				if (not keep) List.add(drops, (id, d));
 			};
 		};
@@ -209,31 +242,36 @@ module {
 			switch (Map.get(r, Principal.compare, id)) {
 				case (?entry) {
 					Map.remove(entry.domains, Text.compare, d);
-					Map.add(changed, Principal.compare, id, ());
+					Map.add(lost, Principal.compare, id, ());
 				};
 				case null ();
 			};
 		};
 
 		for ((d, id) in Map.entries(wanted)) {
-			let entry = switch (Map.get(r, Principal.compare, id)) {
-				case (?e) e;
-				case null {
-					let e : Entry = { domains = Map.empty<Text, DomainSource>() };
-					Map.add(r, Principal.compare, id, e);
-					e;
+			if (admitted(id)) {
+				let entry = switch (Map.get(r, Principal.compare, id)) {
+					case (?e) e;
+					case null {
+						let e : Entry = { domains = Map.empty<Text, DomainSource>() };
+						Map.add(r, Principal.compare, id, e);
+						e;
+					};
 				};
-			};
-			switch (Map.get(entry.domains, Text.compare, d)) {
-				case (?#platform) ();
-				case (?#owner) Map.add(entry.domains, Text.compare, d, #platform);
-				case null {
-					Map.add(entry.domains, Text.compare, d, #platform);
-					Map.add(changed, Principal.compare, id, ());
+				switch (Map.get(entry.domains, Text.compare, d)) {
+					case (?#platform) ();
+					case (?#owner) Map.add(entry.domains, Text.compare, d, #platform);
+					case null {
+						Map.add(entry.domains, Text.compare, d, #platform);
+						if (not Map.containsKey(lost, Principal.compare, id)) Map.add(gained, Principal.compare, id, ());
+					};
 				};
 			};
 		};
-		#ok(Iter.toArray(Map.keys(changed)));
+		{
+			changed = Array.concat(Iter.toArray(Map.keys(lost)), Iter.toArray(Map.keys(gained)));
+			refused = List.toArray(refused);
+		};
 	};
 
 	public func remove(r : Registry, canisterId : Principal) : Bool = Map.delete(r, Principal.compare, canisterId);

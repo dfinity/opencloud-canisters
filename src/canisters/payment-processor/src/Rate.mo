@@ -20,9 +20,16 @@ module {
 		fetched_at : Types.Timestamp;
 	};
 
-	/// How often the rate (and the promotion codes) are fetched again, and how
-	/// old a fetch an update prices with before it fetches one of its own.
+	/// How often the rate is fetched again, and how old a fetch an update
+	/// prices with before it fetches one of its own.
 	public let REFRESH_SECONDS : Nat = 900;
+
+	/// How often the promotion codes are read again. Each page is an HTTPS
+	/// outcall billed on its response cap, not on what Stripe sends, so the
+	/// rate's cadence cost about 40% of the processor's cycles. A code made by
+	/// hand on Stripe is quotable within this; one the processor issues itself
+	/// is added to the catalogue as it is made.
+	public let CATALOGUE_REFRESH_SECONDS : Nat = 3_600;
 
 	/// How old a rate may be before the processor stops pricing with it, on
 	/// either clock: three of the engine canister's hourly reads missed, or

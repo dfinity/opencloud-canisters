@@ -1,5 +1,5 @@
 /// What a user's own reservations may hold, and how soon a user who keeps
-/// cancelling them may reserve again (`reserveEngine`): what keeps one
+/// cancelling them may reserve again (`quoteEngine`): what keeps one
 /// principal from holding the marketplace's nodes behind quotes it never
 /// pays. The limits are a platform admin's setting (`setReservationLimits`);
 /// a platform admin reserving for an owner is not bound by them.

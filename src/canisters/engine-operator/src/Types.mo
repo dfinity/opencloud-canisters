@@ -323,6 +323,8 @@ module {
 		status : ?DomainFilesStatus;
 		written_at : ?Int;
 		checked_at : ?Int;
+		/// The files last written hold the domains of the record; false until the first write after an upgrade.
+		current : ?Bool;
 	};
 
 	public type CanisterRecord = {
@@ -484,8 +486,9 @@ module {
 	};
 
 	/// `canisterStatus` result — the fields the frontend renders, drawn from
-	/// the management canister's `canister_status`. Every field is `opt` per
-	/// the wrapper convention; the operator populates them all.
+	/// the management canister's `canister_status`, plus `created_by`. Every
+	/// field is `opt` per the wrapper convention; the operator populates them
+	/// all but `created_by`.
 	public type CanisterStatusResult = {
 		status : ?CanisterStatus;
 		cycles : ?Nat;
@@ -501,6 +504,10 @@ module {
 		environment_variables : ?[EnvironmentVariable];
 		memory_metrics : ?MemoryMetrics;
 		query_stats : ?QueryStats;
+		/// The caller of the `create_canister` or `proxy` call through which
+		/// the operator created the canister. `null` for a canister it did
+		/// not create, or created before it kept a record.
+		created_by : ?Principal;
 	};
 
 	/// `canisterMetrics` argument — the canister to report on.

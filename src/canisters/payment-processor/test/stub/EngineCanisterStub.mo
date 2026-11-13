@@ -126,9 +126,9 @@ persistent actor self {
 		reserved := Array.concat(Array.filter<Types.SubscriptionId>(reserved, func r = r != id), [id]);
 	};
 
-	/// A reservation for an engine, as `reserveEngine` makes one, standing
+	/// A reservation for an engine, as `quoteEngine` makes one, standing
 	/// two hours.
-	public func reserveEngine(id : Types.SubscriptionId, engineId : Types.EngineId) : async () {
+	public func quoteEngine(id : Types.SubscriptionId, engineId : Types.EngineId) : async () {
 		reserved := Array.concat(Array.filter<Types.SubscriptionId>(reserved, func r = r != id), [id]);
 		reservedEngines := Array.concat(Array.filter<(Types.EngineId, Types.SubscriptionId)>(reservedEngines, func(e, _) = e != engineId), [(engineId, id)]);
 		setEnd(engineId, ?Int.toInt64(Time.now() + 2 * 3_600_000_000_000));
@@ -219,6 +219,10 @@ persistent actor self {
 	/// `getEngineFunding` answers it `#ReadyToCreate`, and asked again it is
 	/// answered bought, as the real canister answers a repeat.
 	var bought : [(Types.SubscriptionId, Nat)] = [];
+	/// The same by engine and deduplication time, kept once its subscription
+	/// is forgotten: a purchase asked again after its engine went is still
+	/// answered bought, as the real canister keeps a bought purchase for good.
+	var boughtEngines : [(Types.EngineId, ?Nat64, Types.SubscriptionId, Nat)] = [];
 	var buyAnswer : BuyAnswer = #bought;
 
 	public func setLedger(id : Principal) : async () {
@@ -252,6 +256,10 @@ persistent actor self {
 			case (?block) return #bought({ subscription_id = id; block });
 			case null ();
 		};
+		for ((e, t, s, block) in boughtEngines.vals()) if (e == args.engine_id and t == args.created_at_time) return #bought({
+			subscription_id = s;
+			block;
+		});
 		let loseReply = buyAnswer == #lostReply;
 		switch (buyAnswer) {
 			case (#trap) Runtime.trap("buyEngine fails");
@@ -282,6 +290,7 @@ persistent actor self {
 			case (#Err e) return #transfer_failed(e);
 		};
 		bought := Array.concat(bought, [(id, block)]);
+		boughtEngines := Array.concat(boughtEngines, [(args.engine_id, args.created_at_time, id, block)]);
 		if (loseReply) {
 			// Kept past this await; the trap after it only fails the call.
 			await async ();

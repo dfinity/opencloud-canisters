@@ -74,7 +74,15 @@ is served from beyond its default URL, each with a source.
 - `#platform` — a subdomain of the engine's platform domain
   (`www.<engine>--<slug>.opencloud.me`). The backend owns these and sends the
   whole set with `setPlatformDomains` (platform admin only); a tenant cannot
-  remove one.
+  remove one. A name leaves the canister the set no longer maps it to even
+  when other entries are refused. A protected canister keeps its names, since
+  its files change only through proposals: a set that moves or drops one is
+  refused for that name (`BadRequest`), as are a name on two canisters and the
+  additions of a canister that would go over the limits below; the rest is
+  applied. A record's `domain_files.current` says whether the files last
+  written hold its domains (false while a write is in flight), so the backend moves a name in its gateway routing
+  table only once `getCanisterRegistry` shows it off its previous canister and
+  that canister's files rewritten.
 - `#owner` — a domain of the tenant's own (`app.example.com`), added and
   removed with `addCanisterDomain` / `removeCanisterDomain` by the owner, an
   admin or the platform admin. Refused for a name at or under the engine's own
@@ -105,17 +113,21 @@ whatever the app's bundle ships:
 and its `authorize` list, both checked with `ic0.is_controller`, which counts
 only the `controllers` list, not the operator's subnet-admin rights. So when
 the canister refuses it as unauthorized, the operator adds itself to the
-controllers (`canister_status`, then `update_settings` with the same list plus
+controllers (`canister_info`, then `update_settings` with the same list plus
 itself, holding the canister in `Proxy.Locks` so a relayed `update_settings`
 can't land in between; `#busy` while a `proxy` call holds it) and writes again.
-It stays one: a reinstall wipes the files and the `authorize` list but keeps
+A change made straight on the management canister can still land between the
+read and the write, so the operator then reads the canister's history: if
+another controller change came in between, its write undid it, and it puts
+that list back (unless the controllers changed again since) and stops at
+`#failed` until the next sweep. It stays one: a reinstall wipes the files and the `authorize` list but keeps
 the controllers. A canister that deploys by proposal (`governance()` names an
 approver) changes its controllers only by proposal, so there the operator stops
 at `#governed`.
 
 Nor does the operator write into a protected canister: it is reported
 `#governed`, and `protectCanisters` refuses a canister whose files are being
-written at that moment. A canister that no longer exists (a
+written at that moment, or were while it checked the controllers. A canister that no longer exists (a
 `destination_invalid` reject) is forgotten, entry and all.
 
 ### When
@@ -124,12 +136,15 @@ One pass drains a queue, one canister at a time in the order queued
 (`drainDomainFiles`); a canister queued again waits at the back. Queued: the
 canisters a change touched; a canister named by `refreshCanister` (any member;
 the console calls it after a deploy, which deletes the files unless its
-`_preserve` names them), which writes its files whatever the state hash says;
-and every entry once after each install and upgrade, then every 10 minutes.
+`_preserve` names them), which writes its files whatever the state hash says,
+at once or, within a minute of the start of the last pass a refresh forced on
+that canister, at the end of that minute (refreshes in between share that one
+pass); and every entry once after each install and upgrade, then every 10
+minutes.
 
 A pass asks `version()` until the canister has taken a write, and leaves one
-older than 0.4.3 `#unsupported` for an hour (`refreshCanister` asks again at
-once). If the files equal those last written and `state_hash()` equals what
+older than 0.4.3 `#unsupported` for an hour (`refreshCanister` asks again
+sooner). If the files equal those last written and `state_hash()` equals what
 that write returned, nothing changed or deployed since and nothing is written;
 otherwise both files are written.
 
@@ -308,6 +323,9 @@ member:
   the other. Only `proxy` calls and the domain-files controller change are
   serialized: a controller change made straight on the management canister
   still races a relayed call in flight.
+- The controllers are also checked once before the hold, so a caller who does
+  not control a canister never holds it against those who do. That costs one
+  more `canister_status` per relayed call.
 - The operator itself and protected canisters are always refused.
 - `cycles` is ignored: a Free-schedule engine charges nothing.
 
@@ -434,6 +452,11 @@ Key points for maintainers:
   ballots counted: a removed admin ballot stays in the breakdown and no
   longer counts, so removing admins, which lowers the threshold, cannot
   carry a proposal on their votes.
+- **A proposal goes with its proposer's role.** Removing a member (direct
+  or by proposal) cancels their open proposals, and `Governance.evaluate`
+  cancels any open proposal whose proposer no longer holds a proposing
+  role: adopted, it would run with the owner's authority, and an
+  `unprotect_canisters` one would hand canisters to the proposer.
 - **Per-action policies** (`none` / `N approvals` / `majority` /
   `unanimous`): a default table lives in `Actions.mo`; per-engine overrides
   are stored and settable by super users (`setActionPolicy`).
@@ -487,6 +510,23 @@ through `handle_ic00_request`), so the operator forwards them from its own
 the reply is not certified. A composite query can only inspect canisters
 hosted on the operator's own subnet, which is exactly the fleet these
 methods target.
+
+### Who created a canister
+
+`canisterStatus` also returns `created_by`: the caller of the
+`create_canister` or `proxy` call through which the operator created the
+canister. The operator records it when the management canister answers,
+keeps it in stable state (`canisterCreators`, the `AddCanisterCreators`
+migration) and drops it when `deleteCanisters` or a `DeleteCanisters`
+proposal deletes the canister. A canister created another way (by a subnet
+admin straight on the management canister, or by another canister), or
+before an operator kept the record, has none.
+
+A canister's controllers and environment variables, `__META_*` included,
+say whatever its controller sets them to. `created_by` is written by the
+operator alone, so the console uses it to tell which canisters of an app
+came from the same principal before it lets one of them name the app, open
+it or receive its domain.
 
 ## OQL
 
@@ -857,7 +897,8 @@ enhanced-migration chain in `src/migrations/` (built with
   "Inference") → `20261110_000000_AddCanisterRegistry` (adds
   `canisterRegistry`, see "Canister registry and domain files"; its type is
   spelled out in the migration so a later change to the entry arrives as a
-  migration of its own).
+  migration of its own) → `20261113_153605_AddCanisterCreators` (adds
+  `canisterCreators`, see "Who created a canister").
 - The migration chain only mints/evolves stable fields. Governance's
   heap⇄stored conversion additionally uses a `system func preupgrade`
   (serialize heap → stored) plus an actor-body rebuild (stored → heap);

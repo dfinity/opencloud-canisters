@@ -30,7 +30,8 @@
 ///     whole, before it is funded, and its quote holds its nodes from every
 ///     other engine only once its account covers it ([engineQuoteHolds]):
 ///     unpaid, the nodes stay on the market, and the first buyer to pay gets
-///     them. `buyEngine` pays for one and starts it in one call. An addition
+///     them. Paid after another engine took one of them, it can never be
+///     built there and holds none of the others (`Lifecycle`). `buyEngine` pays for one and starts it in one call. An addition
 ///     to a running engine is reserved on a quote of its own, which holds its
 ///     nodes until the join consumes it. A lapsed quote holds nothing from
 ///     the instant it lapses ([heldNodeIdsExcept]), whether or not anything
@@ -60,7 +61,7 @@ module {
 	public let CYCLE_DAYS : Nat = 30;
 	/// The protocol floor: the day-checks a joining node is paid for whatever
 	/// the buyer does next, and therefore the free balance a join has to prove
-	/// — at activation (`reserveEngine`'s `quote.required`) exactly as on a
+	/// — at activation (`quoteEngine`'s `quote.required`) exactly as on a
 	/// later join. How much runway a buyer deposits above it is the backend's
 	/// business, not the protocol's.
 	public let GUARANTEE_DAYS : Nat = 7;

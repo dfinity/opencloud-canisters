@@ -23,6 +23,16 @@ func isErr<T>(o : CanisterRegistry.Outcome<T>) : Bool {
 	switch (o) { case (#err(_)) true; case (#ok(_)) false };
 };
 
+func nonePinned(_ : Principal) : Bool = false;
+
+func setPlatform(r : CanisterRegistry.Registry, mappings : [(Principal, [Text])]) : [Principal] {
+	let outcome = CanisterRegistry.setPlatformDomains(r, mappings, nonePinned);
+	if (outcome.refused.size() > 0) Runtime.trap("expected the whole set, got: " # Text.join(outcome.refused.values(), "; "));
+	outcome.changed;
+};
+
+func sameIds(a : [Principal], b : [Principal]) : Bool = Array.sort(a, Principal.compare) == Array.sort(b, Principal.compare);
+
 // A domain is lowercased; anything but a plain FQDN is refused.
 do {
 	assert ok(CanisterRegistry.normalizeDomain("App.Example.COM")) == "app.example.com";
@@ -88,30 +98,68 @@ do {
 	ignore ok(CanisterRegistry.addOwnerDomain(r, other, "www.shop.example"));
 	ignore ok(CanisterRegistry.addOwnerDomain(r, app, "blog.shop.example"));
 
-	let changed = ok(CanisterRegistry.setPlatformDomains(r, [(app, ["www.shop.example", "blog.shop.example"])]));
-	assert changed == [app, other] or changed == [other, app];
+	let changed = setPlatform(r, [(app, ["www.shop.example", "blog.shop.example"])]);
+	assert sameIds(changed, [app, other]);
 	assert CanisterRegistry.domainsOf(r, app) == [("blog.shop.example", #platform), ("www.shop.example", #platform)];
 	assert CanisterRegistry.domainNamesOf(r, other) == [];
 
 	// The same set again changes nothing.
-	assert ok(CanisterRegistry.setPlatformDomains(r, [(app, ["www.shop.example", "blog.shop.example"])])) == [];
+	assert setPlatform(r, [(app, ["www.shop.example", "blog.shop.example"])]) == [];
 
 	// A platform domain cannot be removed as the tenant's own.
 	assert isErr(CanisterRegistry.removeOwnerDomain(r, app, "www.shop.example"));
 
-	// Moving one: both canisters change; dropping all: the holder changes, and
-	// its entry stays.
-	let moved = ok(CanisterRegistry.setPlatformDomains(r, [(app, ["blog.shop.example"]), (other, ["www.shop.example"])]));
-	assert moved == [app, other] or moved == [other, app];
-	assert ok(CanisterRegistry.setPlatformDomains(r, [])).size() == 2;
+	// Moving one: both canisters change, the one that lost it first, so its
+	// files drop the name before the other's take it; dropping all: the holder
+	// changes, and its entry stays.
+	assert setPlatform(r, [(app, ["blog.shop.example"]), (other, ["www.shop.example"])]) == [app, other];
+	assert setPlatform(r, [(other, ["blog.shop.example"]), (app, ["www.shop.example"])]) == [app, other];
+	assert setPlatform(r, []).size() == 2;
 	assert CanisterRegistry.contains(r, app) and CanisterRegistry.domainNamesOf(r, app) == [];
 };
 
-// A refused platform set changes nothing.
+// A pinned (protected) canister keeps its names: moving or dropping one is
+// refused, while the rest of the set applies and it may still gain a name.
+do {
+	let r = CanisterRegistry.empty();
+	let third = Principal.fromText("rrkah-fqaaa-aaaaa-aaaaq-cai");
+	ignore setPlatform(r, [(app, ["www.shop.example"]), (other, ["blog.shop.example"])]);
+	ignore ok(CanisterRegistry.addOwnerDomain(r, app, "app.example.com"));
+	func appPinned(id : Principal) : Bool = id == app;
+
+	let moved = CanisterRegistry.setPlatformDomains(r, [(other, ["www.shop.example"]), (third, ["new.shop.example"])], appPinned);
+	assert moved.refused.size() == 1 and Text.contains(moved.refused[0], #text "www.shop.example");
+	assert CanisterRegistry.domainsOf(r, app) == [("app.example.com", #owner), ("www.shop.example", #platform)];
+	// The unrelated parts went through: other lost its name, third gained one.
+	assert CanisterRegistry.domainNamesOf(r, other) == [];
+	assert CanisterRegistry.domainNamesOf(r, third) == ["new.shop.example"];
+	assert sameIds(moved.changed, [other, third]);
+
+	// Dropping it is refused too, and so is taking its own domain; third, no
+	// longer mapped, loses its name.
+	let dropped = CanisterRegistry.setPlatformDomains(r, [(other, ["app.example.com"])], appPinned);
+	assert dropped.refused.size() == 2 and dropped.changed == [third];
+	assert CanisterRegistry.domainsOf(r, app) == [("app.example.com", #owner), ("www.shop.example", #platform)];
+	assert CanisterRegistry.domainNamesOf(r, other) == [] and CanisterRegistry.domainNamesOf(r, third) == [];
+
+	// Gaining a name is fine.
+	let gained = CanisterRegistry.setPlatformDomains(r, [(app, ["www.shop.example", "two.shop.example"])], appPinned);
+	assert gained.refused == [] and gained.changed == [app];
+	assert CanisterRegistry.domainNamesOf(r, app) == ["app.example.com", "two.shop.example", "www.shop.example"];
+};
+
+// A refused entry changes nothing of its own, but names leave the canisters
+// the set no longer maps them to.
 do {
 	let r = CanisterRegistry.empty();
 	ignore ok(CanisterRegistry.addOwnerDomain(r, app, "app.example.com"));
-	assert isErr(CanisterRegistry.setPlatformDomains(r, [(app, ["a.shop.example"]), (other, ["a.shop.example"])]));
+	ignore setPlatform(r, [(other, ["old.shop.example", "a.shop.example"])]);
+	let both = CanisterRegistry.setPlatformDomains(r, [(app, ["a.shop.example"]), (other, ["a.shop.example"])], nonePinned);
+	assert both.refused.size() == 1;
+	// The contested name stays where it was; the one no longer mapped goes.
+	assert CanisterRegistry.domainNamesOf(r, other) == ["a.shop.example"];
+	assert CanisterRegistry.domainsOf(r, app) == [("app.example.com", #owner)];
+	assert both.changed == [other];
 	let eleven = [
 		"p0.shop.example",
 		"p1.shop.example",
@@ -124,9 +172,14 @@ do {
 		"p8.shop.example",
 		"p9.shop.example"
 	];
-	// Ten platform domains plus the tenant's one is eleven.
-	assert isErr(CanisterRegistry.setPlatformDomains(r, [(app, eleven)]));
+	// Ten platform domains plus the tenant's one is eleven: none is added, while
+	// the names other no longer has, a.shop.example among them, still go.
+	let over = CanisterRegistry.setPlatformDomains(r, [(app, Array.concat(eleven, ["a.shop.example"]))], nonePinned);
+	assert over.refused.size() == 1 and over.changed == [other];
 	assert CanisterRegistry.domainsOf(r, app) == [("app.example.com", #owner)];
+	assert CanisterRegistry.domainNamesOf(r, other) == [];
+	// Within the limit it all lands.
+	assert setPlatform(r, [(app, ["a.shop.example"])]) == [app];
 };
 
 // The files: one domain per line; the origins as JSON, the engine's

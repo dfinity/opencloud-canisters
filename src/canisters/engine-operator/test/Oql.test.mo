@@ -56,7 +56,7 @@ let registry = Oql.registry({
 				{ domain = ?"shop.example.com"; source = ?#owner },
 				{ domain = ?"shop.eng.opencloud.org"; source = ?#platform }
 			];
-			domain_files = ?{ status = ?#synced; written_at = ?5; checked_at = ?6 };
+			domain_files = ?{ status = ?#synced; written_at = ?5; checked_at = ?6; current = ?true };
 		},
 		{
 			canister_id = ?broken;
@@ -65,6 +65,7 @@ let registry = Oql.registry({
 				status = ?#failed("no certified assets");
 				written_at = null;
 				checked_at = ?7;
+				current = ?false;
 			};
 		}
 	];

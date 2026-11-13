@@ -94,7 +94,15 @@ before it was dropped.)
   (`buysInDoubt`, migration `20261111_000000_PurchasesInDoubt`): a call
   whose answer never comes may have bought the engine, so until the same
   request answers again the order is neither refused for the float nor
-  released, and a capture that gives up meanwhile leaves it for a person. Then it **captures** the payment intent
+  released, and a capture that gives up meanwhile leaves it for a person.
+  The capture and the delivery of a paid purchase ask that request again
+  first, before they read the engine or the payment intent: an engine since
+  deleted or gone, or a card Stripe since released, never cancels, refunds
+  or pays again an order whose cycles landed. Bought, a paid one is funded
+  at the purchase's block, its billing account derived from the
+  subscription the answer names when the engine is gone
+  (`EngineCanister.billingAccount`); an authorized one is captured, or left
+  for a person when its engine is gone or its card released. Then it **captures** the payment intent
   (`POST /v1/payment_intents/{id}/capture`, a key per attempt): the
   capture's answer is the confirmation, and the order is `#paid` and funded.
   Funds added to a running engine are captured first and their cycles sent

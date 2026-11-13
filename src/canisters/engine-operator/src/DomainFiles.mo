@@ -2,7 +2,10 @@
 
 import Array "mo:core/Array";
 import Error "mo:core/Error";
+import Int "mo:core/Int";
+import Nat "mo:core/Nat";
 import Nat32 "mo:core/Nat32";
+import Nat64 "mo:core/Nat64";
 import Principal "mo:core/Principal";
 import Text "mo:core/Text";
 import Time "mo:core/Time";
@@ -31,6 +34,17 @@ module {
 
 	/// 1 h before asking an unsupported canister again.
 	public let UNSUPPORTED_RECHECK_NS : Int = 3_600_000_000_000;
+
+	/// 1 min between the starts of two passes `refreshCanister` forces on one canister.
+	public let REFRESH_INTERVAL_NS : Int = 60_000_000_000;
+
+	/// How long a refresh at `now` waits for its pass, the last forced one having started at `last`: none once a minute has gone by.
+	public func refreshDelay(last : ?Int, now : Int) : Nat {
+		switch (last) {
+			case (?at) if (now - at < REFRESH_INTERVAL_NS) Int.abs(at + REFRESH_INTERVAL_NS - now) else 0;
+			case null 0;
+		};
+	};
 
 	// --- the asset canister, as the operator calls it --------------------------
 
@@ -186,9 +200,76 @@ module {
 		#ok(last);
 	};
 
+	/// At most the IC keeps of a canister's history, and so of what `canister_info` answers.
+	public let HISTORY_CHANGES : Nat64 = 20;
+
+	/// What the canister's history says of the operator's write of `written`, made on the controllers it read at change count `before`.
+	public type ControllerWrite = {
+		/// No other controller change landed between the read and the write.
+		#kept;
+		/// One did, and the write replaced the `controllers` it set; `latest` while nothing changed them since.
+		#replaced : { controllers : [Principal]; latest : Bool };
+		/// The history no longer reaches back to the read, or lacks the write.
+		#unknown;
+	};
+
+	func sameSet(a : [Principal], b : [Principal]) : Bool {
+		a.size() == b.size() and Array.all<Principal>(a, func(p) = Array.any<Principal>(b, func(q) = q == p));
+	};
+
+	func isFrom(origin : Management.ChangeOrigin, id : Principal) : Bool {
+		switch (origin) {
+			case (#from_canister({ canister_id })) canister_id == id;
+			case (#from_user(_)) false;
+		};
+	};
+
+	public func checkControllerWrite(info : Management.CanisterInfoResult, before : Nat64, selfId : Principal, written : [Principal]) : ControllerWrite {
+		if (info.total_num_changes < before) return #unknown;
+		let since = Nat64.toNat(info.total_num_changes - before);
+		let recent = info.recent_changes;
+		if (since > recent.size()) return #unknown;
+		var replaced : ?[Principal] = null;
+		var ours = false;
+		var after = false;
+		for (change in Array.sliceToArray<Management.Change>(recent, recent.size() - since, recent.size()).values()) {
+			let set : ?[Principal] = switch (change.details) {
+				case (?#controllers_change({ controllers })) ?controllers;
+				case (?#settings_change({ controllers })) controllers;
+				case null null;
+			};
+			switch (set) {
+				case (?controllers) {
+					if (ours) {
+						after := true;
+					} else if (isFrom(change.origin, selfId) and sameSet(controllers, written)) {
+						ours := true;
+					} else {
+						replaced := ?controllers;
+					};
+				};
+				case null ();
+			};
+		};
+		if (not ours) return #unknown;
+		switch (replaced) {
+			case (?controllers) #replaced({ controllers; latest = not after });
+			case null #kept;
+		};
+	};
+
+	let CONTROLLERS_MOVED = "the canister's controllers changed while the operator joined them; it tries again at the next sweep";
+
+	let CONTROLLERS_KEPT_MOVING = "the canister's controllers kept changing while the operator put back what its write replaced; check them";
+
+	/// How many times the operator puts back a list its own write replaced before it stops and reports.
+	let MAX_WRITES_BACK = 3;
+
 	/// Add `selfId` to the canister's controllers, keeping the others: a subnet admin may, but `ic0.is_controller` counts only the list.
 	/// Not to a by-proposal canister, whose controllers change only by proposal.
-	/// Holds the canister in `locks` from the read to the write, so a relayed `update_settings` can't land in between.
+	/// Holds the canister in `locks` from the read to the check, so a relayed `update_settings` can't land in between. A change made straight
+	/// on the management canister still can: the history shows it, and the operator puts back what its write replaced (checking each write back the same way) rather than keep a list
+	/// read before it.
 	func becomeController(canister : AssetCanister, canisterId : Principal, selfId : Principal, locks : Proxy.Locks) : async* {
 		#ok;
 		#err : Status;
@@ -199,25 +280,50 @@ module {
 			return #err(classify(Error.code(e), Error.message(e)));
 		};
 		if (locks.hold([canisterId], true) != null) return #err(#busy);
-		let result = try {
-			switch (await Management.controllersOf(canisterId)) {
-				case (#ok(controllers)) {
-					if (Array.any<Principal>(controllers, func(c) = c == selfId)) {
-						#ok(());
-					} else {
-						await Management.setControllers(canisterId, Array.concat<Principal>(controllers, [selfId]));
+		try {
+			let read = switch (await* Management.canisterInfo(canisterId, 0)) {
+				case (#ok(info)) info;
+				case (#err(e)) return #err(cannotJoin(e));
+			};
+			if (Array.any<Principal>(read.controllers, func(c) = c == selfId)) return #ok;
+			let written = Array.concat<Principal>(read.controllers, [selfId]);
+			switch (await* Management.setControllers(canisterId, written)) {
+				case (#ok(())) ();
+				case (#err(e)) return #err(cannotJoin(e));
+			};
+			// Each write back is checked like the first: it too can land after a change it then replaces.
+			var last = written;
+			var before = read.total_num_changes;
+			var restoring = false;
+			for (writesBack in Nat.range(0, MAX_WRITES_BACK + 1)) {
+				let after = switch (await* Management.canisterInfo(canisterId, HISTORY_CHANGES)) {
+					case (#ok(info)) info;
+					case (#err(e)) return #err(#failed("could not read the canister's history after changing its controllers: " # Types.errorText(e)));
+				};
+				switch (checkControllerWrite(after, before, selfId, last)) {
+					case (#kept) return if (restoring) #err(#failed(CONTROLLERS_MOVED)) else #ok;
+					case (#replaced({ latest = false })) return #err(#failed(CONTROLLERS_MOVED));
+					case (#unknown) return #err(#failed(CONTROLLERS_MOVED));
+					case (#replaced({ controllers; latest = true })) {
+						// The last round only checks: a write back after it would go unchecked.
+						if (writesBack == MAX_WRITES_BACK) return #err(#failed(CONTROLLERS_KEPT_MOVING));
+						switch (await* Management.setControllers(canisterId, controllers)) {
+							case (#ok(())) ();
+							case (#err(e)) return #err(#failed(CONTROLLERS_MOVED # "; putting them back failed: " # Types.errorText(e)));
+						};
+						last := controllers;
+						before := after.total_num_changes;
+						restoring := true;
 					};
 				};
-				case (#err(e)) #err(e);
 			};
+			#err(#failed(CONTROLLERS_KEPT_MOVING));
 		} finally {
 			locks.release([canisterId]);
 		};
-		switch (result) {
-			case (#ok(())) #ok;
-			case (#err(e)) #err(#failed("could not become a controller of the canister: " # Types.errorText(e)));
-		};
 	};
+
+	func cannotJoin(e : Types.Error) : Status = #failed("could not become a controller of the canister: " # Types.errorText(e));
 
 	/// Bring `canisterId`'s files in line with `domains`, as `selfId`; never traps.
 	public func sync(canisterId : Principal, selfId : Principal, locks : Proxy.Locks, s : Sync, domains : [Text], baseDomains : [Text]) : async* Outcome {
@@ -264,7 +370,11 @@ module {
 		};
 		let last = switch (written) {
 			case (#ok(l)) l;
-			case (#err(r)) return failure(s, r);
+			case (#err(r)) {
+				// An upload with no clear answer may have landed, so what the canister serves is unknown.
+				s.writtenHash := null;
+				return failure(s, r);
+			};
 		};
 		s.writtenHash := ?hash;
 		s.stateHash := last;

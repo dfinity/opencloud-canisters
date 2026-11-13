@@ -557,7 +557,9 @@ module {
 		/// is flipped to `#adopted` (with `decided_at_ns`) and `#adopted` is
 		/// returned so `main.mo` executes it; otherwise the settled/unchanged
 		/// status is returned. A non-`#open` proposal is a no-op `#settled`.
-		public func evaluate(p : Proposal, currentAdmins : [Principal]) : Decision {
+		/// `proposerMayPropose` is whether the proposer still holds a role
+		/// that may submit proposals (`main.mo` reads it from the ACL).
+		public func evaluate(p : Proposal, currentAdmins : [Principal], proposerMayPropose : Bool) : Decision {
 			if (p.status != #open) return #settled(p.status);
 
 			let now = Time.now();
@@ -570,20 +572,30 @@ module {
 				return #settled(#expired);
 			};
 
+			// 2. Cancel. An adopted proposal runs with the owner's authority,
+			// so it must not outlive the role that let its proposer submit it.
+			if (not proposerMayPropose) {
+				p.status := #cancelled;
+				p.decided_at_ns := ?now;
+				// Settled — drop large blobs, keep hashes.
+				redact(p);
+				return #settled(#cancelled);
+			};
+
 			let eligible = eligibleVoters(p, currentAdmins);
 			let e = eligible.size();
 			let t = threshold(p.policy, e);
 			let a = approvals(p, eligible);
 			let u = undecidedCount(p, eligible);
 
-			// 2. Adopt if A >= T.
+			// 3. Adopt if A >= T.
 			if (a >= t) {
 				p.status := #adopted;
 				p.decided_at_ns := ?now;
 				return #adopted;
 			};
 
-			// 3. Reject if adoption is impossible with the remaining voters.
+			// 4. Reject if adoption is impossible with the remaining voters.
 			if (a + u < t) {
 				p.status := #rejected;
 				p.decided_at_ns := ?now;
@@ -592,7 +604,7 @@ module {
 				return #settled(#rejected);
 			};
 
-			// 4. Otherwise stay open.
+			// 5. Otherwise stay open.
 			#settled(#open);
 		};
 

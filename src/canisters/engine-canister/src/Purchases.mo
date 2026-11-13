@@ -12,7 +12,17 @@
 /// others are kept for two days, past the ledger's deduplication window,
 /// after which a repeat is refused as too old by the ledger anyway, nothing
 /// of theirs kept; a return still owed is kept until it lands.
+///
+/// What a purchase is refused before anything is read or claimed lives here
+/// too: a transfer the cycles ledger is sure to refuse ([foreseenRefusal]),
+/// and a caller whose purchases keep moving nothing ([refusedUntil]). A
+/// purchase holds its reservation and its nodes while its transfer is
+/// asked, so one that can only fail would otherwise keep them from every
+/// other buyer, as often as its caller asks.
 
+import Array "mo:core/Array";
+import Blob "mo:core/Blob";
+import Int "mo:core/Int";
 import Int64 "mo:core/Int64";
 import List "mo:core/List";
 import Map "mo:core/Map";
@@ -93,4 +103,111 @@ module {
 	/// the same: the instant the purchase was recorded, or the one a return
 	/// still owed near the end of the ledger's window moved it to.
 	public func returnTime(p : Types.Purchase) : Nat64 = Int64.toNat64(p.at);
+
+	// --- what a purchase is refused before it reads or claims anything ---
+
+	/// The cycles ledger's longest memo, in bytes.
+	public let MAX_MEMO_BYTES : Nat = 32;
+
+	/// How far back the cycles ledger deduplicates a transfer.
+	public let LEDGER_WINDOW_NS : Int = 86_400_000_000_000;
+
+	/// How far a transfer's time may run ahead of the cycles ledger's clock:
+	/// the ledger's minute, doubled, since this canister's clock is another
+	/// subnet's. A time inside it is left to the ledger to judge.
+	public let LEDGER_DRIFT_NS : Int = 120_000_000_000;
+
+	/// The refusal the cycles ledger is sure to give the transfer `args` asks
+	/// for, at `now`, given the ledger's `fee`: another fee named, a memo
+	/// past its length, a time past its window or ahead of its clock. `null`
+	/// when the ledger may take it.
+	public func foreseenRefusal(args : Types.BuyEngineArgs, fee : Nat, now : Types.Timestamp) : ?Types.BuyEngineResult {
+		switch (args.fee) {
+			case (?f) if (f != fee) return ?#transfer_failed(#BadFee({ expected_fee = fee }));
+			case null ();
+		};
+		switch (args.memo) {
+			case (?m) if (Blob.size(m) > MAX_MEMO_BYTES) {
+				return ?#err(#BadRequest("the memo is " # Nat.toText(Blob.size(m)) # " bytes; the cycles ledger takes at most " # Nat.toText(MAX_MEMO_BYTES)));
+			};
+			case null ();
+		};
+		switch (args.created_at_time) {
+			case (?t) {
+				let at = Nat64.toNat(t);
+				let clock = Int64.toInt(now);
+				if (at + LEDGER_WINDOW_NS + LEDGER_DRIFT_NS < clock) return ?#transfer_failed(#TooOld);
+				if (at > clock + LEDGER_DRIFT_NS) {
+					return ?#transfer_failed(#CreatedInFuture({ ledger_time = Nat.toNat64(Int.abs(clock)) }));
+				};
+			};
+			case null ();
+		};
+		null;
+	};
+
+	/// Each caller's purchases that read the ledger and moved nothing within
+	/// [REFUSAL_WINDOW_NS], oldest first: kept in a transient map, like the
+	/// tick cooldowns, so an upgrade forgets them.
+	public type Refusals = Map.Map<Principal, [Types.Timestamp]>;
+
+	public func emptyRefusals() : Refusals = Map.empty<Principal, [Types.Timestamp]>();
+
+	/// How many purchases that moved nothing a caller may make within the
+	/// window before the next is refused unread: plenty for a buyer who
+	/// approved too little and asks again, and a few seconds an hour at most
+	/// that one caller's failing transfers can keep a reservation from others.
+	public let MAX_REFUSALS : Nat = 10;
+
+	public let REFUSAL_WINDOW_NS : Types.Timestamp = 3_600_000_000_000;
+
+	/// `caller`'s purchases that moved nothing within the window at `now`,
+	/// oldest first. Older ones are dropped on the way.
+	public func recentRefusals(store : Refusals, caller : Principal, now : Types.Timestamp) : [Types.Timestamp] {
+		let ?times = Map.get(store, Principal.compare, caller) else return [];
+		let kept = Array.filter<Types.Timestamp>(times, func t = now - t < REFUSAL_WINDOW_NS);
+		if (kept.size() == 0) {
+			Map.remove(store, Principal.compare, caller);
+		} else if (kept.size() < times.size()) {
+			Map.add(store, Principal.compare, caller, kept);
+		};
+		kept;
+	};
+
+	/// How many callers [noteRefusal] starts keeping for a purchase refused
+	/// off its reads: those cost nothing to make from as many principals as
+	/// one likes, and held nothing of anyone's. A transfer refused while the
+	/// purchase held its reservation is always kept: only a caller with the
+	/// cycles to pass the reads gets that far.
+	public let MAX_CALLERS_KEPT : Nat = 10_000;
+
+	/// Record that a purchase of `caller`'s moved nothing at `now`, keeping
+	/// only the last [MAX_REFUSALS]: the ones that can still refuse the next.
+	/// `held`: refused once it held the reservation and its nodes, rather
+	/// than off its reads; a new caller refused off its reads is not kept once
+	/// [MAX_CALLERS_KEPT] are.
+	public func noteRefusal(store : Refusals, caller : Principal, now : Types.Timestamp, held : Bool) {
+		if (not held and not Map.containsKey(store, Principal.compare, caller) and Map.size(store) >= MAX_CALLERS_KEPT) return;
+		let times = Array.concat(recentRefusals(store, caller, now), [now]);
+		let keep = Nat.min(times.size(), MAX_REFUSALS);
+		Map.add(store, Principal.compare, caller, Array.sliceToArray<Types.Timestamp>(times, times.size() - keep, times.size()));
+	};
+
+	/// Forget the callers none of whose refusals is within the window at
+	/// `now`: the tick pass, so callers that never ask again are not kept.
+	public func pruneRefusals(store : Refusals, now : Types.Timestamp) {
+		let old = List.empty<Principal>();
+		for ((caller, times) in Map.entries(store)) {
+			if (times.size() == 0 or now - times[times.size() - 1] >= REFUSAL_WINDOW_NS) List.add(old, caller);
+		};
+		for (caller in List.values(old)) Map.remove(store, Principal.compare, caller);
+	};
+
+	/// When `caller` may buy again, if its purchases moved nothing
+	/// [MAX_REFUSALS] times within the window at `now`: once the oldest of
+	/// them leaves it. `null` when it may now.
+	public func refusedUntil(store : Refusals, caller : Principal, now : Types.Timestamp) : ?Types.Timestamp {
+		let recent = recentRefusals(store, caller, now);
+		if (recent.size() < MAX_REFUSALS) null else ?(recent[0] + REFUSAL_WINDOW_NS);
+	};
 };

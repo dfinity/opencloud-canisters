@@ -24,7 +24,9 @@ module {
 
 	/// The refusal of a write that finds its subscription's claim held: the
 	/// caller retries.
-	public let BUSY : Types.EngineError = #BadRequest("another write is in flight for this engine");
+	public let BUSY_TEXT : Text = "another write is in flight for this engine";
+
+	public let BUSY : Types.EngineError = #BadRequest(BUSY_TEXT);
 
 	public class Service(subscriptions : Subscriptions.Service) {
 

@@ -109,7 +109,7 @@ The engine lifecycle state machine lives on a first-class
 spec §3). Each engine is linked to its current subscription via
 `Engine.subscription_id`; the reverse link is `Subscription.engine_id`,
 plus a `subscriptionsByEngine` index. Every engine has one, of two kinds:
-a **canister-managed** row (bought through `reserveEngine` and billed from
+a **canister-managed** row (bought through `quoteEngine` and billed from
 its balance by the machine below) and the row of an **engine nothing
 bills** (free, voucher or backfilled: made by `createEngine` or
 `backfillEngine`, `#Active` until `deleteEngine` ends it).
@@ -312,8 +312,8 @@ backend's decision, not a canister constant.
 _canister-managed_ iff it has an open billing cycle (`openBillingCycles[subId]`)
 or a live quote waiting to be funded (`Lifecycle.isManaged`). A row with
 neither is an engine nothing bills: `#Active` from `createEngine` or
-`backfillEngine` until `deleteEngine`. `reserveEngine` /
-`reserveNodes` / `cancelReservation` / `forceTerminateManagedSubscription` /
+`backfillEngine` until `deleteEngine`. `quoteEngine` /
+`reserveNodes` / `cancelQuote` / `forceTerminateManagedSubscription` /
 `changeSubnetMembershipManaged` / `changeEngineNodes` / `tickSubscription`
 are the managed side; `createEngine` / `backfillEngine` make the other kind.
 `reactivateSubscription` is the resume from a halt for non-payment by a
@@ -408,7 +408,8 @@ or a commit point of its own.
    cannot prepay, so the treasury funds it for the days it should run.
    Adopted nodes start past any guarantee: their floor was the old model's, and a
    teardown owes nothing beyond the days served. Idempotent.
-1. **Reserve** (`reserveEngine`) — at least 4 nodes, each resolved against the
+1. **Reserve** (`quoteEngine`, `reserveEngine` until the release after the
+   rename) — at least 4 nodes, each resolved against the
    NNS registry (`Registry.fetchNodeRecord` → `node_reward_type`,
    `fetchNodeOperatorRecord` → provider + datacenter) and priced from the
    marketplace, so a caller cannot claim a node belongs to a cheaper provider.
@@ -440,14 +441,16 @@ or a commit point of its own.
    with no cycle — is purged for the owner's new reservation, in the
    message that persists it, so a payment that lands late can re-reserve
    under the order's own id. An id another owner's record holds is
-   `#AlreadyExists`, whatever became of that record. `cancelReservation` ends a pending engine's reservation
+   `#AlreadyExists`, whatever became of that record. `cancelQuote` (`cancelReservation`, its former name, until the release after the rename) ends a pending engine's reservation
    on request the way a lapse does (quote dropped, record soft-deleted, row
    `#Terminated { #Cancelled }` with `#UserCanceled` on the log), and its
    nodes are free at once — a platform admin's call, or the engine's
    owner's for their own engine while it is `#Pending` (the buyer who
    backs out of the payment; never a funded engine's, nor a running
    engine's addition). The money decides here too: a pending reservation
-   whose account already covers it is not cancelled, and a tick starts it. The same mechanism reserves an addition to a
+   whose account already covers it is not cancelled, and a tick starts it —
+   unless another engine took some of its nodes, so no tick ever will: that
+   one ends like an unpaid one, what landed staying on its account. The same mechanism reserves an addition to a
    running engine: see **Reserving an addition** below.
 2. **Start** (a tick: the 5-minute pass, or `tickSubscription`) — one
    `drive`, and the money decides: the balance is read first, and an account
@@ -456,8 +459,9 @@ or a commit point of its own.
    opens cycle 0 and prepays its first day, even
    past `expires_at`. Only an account still short after
    `expires_at` lapses: terminated on the spot (no subnet was built), unless
-   a payment for it is being taken (see **Holding nodes for a payment**). The
-   quote holds its nodes only once paid for, and then until a tick decides
+   a `buyEngine` paying for it holds its write claim (see **Buying a reserved
+   engine**). The quote holds its nodes only once paid for, and then until a
+   tick decides
    it, however late; a covered quote some of whose nodes were taken before
    its money landed waits, unbuilt, for its owner to move it; a failed
    balance read decides nothing. `tickSubscription` on a reservation that ended — lapsed
@@ -539,7 +543,7 @@ from then on the nodes are held from every other engine and never from this
 one: its preview and its change price them off the reservation instead of
 the registry, and a change that takes from it consumes it whole. One
 reservation stands per engine: the same node set is answered with it
-unchanged, another set is refused until it is cancelled (`cancelReservation`,
+unchanged, another set is refused until it is cancelled (`cancelQuote`,
 which simply releases an addition's) or consumed. The legacy
 `changeSubnetMembership` on a managed row reserves the joiners itself first
 (`reserveForChange`, as `reserveNodes` would; a reservation of another set
@@ -575,7 +579,7 @@ since the registry change may have run. A change is read back into the
 registry copy before the call answers, as the backend's `runRegistrySync`
 does after its own, so the owner's next read has the new node set. What protects only the owner's own
 engine stays with the console for now: waiting for a node that just joined
-to catch up (read off the nodes' metrics), and the nodes an on-demand template claimed, which `reserveEngine` does not
+to catch up (read off the nodes' metrics), and the nodes an on-demand template claimed, which `quoteEngine` does not
 know either. The backend makes no node change: `changeSubnetMembershipManaged`
 stays for platform admins.
 
@@ -688,7 +692,7 @@ which is the very window the claim closes. The one way a claim outlives its hold
 that never returns, which also blocks the canister from stopping and is an
 incident in its own right; the upgrade that resolves it clears the claims.
 The periodic pass takes the same claim, so
-`changeSubnetMembershipManaged`, `tickSubscription`, `cancelReservation` and both
+`changeSubnetMembershipManaged`, `tickSubscription`, `cancelQuote` and both
 teardowns can return `#BadRequest("another write is in flight for this
 engine")` under ordinary contention — **a caller is expected to retry**, which
 is safe because each is idempotent. The settlement pass takes it too, per
@@ -965,8 +969,9 @@ platform admin can also call for one engine), two minutes after the pass first
 finds the engine due: until the network routes to a subnet created moments
 before, a create there is rejected ("No route to canister"). Only an NNS canister may create
 a canister on another subnet, so the NNS engine controller creates it on the
-engine's subnet (its `create_canister`), controlled by this canister and that
-platform admin. This canister then installs the wasm, with the owner as the
+engine's subnet (its `create_canister`), with this canister as its only
+controller: the platform admin drives it through its methods, not as a
+controller (the subnet's admins can still install into any canister there). This canister then installs the wasm, with the owner as the
 operator's `#EngineOwner`, the platform admin as its `#PlatformAdmin`, itself as
 its `engine_canister`, the engine's id as its `engine_id` (so the member
 report the operator sends as it starts lands at once: its fallback,
@@ -1027,21 +1032,37 @@ controller.
 Only an operator running a wasm the canister held before the one in place is
 upgraded: each upload adds the hash of the wasm it replaces to
 `upgrade_from` (the last 20, the latest replaced last). An operator running anything else, built and
-installed some other way, is left alone and reported. A failed install, or an
-operator that may be left stopped, halts the roll-out
+installed some other way, is left alone and reported. An operator whose
+subnet does not answer, or that would not stop, is tried again an hour later,
+and the others go on.
+
+A failed install, or an operator that may be left stopped, may be the wasm's
+fault or the operator's own: the engine's owner administers the subnet its
+operator runs on. On a canary it halts the roll-out
 (`log_lines_total{kind="operator_rollout"}`, an error) until a platform admin
-turns it on again: the wasm may be at fault, and the next operators would fail
-the same way. An operator whose subnet does not answer, or that would not stop,
-is tried again an hour later, and the others go on. Turning the roll-out on
-tries those at once, keeping what each was last found running. An operator a
+turns it on again: the platform chose the canaries to vouch for the wasm. Any
+other operator is set aside (`log_lines_total{kind="operator_upgrade"}`, a
+warning) and tried again an hour later, then after a wait that doubles with
+each failure in a row, a day at most, while the pass goes on to the others. A
+failed upgrade keeps the operator's code, so one set aside keeps running.
+Once the operators of three different engine owners are set aside on the
+wasm in place, the wasm is the likelier cause, and the roll-out halts;
+failures on a wasm an upload has since replaced do not count. Turning the
+roll-out on tries every operator in an error or set aside at once, keeping
+what each was last found running, and excuses those set aside so far: they no
+longer count toward a halt, so an operator that keeps failing cannot hold the
+others back. An operator a
 failed try left stopped is started by the next try, which counts as its
 upgrade, so a canary soaks again from then. The pass checks each engine is
 still due before its upgrade, so a wasm uploaded while it runs goes to its
 canaries first. `getOperatorRollout` reports the settings, the halt, the
-wasm in place, the engines whose operator is not known to run it, and what
-each operator was last found running. `upgradeEngineOperator` upgrades one
+wasm in place, the engines whose operator is not known to run it, what
+each operator was last found running, and the operators set aside (`set_aside`:
+the wasm each failed on, failures in a row, the last error, when it is tried
+again, whether it counts toward a halt). `upgradeEngineOperator` upgrades one
 engine's operator at once, whatever the roll-out's state, and also starts an
-operator a failed try left stopped; its failure does not halt the roll-out.
+operator a failed try left stopped; its failure neither halts the roll-out nor
+sets the operator aside, and its success drops it from those set aside.
 
 ### Who is on which engine
 
@@ -1439,20 +1460,20 @@ operator's pass-through, not a call the lifecycle depends on.
 `log_lines_total{kind,priority}` and appends the line to a ring of the last
 2,000 for `/logs`. Each logging site has one kind, and each kind one priority:
 
-| Kind               | Priority | Sites                                                                                                   |
-| ------------------ | -------- | ------------------------------------------------------------------------------------------------------- |
-| `tick`             | error    | `tickAll`: a tick not sent, or failed (not a reservation still short of its quote)                      |
-| `balance_read`     | error    | `Lifecycle.refreshReadings`: a balance read not sent, or failed; `tickSubscription`: a balance not read |
-| `halt_line`        | error    | `holdHaltLine`: a halt line not held                                                                    |
-| `payment_intent`   | warning  | `drainOnce`: an intent dropped, as the ledger fee would take all of it                                  |
-| `registry_sync`    | warning  | `syncRegistry`: a sync stopped on an error                                                              |
-| `rate_read`        | warning  | `readRate`: the XRC did not answer, refused, or answered an implausible rate                            |
-| `proxy_reclaim`    | warning  | `Proxies.reclaim`: a deleted proxy's status unread, or its cycles not known to be sent home             |
-| `operator_install` | warning  | `installOperators`: an engine's operator not installed; the next pass carries on with it                |
-| `operator_upgrade` | warning  | `rollOutOperators`: an engine's operator not upgraded, tried again an hour later; once per reason       |
-| `operator_rollout` | error    | `rollOutOperators`: the operator roll-out halted, until a platform admin turns it on again              |
-| `tick_pass`        | info     | `tickAll`, once per pass that ran through: ticked, failed, not sent, duration. `/logs` only             |
-| `drain_pass`       | info     | `drainOnce`, once per pass: settled, still waiting, duration. `/logs` only                              |
+| Kind               | Priority | Sites                                                                                                                                               |
+| ------------------ | -------- | --------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `tick`             | error    | `tickAll`: a tick not sent, or failed (not a reservation still short of its quote)                                                                  |
+| `balance_read`     | error    | `Lifecycle.refreshReadings`: a balance read not sent, or failed; `tickSubscription`: a balance not read                                             |
+| `halt_line`        | error    | `holdHaltLine`: a halt line not held                                                                                                                |
+| `payment_intent`   | warning  | `drainOnce`: an intent dropped, as the ledger fee would take all of it                                                                              |
+| `registry_sync`    | warning  | `syncRegistry`: a sync stopped on an error                                                                                                          |
+| `rate_read`        | warning  | `readRate`: the XRC did not answer, refused, or answered an implausible rate                                                                        |
+| `proxy_reclaim`    | warning  | `Proxies.reclaim`: a deleted proxy's status unread, or its cycles not known to be sent home                                                         |
+| `operator_install` | warning  | `installOperators`: an engine's operator not installed; the next pass carries on with it                                                            |
+| `operator_upgrade` | warning  | `rollOutOperators`: an engine's operator not upgraded, tried again an hour later (once per reason), or set aside after a failed upgrade (each time) |
+| `operator_rollout` | error    | `rollOutOperators`: the operator roll-out halted, until a platform admin turns it on again                                                          |
+| `tick_pass`        | info     | `tickAll`, once per pass that ran through: ticked, failed, not sent, duration. `/logs` only                                                         |
+| `drain_pass`       | info     | `drainOnce`, once per pass: settled, still waiting, duration. `/logs` only                                                                          |
 
 The two heartbeats go to `/logs` only, not to `Debug.print`, so the 4 KiB
 on-chain log keeps its room for failures; with them a healthy canister's log is
@@ -1489,7 +1510,8 @@ Op gates:
 | `canManagePayments`                | **public** (unauthenticated query)                                                                                   |
 | `engineOfSubscription`             | **public** (unauthenticated query); a reservation never built, any role on it                                        |
 | `getEngineFunding`                 | **public** (unauthenticated query)                                                                                   |
-| `reserveEngine`                    | any signed-in principal, for themselves (within `reservationLimits`, a console-minted id); platform admin for anyone |
+| `quoteEngine`                      | any signed-in principal, for themselves (within `reservationLimits`, a console-minted id); platform admin for anyone |
+| `reserveEngine`                    | deprecated: `quoteEngine`'s former name, the same call, kept for one release                                         |
 | `listPayments`                     | **public** (unauthenticated query)                                                                                   |
 | `listBilledEngines`                | **public** (unauthenticated query)                                                                                   |
 | `refreshFundingPosition`           | any role on the engine                                                                                               |
@@ -1531,7 +1553,7 @@ elsewhere: the backend's principal runs OpenCloud, it does not pay for
 engines.
 
 **Buying an engine without the backend.** A signed-in user reserves an
-engine themselves (`reserveEngine`: the owner is the caller whatever the
+engine themselves (`quoteEngine`: the owner is the caller whatever the
 argument says, the id has to be the console's `engine-<uuid v4>`, and
 `reservationLimits` bound their reservations, so quotes nobody pays cannot
 hold the marketplace's nodes); a payment processor funds
@@ -1568,7 +1590,7 @@ cancel within a window (10 an hour) and still reserve again at once; past
 that, the next reservation waits until the oldest of those cancels leaves
 the window. The defaults refuse nothing the console sells (engines of 4
 nodes; it cancels the reservation it holds each time the order changes).
-`reserveEngine` checks them before it holds anything, and again in the
+`quoteEngine` checks them before it holds anything, and again in the
 message that persists the reservation, so calls in flight together cannot
 all pass. The cancels are counted in a transient map, as the tick
 cooldowns are: an upgrade forgets them. A platform admin reserving for an
@@ -1597,7 +1619,22 @@ its subaccounts), and starts the engine on them. The quote has to stand
 (`Lifecycle.takenToBuy`: another engine, a reservation its account covers,
 an addition's quote, a line reserved — `nodes_taken`, nothing moved; another
 purchase or a join claiming them this moment, `Lifecycle.claimedInFlight` —
-`Claims.BUSY`, asked again). Then the caller's allowance and balance are
+`Claims.BUSY`, asked again). A transfer the ledger is sure to refuse — a
+`fee` other than its own, a `memo` past its 32 bytes, a `created_at_time`
+past its day-long window or more than two minutes ahead of now — is
+answered as the ledger would answer it (`transfer_failed` with `BadFee`,
+`TooOld` or `CreatedInFuture`; `BadRequest` for the memo) before anything
+is read (`Purchases.foreseenRefusal`). A caller whose purchases read the
+ledger and moved nothing `Purchases.MAX_REFUSALS` (10) times within the hour
+is `Claims.BUSY`, with how long to wait, until the oldest of them is an
+hour old, before anything is read (a platform admin apart; a transient
+map, so an upgrade forgets it, and the tick pass forgets a caller with
+nothing in the hour; past `Purchases.MAX_CALLERS_KEPT` callers, a new one
+refused off its reads is not kept, one refused while it held the
+reservation always is). The free-node checks gather what keeps a pending
+reservation from being built once per lookup, not once per covered quote. A purchase holds its reservation and its
+nodes while its transfer is asked, so these keep anyone from holding them
+with transfers that cannot land. Then the caller's allowance and balance are
 read on the ledger: short of `amount` and its fee is `transfer_failed` and
 nothing is held, so no one claims a node without the cycles to pay for it.
 Checked again after those reads, the row and the nodes are claimed for this
@@ -1633,8 +1670,11 @@ nothing until its money landed. Its tick answers `#BadRequest` opening
 gone through. Another
 reservation still `#Pending` never stands in the way of a build, so of two
 paid for on one node the first whose tick sees its money, or whose
-`buyEngine` lands first, is built, never neither. Such a reservation cannot
-be cancelled (its account covers it): its owner calls `reserveEngine` again
+`buyEngine` lands first, is built, never neither. Such a reservation holds
+none of its other nodes (`Lifecycle.unbuildable`, in
+`engineReservationHolds`), so they go back on the market rather than wait on
+its owner. Its owner cancels it (`cancelQuote`, its account covering
+it or not), or calls `quoteEngine` again
 under the same id on other nodes, which moves the reservation onto them —
 priced now, standing an hour from now, on the same subscription and so the
 same billing account, the record's name and the quote's replica version and
@@ -1965,7 +2005,9 @@ Schema evolution uses moc's **enhanced multi-migration** (built with
   re-emits every payment intent and record, unchanged, at the `PaymentKind`
   that gains `#Return` — the widening is not stable-compatible on its own, as
   for `ProxyPayments`; reads `DropBillingHistory`'s `V3Payment*` shapes and
-  freezes `V4Payment*`).
+  freezes `V4Payment*`) →
+  `20261113_153348_OperatorSetAside` (adds `operatorSetAsides`, empty: the
+  operators the roll-out set aside after a failed upgrade).
   Each step that a later migration consumes freezes the shape it wrote
   (`Init.V1Engine`, `Subscriptions.V2Engine` / `V1Subscription` /
   `V1Transition`, `EngineOperator.V3Engine`, `Marketplace.V1PriceEntry`,
