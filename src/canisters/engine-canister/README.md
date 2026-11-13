@@ -34,7 +34,8 @@ Internet Computer.
      `/.well-known/ic-architecture` without a call to the operator.
    - `getEngineViews(ids)` / `getEngineNodes(id)` — engines by id, to
      anyone; `listEngineViews(args)` — every engine not deleted, a page at a
-     time, to anyone. See [Reading an engine by id](#reading-an-engine-by-id).
+     time, to anyone. An engine's name, slug and platform domain only to a
+     caller on it. See [Reading an engine by id](#reading-an-engine-by-id).
    - `listMyEngines` — the caller's own engines: owned, or reported by the
      engine's operator as having the caller as a member;
      `listUnreportedEngines` — the engines whose operator has not reported,
@@ -794,7 +795,8 @@ bills nor has parked it — a pending reservation, say — so a reading left fro
 before would only grow stale), and while nothing has read the account (just
 after an upgrade, until the first pass lands); `listFundingPositions`
 leaves such an engine out, names each engine (`engine_id`, and `engine_name`,
-its display name read when answering, so a rename shows at once) so a list
+its display name read when answering, so a rename shows at once, for a caller
+on the engine only: see [Reading an engine by id](#reading-an-engine-by-id)) so a list
 needs no other lookup, and walks the tracked engines — the open cycles, the quotes, the
 parked engines, as the pass does, not every row the canister ever had —
 tallying the payments waiting once for every engine rather than per engine.
@@ -1652,14 +1654,22 @@ registry reads read the copy and call nothing.
 The console reads engine records here rather than from the backend, which
 only answers a user's engines still being templated and the engines' domains'
 status. These reads are public: almost all of an engine is public
-already. `listFundingPositions` names every billed engine, `listBilledEngines`
+already. `listFundingPositions` lists every billed engine, `listBilledEngines`
 has every cycle's nodes with their `joined_at` and `left_at`, the registry has
-the subnet with its admins (the owner among them) and members,
-`getEngineOperatorBySubnet` the operator, and the platform domain spells out
-the name and slug. The canister ACL has no developer role, so a gate here
-would keep an engine's developers from reading it. The engine's operator holds
-its team: the console pages `listEngineViews` and shows a user only the
-engines whose operator answers `myRole` with a role.
+the subnet with its admins (the owner among them) and members, and
+`getEngineOperatorBySubnet` the operator. The canister ACL has no developer
+role, so a gate here would keep an engine's developers from reading it. The
+engine's operator holds its team: the console pages `listEngineViews` and shows
+a user only the engines whose operator answers `myRole` with a role.
+
+The name is the exception: an engine's `name`, `slug` and `platform_domain`
+are only for a caller on the engine (`onEngine`): its record owner, a role on
+its ACL (platform admins included), or a member its operator reported
+(`reportMembers`). Anyone else reads `""`, `""` and `null`, and `null` for
+`engine_name` on the funding positions (`getFundingPosition`,
+`listFundingPositions`, `getEngineFunding`, `previewFunding`). The console
+reads the views anonymously, so it reads the names of the engines it shows
+with a second, signed `getEngineViews`.
 
 - **`getEngineViews(ids)`** answers each engine as `listVisibleEngines` has
   it, with its `name`, `slug`, `subscription_state`, and `subnet` off the

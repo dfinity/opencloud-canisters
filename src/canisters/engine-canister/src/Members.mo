@@ -99,6 +99,16 @@ module {
 			listed(found);
 		};
 
+		/// Whether the last report of `engine`'s current operator names `caller`.
+		public func isMember(caller : Principal, engine : Types.Engine) : Bool {
+			let ?named = Map.get(store.engines, Principal.compare, caller) else return false;
+			if (not Set.contains(named, Text.compare, engine.id)) return false;
+			switch (get(engine.id), engine.engine_operator_id) {
+				case (?{ operator = reporter }, ?operator) Principal.equal(operator, reporter);
+				case _ false;
+			};
+		};
+
 		/// The engines among `engines` whose members [mine] cannot list: live,
 		/// with an operator, and no report from that operator. Each with its
 		/// operator, which alone can say who is on it, in the order given.

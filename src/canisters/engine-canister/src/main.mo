@@ -1016,11 +1016,13 @@ shared ({ caller = installer }) actor class EngineCanister(
 	/// Engines by id, to anyone who names them: each as `listVisibleEngines`
 	/// has it, with its name and slug, its subscription's state, and its
 	/// subnet off the registry copy (`null` while the copy can't say). Almost
-	/// all of it is public already: the funding positions name every billed
+	/// all of it is public already: the funding positions list every billed
 	/// engine, the billed engines list every cycle's nodes, and the registry
-	/// has the subnet and its admins. Unknown ids are dropped, as is a
-	/// reservation never built for a caller with no role on it
-	/// ([hiddenFrom]). More than `MAX_ENGINE_VIEWS` ids is refused (a trap).
+	/// has the subnet and its admins. The name, slug and `platform_domain` are
+	/// only for a caller on the engine ([onEngine]): anyone else reads `""`,
+	/// `""` and `null`. Unknown ids are dropped, as is a reservation never
+	/// built for a caller with no role on it ([hiddenFrom]). More than
+	/// `MAX_ENGINE_VIEWS` ids is refused (a trap).
 	public shared query ({ caller }) func getEngineViews(ids : [Types.EngineId]) : async [Types.EngineView] {
 		if (ids.size() > MAX_ENGINE_VIEWS) {
 			Runtime.trap("getEngineViews takes at most " # Nat.toText(MAX_ENGINE_VIEWS) # " ids");
@@ -1028,7 +1030,7 @@ shared ({ caller = installer }) actor class EngineCanister(
 		let out = List.empty<Types.EngineView>();
 		for (id in ids.vals()) {
 			switch (engineService.get(id)) {
-				case (?engine) if (not hiddenFrom(caller, engine)) List.add(out, engineView(engine));
+				case (?engine) if (not hiddenFrom(caller, engine)) List.add(out, engineView(caller, engine));
 				case null ();
 			};
 		};
@@ -1053,11 +1055,14 @@ shared ({ caller = installer }) actor class EngineCanister(
 			case null MAX_ENGINE_VIEWS;
 		};
 		let page = engineService.page(args.start, size, func(engine) = not hiddenFrom(caller, engine));
-		{ views = Array.map(page.engines, engineView); next = page.next };
+		{
+			views = Array.map<Types.Engine, Types.EngineView>(page.engines, func(engine) = engineView(caller, engine));
+			next = page.next;
+		};
 	};
 
-	private func engineView(engine : Types.Engine) : Types.EngineView {
-		let meta = metadataService.get(engine.id);
+	private func engineView(caller : Principal, engine : Types.Engine) : Types.EngineView {
+		let meta = if (onEngine(caller, engine)) metadataService.get(engine.id) else null;
 		{
 			engine with
 			platform_domain = platformDomain(meta);
@@ -1097,6 +1102,14 @@ shared ({ caller = installer }) actor class EngineCanister(
 			case (?{ state = #Terminated _ }) Option.isNull(engine.subnet_id);
 			case _ false;
 		};
+	};
+
+	/// Whether `caller` is on `engine`: its record owner, a role on it
+	/// (platform admins included), or a member its operator reported. Never
+	/// the anonymous principal, even as an installer.
+	private func onEngine(caller : Principal, engine : Types.Engine) : Bool {
+		if (Principal.isAnonymous(caller)) return false;
+		Auth.isRecordOwner(caller, engine) or Option.isSome(authService.roleFor(caller, engine.id)) or memberService.isMember(caller, engine);
 	};
 
 	/// An engine's nodes, to anyone who names it, hidden as [getEngineViews]
@@ -3257,7 +3270,7 @@ shared ({ caller = installer }) actor class EngineCanister(
 	/// a caller tells only shapes the answer that caller gets. Being open, it
 	/// refuses longer node lists than any change has ([MAX_PREVIEW_NODES])
 	/// before it scans them.
-	public query func previewFunding(
+	public shared query ({ caller }) func previewFunding(
 		args : Types.FundingPreviewArgs
 	) : async Types.Result<Types.FundingPreview> {
 		if (args.node_ids_add.size() > MAX_PREVIEW_NODES or args.node_ids_remove.size() > MAX_PREVIEW_NODES) {
@@ -3289,7 +3302,7 @@ shared ({ caller = installer }) actor class EngineCanister(
 		} else if (not lifecycle.isManaged(sub.id)) {
 			return #err(#BadRequest("engine is not canister-managed"));
 		};
-		lifecycle.previewFunding(
+		let preview = lifecycle.previewFunding(
 			sub,
 			args,
 			func(nodeId) {
@@ -3300,6 +3313,13 @@ shared ({ caller = installer }) actor class EngineCanister(
 				};
 			}
 		);
+		switch (preview) {
+			case (#ok p) #ok({
+				p with current = positionFor(caller, p.current);
+				after = positionFor(caller, p.after);
+			});
+			case (#err e) #err(e);
+		};
 	};
 
 	/// The managed membership change, after the caller resolved the row:
@@ -4524,7 +4544,7 @@ shared ({ caller = installer }) actor class EngineCanister(
 			return #err(#BadRequest("the canister neither bills nor has parked this subscription; refreshFundingPosition reads its account"));
 		};
 		switch (lifecycle.snapshotPosition(sub)) {
-			case (?position) #ok(position);
+			case (?position) #ok(positionFor(caller, position));
 			case null #err(#BadRequest("no balance has been read for this subscription yet; refreshFundingPosition reads it"));
 		};
 	};
@@ -4534,13 +4554,26 @@ shared ({ caller = installer }) actor class EngineCanister(
 	/// it has, as is a reservation never built the caller has no role on.
 	/// Open to anyone, like `getFundingPosition`.
 	public shared query ({ caller }) func listFundingPositions() : async [Types.FundingPosition] {
-		Array.filter<Types.FundingPosition>(
+		Array.filterMap<Types.FundingPosition, Types.FundingPosition>(
 			lifecycle.trackedSnapshots(),
 			func(p) = switch (p.engine_id) {
-				case (?engineId) not fundingHiddenFrom(caller, engineId);
-				case null true;
+				case (?engineId) if (fundingHiddenFrom(caller, engineId)) null else ?positionFor(caller, p);
+				case null ?p;
 			}
 		);
+	};
+
+	/// `position` as `caller` reads it: its engine's name only for a caller
+	/// on the engine ([onEngine]).
+	private func positionFor(caller : Principal, position : Types.FundingPosition) : Types.FundingPosition {
+		let named = switch (position.engine_id) {
+			case (?id) switch (engineService.get(id)) {
+				case (?engine) onEngine(caller, engine);
+				case null false;
+			};
+			case null false;
+		};
+		if (named) position else ({ position with engine_name = null });
 	};
 
 	/// Whether the subscription-keyed funding reads keep `engineId`'s row
@@ -4598,7 +4631,7 @@ shared ({ caller = installer }) actor class EngineCanister(
 	/// funds to a running engine or sets its automatic top-up for the
 	/// caller. It answers only about a principal the caller names and never
 	/// lists the members.
-	public query func getEngineFunding(args : Types.EngineFundingArgs) : async Types.Result<Types.EngineFunding> {
+	public shared query ({ caller }) func getEngineFunding(args : Types.EngineFundingArgs) : async Types.Result<Types.EngineFunding> {
 		let ?sub = subscriptionService.forEngine(args.engine_id) else return #err(#NotFound);
 		switch (sub.state) {
 			case (#Terminated _) return #err(#NotFound);
@@ -4608,7 +4641,7 @@ shared ({ caller = installer }) actor class EngineCanister(
 			subscription_id = sub.id;
 			billing_account = Subaccounts.account(Principal.fromActor(self), sub.id, #billing);
 			state = sub.state;
-			position = if (lifecycle.isTracked(sub.id)) lifecycle.snapshotPosition(sub) else null;
+			position = if (lifecycle.isTracked(sub.id)) Option.map<Types.FundingPosition, Types.FundingPosition>(lifecycle.snapshotPosition(sub), func(p) = positionFor(caller, p)) else null;
 			role = switch (args.principal) {
 				case (?p) authService.aclRole(p, args.engine_id);
 				case null null;

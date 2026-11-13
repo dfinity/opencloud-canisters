@@ -215,6 +215,32 @@ do {
 	assert ids(members.mine(developer, ownedBy(developer), lookup)) == [];
 };
 
+// --- who is a member --------------------------------------------------------
+
+do {
+	let store = Members.empty();
+	let members = Members.Service(store);
+	let live = engine("e1", ?operator, false);
+
+	// Nobody before a report.
+	assert not members.isMember(admin, live);
+
+	assert members.report(operator, ?live, [admin]) == #ok(());
+	assert members.isMember(admin, live);
+	assert not members.isMember(developer, live);
+	assert not members.isMember(anonymous, live);
+	// Only on the engine the report is for.
+	assert not members.isMember(admin, engine("e2", ?operator, false));
+	// Only while the reporting operator is still the engine's.
+	assert not members.isMember(admin, engine("e1", ?otherOperator, false));
+	assert not members.isMember(admin, engine("e1", null, false));
+
+	// A later report that leaves the member out.
+	assert members.report(operator, ?live, [developer]) == #ok(());
+	assert not members.isMember(admin, live);
+	assert members.isMember(developer, live);
+};
+
 // --- the engines no report answers for --------------------------------------
 
 do {

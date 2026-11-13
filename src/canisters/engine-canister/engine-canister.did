@@ -71,7 +71,9 @@ type VisibleEngine = record {
 
 // An engine as getEngineViews answers it to anyone who names it: a
 // VisibleEngine, with its name and slug, its subscription's state, and its
-// subnet as the registry copy has it.
+// subnet as the registry copy has it. name, slug and platform_domain are only
+// for a caller on the engine (its owner, a role on it, or a member its
+// operator reported): anyone else reads "", "" and null.
 type EngineView = record {
 	id : EngineId;
 	owner : principal;
@@ -793,10 +795,10 @@ type FundingPosition = record {
 	// decodes a position from a canister before it.
 	engine_id : opt EngineId;
 	// The engine's display name (its metadata.name), its first 64
-	// characters, so a list of positions names its engines for a reader that
-	// holds no role on them, and stays within an inter-canister reply. Read
-	// when answering, so a rename shows at once. None for a subscription with
-	// no engine. opt like engine_id.
+	// characters, so it stays within an inter-canister reply. Only for a
+	// caller on the engine, as EngineView.name; None for anyone else and for a
+	// subscription with no engine. Read when answering, so a rename shows at
+	// once. opt like engine_id.
 	engine_name : opt text;
 	engine_balance : CyclesAmount;
 	// When engine_balance was last read off the cycles ledger. What the
@@ -1479,10 +1481,11 @@ service : (InitArgs) -> {
 	// any other caller, the owner and platform admins included.
 	reportMembers : (ReportMembersArgs) -> (UnitResult);
 	// Public: engines by id, each as listVisibleEngines has it with its name,
-	// slug, subscription state and subnet off the registry copy. Unknown ids
-	// are dropped, and so is a reservation never built (Pending, or ended
-	// before its build) for a caller with no role on it. At most 100 ids; more
-	// is refused (the call traps).
+	// slug, subscription state and subnet off the registry copy; the name, slug
+	// and platform domain only to a caller on the engine (see EngineView).
+	// Unknown ids are dropped, and so is a reservation never built (Pending, or
+	// ended before its build) for a caller with no role on it. At most 100 ids;
+	// more is refused (the call traps).
 	getEngineViews : (vec EngineId) -> (vec EngineView) query;
 	// Public: every engine not deleted, as getEngineViews answers it, a page
 	// at a time in id order: at most limit (100 when null, and never more),

@@ -90,7 +90,8 @@ module {
 
 	/// An engine as `getEngineViews` answers it to anyone who names it: a
 	/// `VisibleEngine`, with its name and slug, its subscription's state, and
-	/// its subnet as the registry copy has it.
+	/// its subnet as the registry copy has it. The name, slug and
+	/// `platform_domain` are blank to a caller not on the engine.
 	public type EngineView = VisibleEngine and {
 		name : Text;
 		slug : Text;
@@ -942,10 +943,10 @@ module {
 		/// its engines. Always set; `opt` so a reader built for this
 		/// interface still decodes a position from a canister before it.
 		engine_id : ?EngineId;
-		/// The engine's display name (its `Metadata.name`), so a list of
-		/// positions names its engines for a reader that holds no role on
-		/// them. Read when answering, so a rename shows at once. `null` for
-		/// a subscription with no engine; `opt` like `engine_id`.
+		/// The engine's display name (its `Metadata.name`), only for a caller
+		/// on the engine. Read when answering, so a rename shows at once.
+		/// `null` for anyone else and for a subscription with no engine; `opt`
+		/// like `engine_id`.
 		engine_name : ?Text;
 		engine_balance : CyclesAmount;
 		/// When `engine_balance` was last read off the cycles ledger. What the
