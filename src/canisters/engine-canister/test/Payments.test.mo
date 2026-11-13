@@ -290,4 +290,9 @@ do {
 	assert payments.proxiesWithTopUpUnresolved() == 1;
 };
 
+// An ended engine's return settles no billing cycle and pays no provider.
+let returned : Types.PaymentKind = #Return({ to = { owner = provider; subaccount = null } });
+assert Payments.cycleNumberOf(returned) == null;
+assert Payments.providerOf(returned) == null;
+
 Debug.print("PAYMENT RULES OK");

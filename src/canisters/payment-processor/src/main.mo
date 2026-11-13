@@ -261,10 +261,6 @@ shared actor class PaymentProcessor(initArgs : ?Types.InitArgs) = self {
 				case null settings.webhook_tolerance_seconds;
 			};
 			emails = switch (args.emails) { case (?v) v; case null settings.emails };
-			authorize_payments = switch (args.authorize_payments) {
-				case (?v) v;
-				case null settings.authorize_payments;
-			};
 		};
 	};
 
@@ -368,25 +364,20 @@ shared actor class PaymentProcessor(initArgs : ?Types.InitArgs) = self {
 	/// What `status().accepting` says: payments taken, at a usable rate.
 	func acceptingNow() : Bool = acceptingPayments() and usableRate() != null;
 
-	/// The account's figures as the processor promises against them now:
-	/// unpaid pages hold the float unless it authorizes payments first.
-	func statusFigures() : Status.Figures = floatFigures(not settings.authorize_payments);
+	/// The account's figures as the processor promises against them now. A
+	/// page only authorizes its card, so an unpaid one holds nothing of the
+	/// float: its cycles are kept from a withdrawal only, and the payments
+	/// being taken (`capturingCycles`) are promised while they are.
+	func statusFigures() : Status.Figures = floatFiguresExcept(null);
 
-	/// With `pagesHold`, an unpaid page's cycles are promised from the moment
-	/// it opens; without, they are kept from a withdrawal only, and the
-	/// payments being taken (`capturingCycles`) are promised while they are.
-	func floatFigures(pagesHold : Bool) : Status.Figures = floatFiguresExcept(pagesHold, null);
-
-	/// `floatFigures` as the order `except` sees them: what it promises
+	/// `statusFigures` as the order `except` sees them: what it promises
 	/// itself is not counted against it.
-	func floatFiguresExcept(pagesHold : Bool, except : ?Types.OrderId) : Status.Figures {
-		let committed = orderService.committedCycles(ledgerFee);
-		let unpaid = orderService.unpaidPageCycles(ledgerFee);
+	func floatFiguresExcept(except : ?Types.OrderId) : Status.Figures {
 		{
 			balance = switch (balanceReading) { case (?r) r.balance; case null 0 };
 			pending = journal.pendingCycles(ledgerFee);
-			committed = if (pagesHold) committed + unpaid else committed + capturingCycles(except);
-			unpaid = if (pagesHold) 0 else unpaid;
+			committed = orderService.committedCycles(ledgerFee) + capturingCycles(except);
+			unpaid = orderService.unpaidPageCycles(ledgerFee);
 			fee = ledgerFee;
 		};
 	};
@@ -558,11 +549,7 @@ shared actor class PaymentProcessor(initArgs : ?Types.InitArgs) = self {
 			case null {};
 		};
 		let previousEngine = settings.engine_canister;
-		let previousAuthorize = settings.authorize_payments;
 		applySettings(args);
-		if (settings.authorize_payments != previousAuthorize) {
-			log(#admin, "authorize_payments " # (if (settings.authorize_payments) "on" else "off") # " by " # Principal.toText(caller));
-		};
 		// A new engine canister's rate is fetched now: until then the processor
 		// prices nothing (or at the old one's), and the timer is up to 15
 		// minutes away. A failed fetch leaves that to the timer.
@@ -952,7 +939,6 @@ shared actor class PaymentProcessor(initArgs : ?Types.InitArgs) = self {
 			promotion_code = order.promotion_code_id;
 			save_card = args.save_card;
 			free = order.total_cents == 0;
-			authorize = settings.authorize_payments;
 			expires_at = switch (order.page_expires_at) {
 				case (?at) Int64.toInt(at) / Dates.NANOS_PER_SECOND;
 				case null Pricing.expiresAt(nowSeconds(), null, settings.checkout_expiry_seconds);
@@ -2216,15 +2202,15 @@ shared actor class PaymentProcessor(initArgs : ?Types.InitArgs) = self {
 	/// The cycles fundings of the engine hold now, as `committed` counts them:
 	/// its last top-up's (an invoice waiting on its owner, say) and its latest
 	/// funding's (funds added on the saved card, or paid on a page), until
-	/// they are delivered. An unpaid page holds none while the processor
-	/// authorizes payments first.
+	/// they are delivered. An unpaid page holds none: it only authorizes its
+	/// card.
 	func heldCycles(r : Topups.Record) : Nat {
 		let latest = Map.get(fundings, Text.compare, r.engine_id);
 		var held = 0;
 		for (id in [r.last_order, if (latest == r.last_order) null else latest].vals()) {
 			switch (id) {
 				case (?i) switch (orderService.get(i)) {
-					case (?order) if (Orders.holdsCycles(order, not settings.authorize_payments)) held += order.cycles;
+					case (?order) if (Orders.holdsCycles(order)) held += order.cycles;
 					case null {};
 				};
 				case null {};
@@ -3507,10 +3493,10 @@ shared actor class PaymentProcessor(initArgs : ?Types.InitArgs) = self {
 		if (order.state == #authorized) return;
 		if (p.authorized) return await* authorizeClaimed(order, p);
 		if (p.paid) {
-			// A free purchase takes no payment, but holds its nodes before it
-			// is delivered, as an authorized one does; one refused stays
-			// refused, however often its session is read again.
-			if ((settings.authorize_payments or refusedAuthorization(order)) and order.kind == #purchase and p.total_cents == 0) return await* authorizeClaimed(order, p);
+			// A free purchase takes no payment, but is bought before it is
+			// delivered, as an authorized one is; one refused stays refused,
+			// however often its session is read again.
+			if (order.kind == #purchase and p.total_cents == 0) return await* authorizeClaimed(order, p);
 			return await* applyPaymentClaimed(order, p);
 		};
 		if (not Orders.isOpen(order.state)) return;
@@ -3951,7 +3937,7 @@ shared actor class PaymentProcessor(initArgs : ?Types.InitArgs) = self {
 			// takes nothing: it is bought as any payment, and waits for a
 			// refill should the account be short.
 			let needed = checked.cycles + (if (checked.kind == #purchase) purchaseApprovalFee() else 0);
-			if (not Status.canCover(floatFiguresExcept(false, ?orderId), needed)) {
+			if (not Status.canCover(floatFiguresExcept(?orderId), needed)) {
 				if (free) return #retry("the account cannot pay its cycles yet");
 				log(#float_short, orderId # ": authorized, and the account cannot send its " # Nat.toText(checked.cycles) # " cycles; releasing the card");
 				return refuseAuthorized(checked, ?Api.NOT_ACCEPTING, "the account cannot send its cycles");
@@ -4086,18 +4072,6 @@ shared actor class PaymentProcessor(initArgs : ?Types.InitArgs) = self {
 			case null {};
 		};
 		#done;
-	};
-
-	/// An order the processor refused once its card was authorized (or, free,
-	/// its nodes found taken): a refusal that stands whatever the setting
-	/// says later.
-	func refusedAuthorization(order : Types.OrderRecord) : Bool {
-		order.state == #cancelled and (
-			switch (order.decline) {
-				case (?{ code }) code == Api.NODES_TAKEN or code == Api.NOT_ACCEPTING;
-				case null false;
-			}
-		);
 	};
 
 	/// An authorized order that is no longer to be captured: its card is being
@@ -4456,16 +4430,17 @@ shared actor class PaymentProcessor(initArgs : ?Types.InitArgs) = self {
 		// job, and a purchase whose reservation lapses meanwhile is refunded by
 		// the check above. A purchase bought here pays an approval's fee too,
 		// unless one in doubt is asked again on the allowance it already gave.
-		let buying = settings.authorize_payments and order.kind == #purchase and EngineCanister.reserved(f.state);
+		let buying = order.kind == #purchase and EngineCanister.reserved(f.state);
 		let approval = if (buying and not Map.containsKey(buysInDoubt, Text.compare, order.id)) purchaseApprovalFee() else 0;
-		if (settings.authorize_payments and not Status.canSend(statusFigures(), order.cycles + approval)) {
+		if (not Status.canSend(statusFigures(), order.cycles + approval)) {
 			log(#float_short, order.id # ": paid, and the account cannot send its " # Nat.toText(order.cycles) # " cycles yet; waiting for a refill");
 			return #deferred("the account is short of the order's cycles");
 		};
-		// A purchase paid on a page that took the money at once (opened before
-		// the setting was turned on) is bought as an authorized one is
-		// ([buyFor]), while quotes may hold no node: its cycles go only to an
-		// engine whose nodes are free, and the payment goes back otherwise.
+		// A purchase whose payment was taken before it was bought (a page that
+		// took the money at once, opened before pages only authorized) is
+		// bought as an authorized one is ([buyFor]), since quotes hold no
+		// node: its cycles go only to an engine whose nodes are free, and the
+		// payment goes back otherwise.
 		if (buying) {
 			let buy = await* buyFor(order, EngineCanister.ledgerAccount(f.billing_account));
 			let ?latest = orderService.get(order.id) else return #done;
@@ -4580,10 +4555,7 @@ shared actor class PaymentProcessor(initArgs : ?Types.InitArgs) = self {
 				// A transfer sent without a fee paid the ledger's: leaving it out
 				// would let the reading over-promise one fee per transfer until
 				// the next read, and `canSend` would pass a payment it cannot send.
-				// `canSend` gates a payment only while the processor authorizes
-				// payments first; otherwise the reading moves as it always has.
-				let defaultFee = if (settings.authorize_payments) ledgerFee else 0;
-				let spent = intent.amount + (switch (intent.fee) { case (?f) f; case null defaultFee });
+				let spent = intent.amount + (switch (intent.fee) { case (?f) f; case null ledgerFee });
 				balanceReading := ?{ r with balance = if (r.balance > spent) r.balance - spent else 0 };
 			};
 			case null {};

@@ -24,17 +24,17 @@
 ///     entry only when nothing paid for that day yet.
 ///   * **A price is locked at join.** A node bills at the price it was quoted
 ///     for as long as it stays; a rollover carries it unchanged.
-///   * **A reservation holds a node until it lapses.** A quote is a reservation:
-///     the nodes on it are held from every other engine and their prices
-///     stand until `expires_at`, [RESERVATION_VALIDITY_NS] after it was made.
-///     An engine is reserved whole, before it is funded; an addition to a
-///     running engine is reserved the same way, on a quote of its own, which
-///     the join consumes. A lapsed quote holds nothing from the instant it
-///     lapses ([heldNodeIdsExcept]), whether or not anything has dropped it.
-///     With `reservationsHoldNodes` off, an engine's quote holds its nodes
-///     only once its account covers it ([engineQuoteHolds]); `buyEngine`
-///     pays for one and starts it in one call. An addition's holds them as
-///     before.
+///   * **A paid reservation holds a node until it is decided.** A quote is a
+///     reservation: its prices stand until `expires_at`,
+///     [RESERVATION_VALIDITY_NS] after it was made. An engine is reserved
+///     whole, before it is funded, and its quote holds its nodes from every
+///     other engine only once its account covers it ([engineQuoteHolds]):
+///     unpaid, the nodes stay on the market, and the first buyer to pay gets
+///     them. `buyEngine` pays for one and starts it in one call. An addition
+///     to a running engine is reserved on a quote of its own, which holds its
+///     nodes until the join consumes it. A lapsed quote holds nothing from
+///     the instant it lapses ([heldNodeIdsExcept]), whether or not anything
+///     has dropped it.
 ///
 /// Storage helpers mutate the captured maps in place and return the value
 /// they wrote.
@@ -120,13 +120,11 @@ module {
 	/// activation agree on the instant a quote lapses.
 	public func isLive(quote : Types.Quote, now : Types.Timestamp) : Bool = now <= quote.expires_at;
 
-	/// Whether a `#Pending` engine's quote holds its nodes. With
-	/// `holdsNodes` (`reservationsHoldNodes`) on, it does until a tick
-	/// decides it. Off, an unpaid reservation holds nothing: only one whose
-	/// account covers it (`balance`, its last reading) does — money landed,
-	/// so the tick that sees it finds the nodes.
-	public func engineQuoteHolds(quote : Types.Quote, holdsNodes : Bool, balance : ?Types.CyclesAmount) : Bool {
-		if (holdsNodes) return true;
+	/// Whether a `#Pending` engine's quote holds its nodes. An unpaid
+	/// reservation holds nothing: only one whose account covers it
+	/// (`balance`, its last reading) does — money landed, so the tick that
+	/// sees it finds the nodes.
+	public func engineQuoteHolds(quote : Types.Quote, balance : ?Types.CyclesAmount) : Bool {
 		switch (balance) {
 			case (?b) b >= quote.required;
 			case null false;

@@ -358,6 +358,18 @@ does not move.
 > non-payment (at its halt line) bills exactly like an active one — its
 > nodes are held whether or not the subnet serves.
 
+**What a deleted engine leaves** stays on its billing account until a
+platform admin returns it. `setReturnAccount` names the one account returns go
+to — the payment processor's that funded it; never one of this canister's own,
+which would land on a billing account — and `returnUnspent(subscription)` opens
+a `#Return` payment of the whole balance less the ledger fee, which the
+settlement pass sends and records like a payout. Only for a `#Terminated` row
+with no payment waiting (the teardown's payouts and burn go first) and no
+`buyEngine` return owed; a balance the fee would swallow opens nothing. Cycles
+that reach the account later, a proxy's reclaim, are returned by calling
+again. The return holds the subscription's write claim from its balance read
+to the payment it opens, so the settlement pass moves nothing in between.
+
 **The machine** (`Lifecycle.mo`): one function per state, and a driver.
 
 | State                                        | Kind     | The step awaits                    | Then, synchronously                                                                                                                                                                                |
@@ -444,11 +456,10 @@ or a commit point of its own.
    past `expires_at`. Only an account still short after
    `expires_at` lapses: terminated on the spot (no subnet was built), unless
    a payment for it is being taken (see **Holding nodes for a payment**). The
-   quote holds its nodes until a tick decides it, however late, so cycles
-   that landed within the hour always find them — with
-   `reservationsHoldNodes` off, only once paid for, and a covered quote some
-   of whose nodes were taken meanwhile waits, unbuilt, for its owner to move
-   it; a failed balance read decides nothing. `tickSubscription` on a reservation that ended — lapsed
+   quote holds its nodes only once paid for, and then until a tick decides
+   it, however late; a covered quote some of whose nodes were taken before
+   its money landed waits, unbuilt, for its owner to move it; a failed
+   balance read decides nothing. `tickSubscription` on a reservation that ended — lapsed
    or cancelled — is refused with that reason, so the buyer's console knows
    to reserve again. Once funds are proven the build is owed: a refused
    `create_engine` is retried by the periodic pass, and the nodes stay held
@@ -689,8 +700,7 @@ for non-payment takes part in the same claim — the tick's halt line, and
 `reactivateSubscription`, managed rows only, hold it
 across their controller call — so a membership change or an adoption finds the row where its
 pre-await check left it. Nodes are
-guarded the same way across a call: a reserve holds its nodes from the
-free-node check until the quote is persisted, a membership change holds
+guarded the same way across a call: a membership change holds
 its additions until the cycle line is, and an addition's reserve holds them
 until its quote is (under the row's claim, like the change), so two such
 calls racing over a node cannot both come back holding it. A free engine's
@@ -939,6 +949,9 @@ ledger history reads off the records block by block:
   `deposit`: the one kind that adds to the account, `amount` what was credited.
   The deposit carries the memo of the record's own id (`engine-billing:<id>`),
   so a credit whose answer never came back still names it on the ledger.
+
+`#Return` is not a proxy's: it is what an ended engine left, sent to the
+return account (see [Canister-managed billing](#canister-managed-billing)).
 
 ### Engine operators
 
@@ -1560,18 +1573,18 @@ cooldowns are: an upgrade forgets them. A platform admin reserving for an
 owner is not bound, and its cancels count for nobody. `ReservationLimits.mo`
 holds the rules; `test/ReservationLimits.test.mo` pins them.
 
-**Buying a reserved engine.** Whether an unpaid engine reservation holds
-its nodes is a platform admin's switch, `reservationsHoldNodes`
-(`setReservationsHoldNodes`, `getReservationsHoldNodes`, open to anyone),
-minted on by migration 30: every reservation holds its nodes from the moment
-it is made, as above. Off, an engine's `#Pending` quote holds them only once
-its account covers the quote (its last reading, `Billing.engineQuoteHolds`),
-so `listHeldNodeIds`, `listAvailableNodes` and the free-node check of a
-reserve or a join leave unpaid reservations' nodes free, and a reserve or a
-move of one holds no node while it runs either (`Lifecycle.refuseToMove`,
-no in-flight hold); an addition's reservation on a running engine holds its
-nodes either way. A quote then fixes a price and an account, and the nodes
-go to the first buyer to pay.
+**Buying a reserved engine.** An unpaid engine reservation holds no node:
+its `#Pending` quote holds them only once its account covers the quote (its
+last reading, `Billing.engineQuoteHolds`), so `listHeldNodeIds`,
+`listAvailableNodes` and the free-node check of a reserve or a join leave
+unpaid reservations' nodes free, and a reserve or a move of one holds no
+node while it runs either (`Lifecycle.refuseToMove`, no in-flight hold); an
+addition's reservation on a running engine holds its nodes until its join.
+A quote fixes a price and an account, and the nodes go to the first buyer
+to pay. Until migration 31 this was a platform admin's switch,
+`reservationsHoldNodes`, on by default (every reservation held its nodes
+from the moment it was made); dev and prod ran it off before the switch was
+dropped.
 
 `buyEngine(args)` is how a buyer pays and gets them in one call: it takes
 `amount` cycles (at least the quote's `required`) from the caller's account
@@ -1612,10 +1625,10 @@ card.
 
 A covered quote some of whose nodes are taken — by an engine, a bought one
 included, or an addition's reservation (`Lifecycle.takenFrom`) — is not
-built: possible only for a reservation that did not hold them, paid by a
-plain transfer while the switch was off. Its tick answers `#BadRequest`
-opening `nodes_taken: ` with those nodes; the check runs whichever way the
-switch is set and the tick pass counts the answer as gone through. Another
+built: possible only for a reservation paid by a plain transfer, which held
+nothing until its money landed. Its tick answers `#BadRequest` opening
+`nodes_taken: ` with those nodes, and the tick pass counts the answer as
+gone through. Another
 reservation still `#Pending` never stands in the way of a build, so of two
 paid for on one node the first whose tick sees its money, or whose
 `buyEngine` lands first, is built, never neither. Such a reservation cannot
@@ -1623,10 +1636,9 @@ be cancelled (its account covers it): its owner calls `reserveEngine` again
 under the same id on other nodes, which moves the reservation onto them —
 priced now, standing an hour from now, on the same subscription and so the
 same billing account, the record's name and the quote's replica version and
-subnet admins unchanged. A re-request on another node set moves a `#Pending`
-reservation whenever the switch is off or some of its nodes are taken;
-otherwise a live quote is answered unchanged, as before. The switch and the
-purchases are stable state (migration 30).
+subnet admins unchanged. A re-request on another node set moves a
+`#Pending` reservation; on the same node set a live quote is answered
+unchanged. The purchases are stable state (migration 30).
 
 The registry client has no row: it is internal (see
 [Registry client](#registry-client)), so each endpoint that calls it sets
@@ -1935,7 +1947,15 @@ Schema evolution uses moc's **enhanced multi-migration** (built with
   on, and `purchases`, empty, for `buyEngine`; folded while it had reached
   no environment that was kept from a first shape, `20261110_000200_PaymentHoldsAgain`,
   that re-added the three payment-hold fields, so a stack that applied that
-  shape is reinstalled).
+  shape is reinstalled) →
+  `20261112_000000_ReservationsNeverHoldNodes` (drops `reservationsHoldNodes`
+  once dev and prod ran it off: an unpaid reservation never holds its
+  nodes) →
+  `20261113_000000_UnspentReturns` (adds `returnAccount`, minted `null`, and
+  re-emits every payment intent and record, unchanged, at the `PaymentKind`
+  that gains `#Return` — the widening is not stable-compatible on its own, as
+  for `ProxyPayments`; reads `DropBillingHistory`'s `V3Payment*` shapes and
+  freezes `V4Payment*`).
   Each step that a later migration consumes freezes the shape it wrote
   (`Init.V1Engine`, `Subscriptions.V2Engine` / `V1Subscription` /
   `V1Transition`, `EngineOperator.V3Engine`, `Marketplace.V1PriceEntry`,

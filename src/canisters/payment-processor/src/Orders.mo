@@ -71,13 +71,12 @@ module {
 
 	/// Promised cycles: paid and not yet funded, or a charge under way (on a
 	/// saved card, or an invoice waiting on its owner). An unpaid page is
-	/// promised only while pages hold the float (`pagesHold`): a processor
-	/// that authorizes payments first holds none, since opening one costs its
-	/// payer nothing and held pages could keep the float from every paying
-	/// buyer. One paid when the float no longer covers it waits for a refill
+	/// not: it only authorizes its card, opening one costs its payer
+	/// nothing, and held pages could keep the float from every paying buyer.
+	/// One paid when the float no longer covers it waits for a refill
 	/// (`fundOrder`).
-	public func holdsCycles(order : Types.OrderRecord, pagesHold : Bool) : Bool {
-		order.state == #paid or (isOpen(order.state) and not isUnpaidPage(order)) or (pagesHold and isUnpaidPage(order));
+	public func holdsCycles(order : Types.OrderRecord) : Bool {
+		order.state == #paid or (isOpen(order.state) and not isUnpaidPage(order));
 	};
 
 	/// Something a person should look at: a refund, a dispute, an order in
@@ -207,7 +206,7 @@ module {
 		let open = Map.empty<Types.OrderId, ()>();
 
 		func index(order : Types.OrderRecord) {
-			if (holdsCycles(order, false)) Map.add(promised, Text.compare, order.id, order.cycles) else Map.remove(promised, Text.compare, order.id);
+			if (holdsCycles(order)) Map.add(promised, Text.compare, order.id, order.cycles) else Map.remove(promised, Text.compare, order.id);
 			if (isUnpaidPage(order)) Map.add(unpaidPages, Text.compare, order.id, order.cycles) else Map.remove(unpaidPages, Text.compare, order.id);
 			if (isOpen(order.state)) Map.add(open, Text.compare, order.id, ()) else Map.remove(open, Text.compare, order.id);
 		};

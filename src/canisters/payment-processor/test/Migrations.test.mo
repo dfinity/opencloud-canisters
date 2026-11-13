@@ -26,6 +26,7 @@ import RateFromEngineCanister "../src/migrations/20261026_000000_RateFromEngineC
 import AuthorizePayments "../src/migrations/20261109_000000_AuthorizePayments";
 import NoAuthorizePayments "../src/migrations/20261110_000000_NoAuthorizePayments";
 import AuthorizePaymentsAgain "../src/migrations/20261110_000100_AuthorizePaymentsAgain";
+import AlwaysAuthorizePayments "../src/migrations/20261112_000000_AlwaysAuthorizePayments";
 
 let billing : { owner : Principal; subaccount : ?Blob } = {
 	owner = Principal.fromText("q6cfj-fyaaa-aaaar-qb77q-cai");
@@ -428,6 +429,29 @@ do {
 		case null assert false;
 	};
 	assert Map.size(again.codeReplacements) == 0;
+
+	// --- the step that drops the setting: every page authorizes first ------------
+
+	// Turned on, as dev and prod ran it, then dropped: every other field
+	// carried as it was.
+	let always = AlwaysAuthorizePayments.migration({
+		var settings = { again.settings with authorize_payments = true };
+	});
+	assert always.settings == {
+		name = s.name;
+		processor_id = s.processor_id;
+		cycles_ledger = s.cycles_ledger;
+		engine_canister = s.engine_canister;
+		withdraw_account = s.withdraw_account;
+		stripe_api_base = s.stripe_api_base;
+		stripe_version = s.stripe_version;
+		fee_bps = s.fee_bps;
+		fee_fixed_cents = s.fee_fixed_cents;
+		return_origins = s.return_origins;
+		checkout_expiry_seconds = s.checkout_expiry_seconds;
+		webhook_tolerance_seconds = s.webhook_tolerance_seconds;
+		emails = s.emails;
+	};
 };
 
 Debug.print("PAYMENT PROCESSOR MIGRATIONS OK");

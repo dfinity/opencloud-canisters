@@ -101,9 +101,6 @@ module {
 		ledger : () -> Types.Result<Ledger.Ledger>;
 		ledgerFee : () -> Types.CyclesAmount;
 		flags : () -> Types.FeatureFlags;
-		/// Whether an unpaid engine reservation holds its nodes
-		/// (`setReservationsHoldNodes`).
-		reservationsHoldNodes : () -> Bool;
 		/// What a reservation's account still owes back to `buyEngine`
 		/// purchases another buyer beat to its nodes (`Purchases.owedReturn`):
 		/// those nodes and the cycles, which the account shows and which are
@@ -286,11 +283,9 @@ module {
 		/// that holds its nodes holds them until this decides it, however late
 		/// the tick ([Billing.heldNodeIdsExcept]), so a late start takes
 		/// nothing another engine was quoted. One that did not hold them —
-		/// unpaid with `reservationsHoldNodes` off — may find some taken
-		/// ([takenFrom]): it is not built, and waits [nodesTaken] for its
-		/// buyer to move it onto other nodes. Checked whichever way the switch
-		/// is set, so a reservation made while it was off is not built on
-		/// taken nodes after it is turned back on. Cycles a `buyEngine` took
+		/// unpaid until the money landed — may find some taken ([takenFrom]):
+		/// it is not built, and waits [nodesTaken] for its buyer to move it
+		/// onto other nodes. Cycles a `buyEngine` took
 		/// and owes back are not the buyer's to build on. A failed read
 		/// decides nothing: the next tick reads again. With no cycles ledger
 		/// configured nothing can have landed on the account, so the clock
@@ -1433,8 +1428,8 @@ module {
 		};
 
 		/// Whether an engine's quote holds its nodes: a `#Pending` row's as
-		/// [Billing.engineQuoteHolds] rules, off the switch and its account's
-		/// last reading; any other row's — a `#ReadyToCreate` row's, its funds
+		/// [Billing.engineQuoteHolds] rules, off its account's last reading;
+		/// any other row's — a `#ReadyToCreate` row's, its funds
 		/// proven and its build owed — always.
 		func engineReservationHolds(q : Types.Quote) : Bool {
 			switch (subscriptions.get(q.subscription_id)) {
@@ -1451,15 +1446,14 @@ module {
 				case (?r) ?(if (r.balance > owed) Nat.sub(r.balance, owed) else 0);
 				case null null;
 			};
-			Billing.engineQuoteHolds(q, env.reservationsHoldNodes(), balance);
+			Billing.engineQuoteHolds(q, balance);
 		};
 
 		/// Whether an engine's quote stands in the way of another reservation's
 		/// build: a `#Pending` row's never, since it is not built; any other
-		/// row's always. Two reservations on one node can both be paid for
-		/// only if one did not hold it — unpaid with `reservationsHoldNodes`
-		/// off — and the first whose tick sees its money, or whose `buyEngine`
-		/// lands first, is built.
+		/// row's always. Two reservations on one node can both be paid for,
+		/// since an unpaid one holds nothing, and the first whose tick sees
+		/// its money, or whose `buyEngine` lands first, is built.
 		func blocksBuild(q : Types.Quote) : Bool {
 			switch (subscriptions.get(q.subscription_id)) {
 				case (?{ state = #Pending }) false;
@@ -1518,10 +1512,9 @@ module {
 		public func holdToBuy(sub : Types.Subscription, nodeIds : [Principal]) : Types.Result<()> = holdToMove(sub, nodeIds);
 
 		/// [refuseHeldNodes] for `sub` moving its own `#Pending` reservation
-		/// onto `nodeIds`, holding nothing: what a reserve or a move checks
-		/// with `reservationsHoldNodes` off, when the quote it persists holds
-		/// no node either, so a reserve in flight never stands in the way of a
-		/// buyer ([takenToBuy]).
+		/// onto `nodeIds`, holding nothing: what a move checks, since the quote
+		/// it persists holds no node either, so a move in flight never stands
+		/// in the way of a buyer ([takenToBuy]).
 		public func refuseToMove(sub : Types.Subscription, nodeIds : [Principal]) : Types.Result<()> = refuseHeld(nodeIds, heldList(?sub.id, ?sub.engine_id, engineReservationHolds));
 
 		func holdAgainst(nodeIds : [Principal], held : List.List<Principal>) : Types.Result<()> {
@@ -1764,7 +1757,7 @@ module {
 		public func settlementFee(intent : Types.PaymentIntent) : Types.CyclesAmount {
 			switch (intent.kind) {
 				case (#Burn _) env.ledgerFee();
-				case (#Payout _ or #ProxyTopUp _ or #ProxyCreation _ or #ProxyReclaim _) intent.fee;
+				case (#Payout _ or #Return _ or #ProxyTopUp _ or #ProxyCreation _ or #ProxyReclaim _) intent.fee;
 			};
 		};
 

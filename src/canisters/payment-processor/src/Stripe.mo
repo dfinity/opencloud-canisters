@@ -346,10 +346,6 @@ module {
 		/// with no payment intent and collects no card, so neither is asked
 		/// for.
 		free : Bool;
-		/// The card is only authorized (`capture_method=manual`): the
-		/// processor takes the payment later (`capturePaymentIntent`), or
-		/// releases it (`cancelPaymentIntent`).
-		authorize : Bool;
 		/// Unix seconds.
 		expires_at : Int;
 	};
@@ -368,7 +364,10 @@ module {
 			("line_items[0][price_data][unit_amount]", Nat.toText(args.subtotal_cents)),
 			("line_items[0][price_data][product_data][name]", args.name)
 		];
-		let authorizeOnly = args.authorize and not args.free;
+		// A paying page only authorizes the card (`capture_method=manual`):
+		// the processor takes the payment later (`capturePaymentIntent`), or
+		// releases it (`cancelPaymentIntent`).
+		let authorizeOnly = not args.free;
 		if (not authorizeOnly) fields := fields.concat([("invoice_creation[enabled]", "true")]);
 		switch (args.detail) {
 			case (?d) fields := fields.concat([("line_items[0][price_data][product_data][description]", d)]);

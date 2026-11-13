@@ -24,12 +24,12 @@ module {
 	public func memoFor(id : Nat) : Blob = Text.encodeUtf8("engine-billing:" # Nat.toText(id));
 
 	/// The billing cycle a payment settles; `null` for one no cycle owes:
-	/// what the engine's proxies move.
+	/// what the engine's proxies move, and an ended engine's return.
 	public func cycleNumberOf(kind : Types.PaymentKind) : ?Nat {
 		switch (kind) {
 			case (#Payout { cycle_number }) ?cycle_number;
 			case (#Burn { cycle_number }) ?cycle_number;
-			case (#ProxyCreation _ or #ProxyTopUp _ or #ProxyReclaim _) null;
+			case (#ProxyCreation _ or #ProxyTopUp _ or #ProxyReclaim _ or #Return _) null;
 		};
 	};
 

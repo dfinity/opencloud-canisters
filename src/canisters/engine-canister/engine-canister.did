@@ -333,6 +333,10 @@ type Transition = record {
 // ICRC-1 account: holder principal + 32-byte derived subaccount.
 type Account = record { owner : principal; subaccount : blob };
 
+// An account on the cycles ledger as ICRC-1 names it: null is the owner's
+// default subaccount.
+type LedgerAccount = record { owner : principal; subaccount : opt blob };
+
 // --- Marketplace ---
 
 // Node type, mirroring the registry node_reward_type values the marketplace
@@ -616,18 +620,18 @@ type BilledEnginesPage = record {
 	next : opt SubscriptionId;
 };
 
-// A reservation: the priced nodes, held from every other engine until
-// expires_at (an hour after it was made), the account to fund, and what that
-// account has to hold for the nodes to be taken. Two kinds, told apart by the
+// A reservation: the priced nodes, their prices standing until expires_at (an
+// hour after it was made), the account to fund, and what that account has to
+// hold for the nodes to be taken. Two kinds, told apart by the
 // subscription's state: a Pending subscription's quote reserves a whole
 // engine before it is funded (reserveEngine) and carries its build
 // parameters; an Active subscription's quote reserves the nodes of a pending
 // addition (reserveNodes), with the two build fields empty. The activation
 // consumes the engine's quote, a join consumes the addition's, and a lapsed
-// quote holds nothing from the instant it lapses. With
-// getReservationsHoldNodes false, an engine's quote holds its nodes only once
-// its account covers it (buyEngine pays and starts it in one call); an
-// addition's holds them either way.
+// quote holds nothing from the instant it lapses. An engine's quote holds its
+// nodes only once its account covers it (buyEngine pays and starts it in one
+// call): unpaid, the nodes stay free and the first buyer to pay gets them. An
+// addition's quote holds its nodes until the join consumes it.
 type Quote = record {
 	subscription_id : SubscriptionId;
 	engine_id : EngineId;
@@ -912,6 +916,9 @@ type PaymentKind = variant {
 	// through the ledger's deposit. amount is what was credited, fee what
 	// the ledger kept of what the proxy sent.
 	ProxyReclaim : record { engine_id : EngineId; proxy_id : text; canister_id : principal };
+	// What an ended engine left unspent on its billing account, sent to the
+	// account a platform admin named for it (returnUnspent).
+	Return : record { to : LedgerAccount };
 };
 
 // A recorded obligation awaiting the drain timer. memo and
@@ -1159,6 +1166,7 @@ type FundingPreviewResult = variant { ok : FundingPreview; err : EngineError };
 type ProviderAccrualListResult = variant { ok : vec ProviderAccrual; err : EngineError };
 type PaymentRecordListResult = variant { ok : vec PaymentRecord; err : EngineError };
 type PaymentIntentListResult = variant { ok : vec PaymentIntent; err : EngineError };
+type PaymentIntentResult = variant { ok : PaymentIntent; err : EngineError };
 type SettlementAlertListResult = variant { ok : vec SettlementAlert; err : EngineError };
 type DeferredDeletionResult = variant { ok : DeferredDeletion; err : EngineError };
 type DeferredDeletionListResult = variant { ok : vec DeferredDeletion; err : EngineError };
@@ -1608,8 +1616,10 @@ service : (InitArgs) -> {
 	// itself. deleteEngine above, the owner's delete, ends these too.
 	//
 	// reserveEngine prices the node set from the registry + marketplace and
-	// answers with a quote that holds the nodes for an hour; re-requesting a
-	// pending engine's live quote returns it unchanged, any other engine
+	// answers with a quote whose prices stand for an hour (it holds the nodes
+	// once its account covers it, see Quote); re-requesting a pending
+	// engine's live quote on the same node set returns it unchanged, any
+	// other engine
 	// under the id is AlreadyExists, and a refused reserve leaves no engine
 	// behind. An engine id whose reservation lapsed or was cancelled - a
 	// record never built, its subscription terminated with no cycle - may be
@@ -1622,18 +1632,17 @@ service : (InitArgs) -> {
 	// the quote's required amount (GUARANTEE_DAYS of every quoted node's
 	// gross - the guarantee floor, no more) starts the engine, even past
 	// expires_at: it builds the subnet, opens cycle 0 and prepays its first
-	// day. Only an account still short after expires_at lapses. The quote
-	// holds its nodes until then (with getReservationsHoldNodes false, see
-	// Quote; buyEngine pays and starts it in one call).
+	// day. Only an account still short after expires_at lapses. An unpaid
+	// quote holds no node (see Quote; buyEngine pays and starts it in one
+	// call).
 	// A covered quote some of whose nodes someone else holds is not built:
 	// the tick answers BadRequest opening "nodes_taken: " with those nodes,
 	// and the reservation waits, Pending, for its owner to move it.
 	// Re-requesting the owner's Pending reservation on another node set moves
 	// it onto those nodes - priced now, standing an hour from now, on the same
 	// subscription and so the same billing account, its name, replica version
-	// and subnet admins unchanged - when getReservationsHoldNodes is false or
-	// some of its nodes are taken; otherwise a live quote is answered
-	// unchanged.
+	// and subnet admins unchanged. On the same node set a live quote is
+	// answered unchanged.
 	// reserveEngine: any signed-in principal, for themselves - the owner is
 	// then the caller whatever the argument says, the id has to be the
 	// console's engine-<uuid v4>, and their reservations are held to
@@ -1743,6 +1752,18 @@ service : (InitArgs) -> {
 	getCyclesLedger : () -> (opt principal) query;
 	setLedgerFee : (CyclesAmount) -> (UnitResult);
 	getLedgerFee : () -> (CyclesAmount) query;
+	// What an ended engine leaves on its billing account goes back, by a
+	// platform admin's hand, to the one account setReturnAccount names (the
+	// payment processor's that funded it; null stops returns, and this
+	// canister's own accounts are BadRequest). returnUnspent opens a Return
+	// payment of the whole balance less the ledger fee, which the settlement
+	// pass sends and records like a payout: only for a Terminated row with no
+	// payment waiting and no buyEngine return owed, and none for a balance the
+	// fee would swallow (BadRequest). Cycles that reach the account later are
+	// returned by calling again. Platform admin.
+	setReturnAccount : (opt LedgerAccount) -> (UnitResult);
+	getReturnAccount : () -> (opt LedgerAccount) query;
+	returnUnspent : (SubscriptionId) -> (PaymentIntentResult);
 	// The rollout switches (platform admin to set; also
 	// InitArgs.feature_flags). deferred_delete is read at an unfunded
 	// day-check: on, the engine is parked; off, it is deleted.
@@ -1753,14 +1774,6 @@ service : (InitArgs) -> {
 	// BadRequest). A lower limit ends no reservation that stands.
 	setReservationLimits : (ReservationLimits) -> (UnitResult);
 	getReservationLimits : () -> (ReservationLimits) query;
-	// Whether an unpaid engine reservation holds its nodes (platform admin to
-	// set; open to read). true, the default: from the moment it is made until
-	// a tick starts or lapses it. false: only once its account covers it, so
-	// listHeldNodeIds and listAvailableNodes leave unpaid reservations' nodes
-	// free, a reserve holds no node while it runs, and the first buyer to pay
-	// gets them. An addition's reservation holds its nodes either way.
-	setReservationsHoldNodes : (bool) -> (UnitResult);
-	getReservationsHoldNodes : () -> (bool) query;
 	// Buy a reserved engine: take amount cycles from the caller's account into
 	// the engine's billing account (icrc2_transfer_from, out of an allowance
 	// the caller gave this canister and spender_subaccount) and start the

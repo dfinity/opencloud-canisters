@@ -58,13 +58,14 @@ whose refusal or failure is only logged; the engine canister's own pass,
 every five minutes, picks the deposit up anyway. An engine canister that
 does not take ticks from the processor refuses it, harmlessly.
 
-### Authorizing first (`authorize_payments`)
+### Authorizing first
 
-Opening a page costs its payer nothing, so pages left open can keep the float
-from every paying buyer, and a purchase's reservation holds its nodes while
-nobody has paid. With the setting `authorize_payments` on (a controller's
-`setSettings`; off by default, which is all of the above), nothing scarce is
-held until a card is authorized:
+Opening a page costs its payer nothing, so pages left open could keep the
+float from every paying buyer, and a reservation that held its nodes would
+hold them while nobody has paid. So nothing scarce is held until a card is
+authorized. (Until migration 16 this was a controller's setting,
+`authorize_payments`, off by default; dev and prod ran it on from v0.29.16
+before it was dropped.)
 
 - Every page is made with `payment_intent_data[capture_method]=manual`, so
   Stripe only **authorizes** the card, and an open or authorized page holds
@@ -146,14 +147,17 @@ false }` when the account cannot pay the cycles, `failed { canceled }` when the
   (`float_short` in the log, the funding `pending`): its job sends it once
   the account can, and leaves it for a person (`needsReview`, `reviewOrder`
   `fund` once refilled) after its retries, about five hours. A purchase paid
-  on a page that took the money at once (opened before the setting was
-  turned on) is bought the same way when its cycles go, and refunded when
+  on a page that took the money at once (opened before pages only
+  authorized) is bought the same way when its cycles go, and refunded when
   its nodes were taken or its reservation lapsed first.
 
-Turning it off again is the rollback, after the engine canister's
-reservations hold their nodes again (`setReservationsHoldNodes(true)`): new
-pages take the payment at once and hold the float, and an order authorized
-before keeps its way to a capture.
+There is no switch to turn it off: the engine canister's unpaid
+reservations hold no node, so a page that took the payment at once would
+charge for nodes nothing holds. Nor can the release before be installed
+over this one: the deploy script refuses it (`moc --stable-compatible`), and a
+reinstall wipes the processor. The way back is the snapshot the deploy took,
+which loses every order and payment since
+([runbook §8](../../../docs/ai/backend/payments-operations-runbook.md#8-switch-and-roll-back)).
 
 ## Reads every replica agrees on
 
@@ -216,8 +220,8 @@ can ask nothing of anyone; it answers off what the canister keeps:
   quote as not applied until the next read. `allows_nano` is the coupon's
   `metadata.allow_nano`.
 - **The cover.** `quote` refuses (`not_accepting`) cycles the balance reading,
-  less what is spoken for (an unpaid page speaks for nothing while the
-  processor authorizes payments first), does not cover; `fund` reads the
+  less what is spoken for (an unpaid page speaks for nothing: it only
+  authorizes its card), does not cover; `fund` reads the
   balance itself.
   The reading is taken again on every minute's confirmation pass, so a float
   refilled shows within a minute.
@@ -596,7 +600,10 @@ the engine canister's rate held (read and fetched when it was read, source
 `20261110_000000_NoAuthorizePayments` withdrew that flow in v0.29.9 (drops
 the setting, reads an authorized order as `#cancelled`, drops capture and
 release jobs); `20261110_000100_AuthorizePaymentsAgain` brings it back, off,
-the same way the first did, and mints `codeReplacements` empty. Orders,
+the same way the first did, and mints `codeReplacements` empty;
+`20261111_000000_PurchasesInDoubt` mints `buysInDoubt` empty;
+`20261112_000000_AlwaysAuthorizePayments` drops the setting again, every
+page authorizing first for good. Orders,
 payers, card handles, the journal and the Stripe secrets are carried as they
 are: prod's processor is upgraded into it, not reinstalled.
 

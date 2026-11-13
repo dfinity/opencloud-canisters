@@ -133,13 +133,14 @@ let args : Stripe.SessionArgs = {
 	promotion_code = null;
 	save_card = true;
 	free = false;
-	authorize = false;
 	expires_at = 1_700_000_000;
 };
 
 // The page: one line at the subtotal, the payer's customer, the card saved
-// for later, an invoice made, the metadata on the session, the payment
-// intent and the invoice, and the order's key.
+// for later and only authorized, the metadata on the session and the payment
+// intent, and the order's key. No invoice of Stripe's, which refuses one for a
+// payment it does not take at once: the processor makes it after the
+// capture, as a record.
 do {
 	let req = Stripe.createSession(order, "dfinity", args);
 	assert req.method == #post;
@@ -159,9 +160,8 @@ do {
 	assert field(req.fields, "line_items[0][price_data][product_data][description]") == ?"Includes a fee of $3.45";
 	assert field(req.fields, "line_items[0][adjustable_quantity][enabled]") == null;
 	assert field(req.fields, "payment_intent_data[setup_future_usage]") == ?"off_session";
-	// The payment taken at once, as Stripe's default capture takes it.
-	assert field(req.fields, "payment_intent_data[capture_method]") == null;
-	assert field(req.fields, "invoice_creation[enabled]") == ?"true";
+	assert field(req.fields, "payment_intent_data[capture_method]") == ?"manual";
+	assert field(req.fields, "invoice_creation[enabled]") == null;
 	assert field(req.fields, "allow_promotion_codes") == null;
 	assert field(req.fields, "discounts[0][promotion_code]") == null;
 	assert field(req.fields, "metadata[order_id]") == ?orderId;
@@ -169,8 +169,7 @@ do {
 	assert field(req.fields, "payment_intent_data[metadata][order_id]") == ?orderId;
 	assert field(req.fields, "payment_intent_data[metadata][processor]") == ?"dfinity";
 	assert field(req.fields, "payment_intent_data[metadata][memo]") == ?Hex.encode(order.memo);
-	assert field(req.fields, "invoice_creation[invoice_data][metadata][order_id]") == ?orderId;
-	assert field(req.fields, "invoice_creation[invoice_data][metadata][processor]") == ?"dfinity";
+	assert field(req.fields, "invoice_creation[invoice_data][metadata][order_id]") == null;
 	assert Text.contains(Form.encode(req.fields), #text "line_items%5B0%5D%5Bprice_data%5D%5Bunit_amount%5D=12345");
 };
 
@@ -183,24 +182,12 @@ do {
 	assert field(req.fields, "line_items[0][price_data][product_data][description]") == null;
 };
 
-// A processor that authorizes payments first: the card only authorized on
-// the page, its payment intent stamped and its card saved as any page's. No
-// invoice of Stripe's, which refuses one for a payment it does not take at
-// once: the processor makes it after the capture, as a record.
-do {
-	let req = Stripe.createSession(order, "dfinity", { args with authorize = true });
-	assert field(req.fields, "payment_intent_data[capture_method]") == ?"manual";
-	assert field(req.fields, "payment_intent_data[setup_future_usage]") == ?"off_session";
-	assert field(req.fields, "payment_intent_data[metadata][order_id]") == ?orderId;
-	assert field(req.fields, "invoice_creation[enabled]") == null;
-	assert field(req.fields, "invoice_creation[invoice_data][metadata][order_id]") == null;
-};
-
 // A page the code makes free: the line and the code as any page's, but no
 // payment intent to stamp, no card to save and nothing to authorize, as
-// Stripe makes none of them.
+// Stripe makes none of them. Stripe makes its invoice, as nothing is taken
+// later.
 do {
-	let req = Stripe.createSession(order, "dfinity", { args with promotion_code = ?"promo_100"; free = true; authorize = true });
+	let req = Stripe.createSession(order, "dfinity", { args with promotion_code = ?"promo_100"; free = true });
 	assert field(req.fields, "payment_intent_data[capture_method]") == null;
 	assert field(req.fields, "line_items[0][price_data][unit_amount]") == ?"12345";
 	assert field(req.fields, "discounts[0][promotion_code]") == ?"promo_100";

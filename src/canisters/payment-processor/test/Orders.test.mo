@@ -372,14 +372,13 @@ do {
 	// A card only authorized is not paid yet either.
 	assert Orders.isUnpaidPage({ page with state = #authorized });
 	assert not Orders.isUnpaidPage({ page with state = #paid }) and not Orders.isUnpaidPage(charge);
-	for (pagesHold in [false, true].vals()) {
-		assert Orders.holdsCycles({ page with state = #paid }, pagesHold);
-		assert Orders.holdsCycles(charge, pagesHold) and Orders.holdsCycles({ charge with state = #requiresAction }, pagesHold);
-		assert not Orders.holdsCycles({ charge with state = #funded }, pagesHold);
-		assert not Orders.holdsCycles({ page with state = #expired }, pagesHold);
-		assert Orders.holdsCycles(page, pagesHold) == pagesHold;
-		assert Orders.holdsCycles({ page with state = #authorized }, pagesHold) == pagesHold;
-	};
+	assert Orders.holdsCycles({ page with state = #paid });
+	assert Orders.holdsCycles(charge) and Orders.holdsCycles({ charge with state = #requiresAction });
+	assert not Orders.holdsCycles({ charge with state = #funded });
+	assert not Orders.holdsCycles({ page with state = #expired });
+	// An unpaid page only authorizes its card: it holds nothing.
+	assert not Orders.holdsCycles(page);
+	assert not Orders.holdsCycles({ page with state = #authorized });
 
 	let service = Orders.Service(Map.empty<Types.OrderId, Types.OrderRecord>(), Map.empty<Text, Types.OrderId>(), Map.empty<Text, Types.OrderId>());
 	service.put(charge);

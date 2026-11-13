@@ -45,7 +45,7 @@ func fresh() : Billing.Service = Billing.Service(
 	Map.empty<Types.SubscriptionId, Types.Quote>()
 );
 
-/// Every engine's quote holds its nodes: `reservationsHoldNodes` on.
+/// Every engine's quote holds its nodes, as a paid one does.
 func always(_ : Types.Quote) : Bool = true;
 
 func lineOf(billing : Billing.Service, cycle : Types.BillingCycle, q : Types.QuotedNode) : Types.BilledNode {
@@ -503,7 +503,7 @@ do {
 	assert Billing.isInSubnet(lineOf(billing, joined, f)) and holds(billing.heldNodeIdsExcept(null, at, always), f);
 };
 
-// --- with the switch off, an unpaid engine reservation holds nothing; a payment hold or a covering balance holds it ---
+// --- an unpaid engine reservation holds nothing; a covering balance holds it ---
 do {
 	let billing = fresh();
 	let engine : Types.Quote = {
@@ -517,21 +517,19 @@ do {
 		replica_version = "";
 		extra_subnet_admins = [];
 	};
-	// On: held whatever was paid, as before the switch.
-	assert Billing.engineQuoteHolds(engine, true, null);
-	assert Billing.engineQuoteHolds(engine, true, ?0);
-	// Off: nothing paid, nothing held.
-	assert not Billing.engineQuoteHolds(engine, false, null);
-	assert not Billing.engineQuoteHolds(engine, false, ?279);
+	// Nothing paid, nothing held.
+	assert not Billing.engineQuoteHolds(engine, null);
+	assert not Billing.engineQuoteHolds(engine, ?0);
+	assert not Billing.engineQuoteHolds(engine, ?279);
 	// An account that covers the quote holds it.
-	assert Billing.engineQuoteHolds(engine, false, ?280);
-	assert Billing.engineQuoteHolds(engine, false, ?281);
+	assert Billing.engineQuoteHolds(engine, ?280);
+	assert Billing.engineQuoteHolds(engine, ?281);
 
 	// The rule as the held list applies it: to an engine's quote only.
 	billing.putQuote(engine);
-	let off = func(q : Types.Quote) : Bool = Billing.engineQuoteHolds(q, false, null);
+	let off = func(q : Types.Quote) : Bool = Billing.engineQuoteHolds(q, null);
 	assert not holds(billing.heldNodeIdsExcept(null, T0, off), a);
-	let paid = func(q : Types.Quote) : Bool = Billing.engineQuoteHolds(q, false, ?q.required);
+	let paid = func(q : Types.Quote) : Bool = Billing.engineQuoteHolds(q, ?q.required);
 	assert holds(billing.heldNodeIdsExcept(null, T0, paid), a) and not holds(billing.heldNodeIdsExcept(?1, T0, paid), a);
 	// An addition's quote beside an open cycle holds its nodes while it
 	// stands, whatever the rule says of engines' quotes.

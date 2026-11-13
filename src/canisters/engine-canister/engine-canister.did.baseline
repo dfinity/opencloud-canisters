@@ -166,6 +166,62 @@ type GetEngineOperatorBySubnetResult = record {
 	engine_operator_id : opt principal;
 };
 
+// id: 1 to 32 lowercase letters, digits and -. name: 1 to 64 characters.
+// base_url: OpenAI's style, the API version included
+// (https://host[:port][/path]). default_model: 1 to 64 characters, the model
+// the operator puts in a request that names none ("class/default", "router").
+// Without one, the operator sends such a request as it is.
+type InferenceProvider = record {
+	id : text;
+	name : text;
+	base_url : text;
+	default_model : opt text;
+};
+
+// What every new engine-operator is installed with: engine-operator.did's
+// InitArgs.iig_canister and inference_providers.
+type OperatorInference = record {
+	iig_canister : opt principal;
+	providers : vec InferenceProvider;
+};
+
+// Whether the operator roll-out runs, and the engines it upgrades first.
+type OperatorRolloutSettings = record {
+	enabled : bool;
+	canaries : vec EngineId;
+};
+
+// What an engine's operator was last found running. module_hash is null when
+// it could not be read or an install's outcome is not known; upgraded_at is
+// when this canister upgraded it to module_hash, null when it found it there;
+// error is why it does not run the wasm in place, null once it does.
+type OperatorCheck = record {
+	operator : principal;
+	module_hash : opt blob;
+	checked_at : Timestamp;
+	upgraded_at : opt Timestamp;
+	error : opt text;
+};
+
+type OperatorCheckRow = record { engine_id : EngineId; check : OperatorCheck };
+
+// Where the operator roll-out stands. halted: why the pass stopped, until a
+// platform admin turns it on again. upgrade_from: the module hashes an
+// operator may run to be upgraded, the latest last. target: the SHA-256 of
+// the wasm in place. left: the live engines whose operator is not known to
+// run it.
+type OperatorRollout = record {
+	settings : OperatorRolloutSettings;
+	halted : opt text;
+	upgrade_from : vec blob;
+	target : opt blob;
+	left : vec EngineId;
+	operators : vec OperatorCheckRow;
+};
+
+type OperatorRolloutResult = variant { ok : OperatorRollout; err : EngineError };
+type OperatorCheckResult = variant { ok : OperatorCheck; err : EngineError };
+
 // reportMembers's report: every member the engine's operator holds.
 type ReportMembersArgs = record {
 	engine_id : EngineId;
@@ -277,6 +333,10 @@ type Transition = record {
 // ICRC-1 account: holder principal + 32-byte derived subaccount.
 type Account = record { owner : principal; subaccount : blob };
 
+// An account on the cycles ledger as ICRC-1 names it: null is the owner's
+// default subaccount.
+type LedgerAccount = record { owner : principal; subaccount : opt blob };
+
 // --- Marketplace ---
 
 // Node type, mirroring the registry node_reward_type values the marketplace
@@ -348,6 +408,48 @@ type AdminSetPriceArgs = record {
 };
 type AdminClearPriceArgs = record {
 	provider : opt principal;
+	node_type : NodeType;
+	dc : opt DatacenterId;
+};
+
+// A provider's price for one customer: the owner of the engine its nodes
+// join. Stored apart from the marketplace, keyed
+// "customer,provider,type[,dc]". A node is quoted at it only where it is
+// below the provider's public price, with the public price's network fee on
+// top, so a node given away (net_cycles = 0) still pays the fee.
+type CustomerPriceEntry = record {
+	customer : principal;
+	provider : principal;
+	node_type : NodeType;
+	// null for every datacenter of the provider.
+	dc : opt DatacenterId;
+	// The provider's payout for ONE DAY; 0 gives the node away.
+	net_cycles : CyclesAmount;
+	updated_at : Timestamp;
+};
+type SetCustomerPriceArgs = record {
+	customer : principal;
+	node_type : NodeType;
+	dc : opt DatacenterId;
+	// Per DAY, not per month.
+	net_cycles : CyclesAmount;
+};
+type ClearCustomerPriceArgs = record {
+	customer : principal;
+	node_type : NodeType;
+	dc : opt DatacenterId;
+};
+type AdminSetCustomerPriceArgs = record {
+	provider : principal;
+	customer : principal;
+	node_type : NodeType;
+	dc : opt DatacenterId;
+	// Per DAY, not per month.
+	net_cycles : CyclesAmount;
+};
+type AdminClearCustomerPriceArgs = record {
+	provider : principal;
+	customer : principal;
 	node_type : NodeType;
 	dc : opt DatacenterId;
 };
@@ -518,15 +620,18 @@ type BilledEnginesPage = record {
 	next : opt SubscriptionId;
 };
 
-// A reservation: the priced nodes, held from every other engine until
-// expires_at (an hour after it was made), the account to fund, and what that
-// account has to hold for the nodes to be taken. Two kinds, told apart by the
+// A reservation: the priced nodes, their prices standing until expires_at (an
+// hour after it was made), the account to fund, and what that account has to
+// hold for the nodes to be taken. Two kinds, told apart by the
 // subscription's state: a Pending subscription's quote reserves a whole
 // engine before it is funded (reserveEngine) and carries its build
 // parameters; an Active subscription's quote reserves the nodes of a pending
 // addition (reserveNodes), with the two build fields empty. The activation
 // consumes the engine's quote, a join consumes the addition's, and a lapsed
-// quote holds nothing from the instant it lapses.
+// quote holds nothing from the instant it lapses. An engine's quote holds its
+// nodes only once its account covers it (buyEngine pays and starts it in one
+// call): unpaid, the nodes stay free and the first buyer to pay gets them. An
+// addition's quote holds its nodes until the join consumes it.
 type Quote = record {
 	subscription_id : SubscriptionId;
 	engine_id : EngineId;
@@ -544,6 +649,53 @@ type Quote = record {
 	// Empty on an addition's reservation.
 	replica_version : text;
 	extra_subnet_admins : vec principal;
+};
+
+// The cycles ledger's refusal of an icrc2_transfer_from (ICRC-2).
+type TransferFromError = variant {
+	BadFee : record { expected_fee : nat };
+	BadBurn : record { min_burn_amount : nat };
+	InsufficientFunds : record { balance : nat };
+	InsufficientAllowance : record { allowance : nat };
+	TooOld;
+	CreatedInFuture : record { ledger_time : nat64 };
+	Duplicate : record { duplicate_of : nat };
+	TemporarilyUnavailable;
+	GenericError : record { error_code : nat; message : text };
+};
+
+// buyEngine's arguments: the reserved engine, and the transfer that pays for
+// it, taken from the caller's account out of an allowance the caller gave
+// this canister (icrc2_approve on the cycles ledger).
+type BuyEngineArgs = record {
+	engine_id : EngineId;
+	// Cycles taken into the engine's billing account: at least the quote's
+	// required; more is runway.
+	amount : CyclesAmount;
+	// The caller's subaccount they come from; null is the default one.
+	from_subaccount : opt blob;
+	// The subaccount of this canister the allowance names as spender; null is
+	// the default one.
+	spender_subaccount : opt blob;
+	// The ledger fee the caller pays on top; null is the ledger's.
+	fee : opt nat;
+	memo : opt blob;
+	// The transfer's deduplication time (nanoseconds since the epoch). With
+	// it, a call repeated with the same caller, engine and time answers what
+	// the first did rather than paying again.
+	created_at_time : opt nat64;
+};
+
+// buyEngine's answer. bought: the cycles landed at block and the engine is
+// built from them. nodes_taken: some of the quote's nodes are someone else's,
+// nothing is built and nothing kept - returned is the block that sent the
+// cycles back when another buyer took the nodes while they were being taken.
+// transfer_failed: the ledger refused the transfer, nothing moved.
+type BuyEngineResult = variant {
+	bought : record { subscription_id : SubscriptionId; block : nat };
+	nodes_taken : record { nodes : vec principal; returned : opt nat };
+	transfer_failed : TransferFromError;
+	err : EngineError;
 };
 
 type ReserveEngineArgs = record {
@@ -724,6 +876,10 @@ type EngineFunding = record {
 	// The named principal's own role on the engine; null when it has none,
 	// or when no principal was named.
 	role : opt Role;
+	// When a reserved engine's reservation lapses: its quote's expires_at, the
+	// end a processor's page closes ahead of. null for any engine not a
+	// standing reservation, and from a canister before this field.
+	reservation_expires_at : opt Timestamp;
 };
 
 // getEngineFunding's question: the engine, and optionally a principal whose
@@ -760,6 +916,9 @@ type PaymentKind = variant {
 	// through the ledger's deposit. amount is what was credited, fee what
 	// the ledger kept of what the proxy sent.
 	ProxyReclaim : record { engine_id : EngineId; proxy_id : text; canister_id : principal };
+	// What an ended engine left unspent on its billing account, sent to the
+	// account a platform admin named for it (returnUnspent).
+	Return : record { to : LedgerAccount };
 };
 
 // A recorded obligation awaiting the drain timer. memo and
@@ -1007,6 +1166,7 @@ type FundingPreviewResult = variant { ok : FundingPreview; err : EngineError };
 type ProviderAccrualListResult = variant { ok : vec ProviderAccrual; err : EngineError };
 type PaymentRecordListResult = variant { ok : vec PaymentRecord; err : EngineError };
 type PaymentIntentListResult = variant { ok : vec PaymentIntent; err : EngineError };
+type PaymentIntentResult = variant { ok : PaymentIntent; err : EngineError };
 type SettlementAlertListResult = variant { ok : vec SettlementAlert; err : EngineError };
 type DeferredDeletionResult = variant { ok : DeferredDeletion; err : EngineError };
 type DeferredDeletionListResult = variant { ok : vec DeferredDeletion; err : EngineError };
@@ -1014,6 +1174,7 @@ type NatResult = variant { ok : nat; err : EngineError };
 type RateResult = variant { ok : Rate; err : EngineError };
 
 type PriceEntryResult = variant { ok : PriceEntry; err : EngineError };
+type CustomerPriceEntryResult = variant { ok : CustomerPriceEntry; err : EngineError };
 
 type SubscriptionResult = variant { ok : Subscription; err : EngineError };
 type SubscriptionListResult = variant { ok : vec Subscription; err : EngineError };
@@ -1265,12 +1426,18 @@ service : (InitArgs) -> {
 	// the owner. Anyone else is Unauthorized. The name is half of the
 	// platform domain the backend issues for the engine, so it is trimmed
 	// of surrounding whitespace and refused as a BadRequest naming the rule
-	// when empty, when its DNS-safe form exceeds the label budget, or when
+	// when empty, when longer than 64 characters (as on create and
+	// reserve), when its DNS-safe form exceeds the label budget, or when
 	// that form, "--" and the engine's slug do not fit one DNS label. A
 	// deleted engine is NotFound. The previous (name, slug) pair is
 	// retained, keeping the old domain unclaimable. Idempotent; returns
 	// the updated metadata.
 	renameEngine : (EngineId, text) -> (MetadataResult);
+
+	// Owner only: enroll a principal as EngineDeveloper on the engine's operator
+	// (relayed as enrollDeveloperFromRegistry). Idempotent; a BadRequest until
+	// the operator is installed.
+	enrollEngineDeveloper : (EngineId, principal) -> (UnitResult);
 
 	// Reads
 	// Public (unauthenticated): the agent-facing API guide as markdown
@@ -1352,6 +1519,11 @@ service : (InitArgs) -> {
 	// 200 KB on mainnet. Each page is read afresh, so a node can change hands
 	// between two pages. Same gates, and the same null until caught up.
 	listAvailableNodesPage : (ListAvailableNodesPageArgs) -> (AvailableNodesPageResult) query;
+	// The nodes of the types offered to new engines that are already part of
+	// an engine: every live engine's subnet members off the registry copy, in
+	// listAvailableNodes' shape. A reservation's nodes are not listed. null
+	// until the copy has caught up. Open to anyone, as a query only.
+	listTakenNodes : () -> (AvailableNodesResult) query;
 	// How far the registry copy has got: cheap, to poll before reading the
 	// copy again. Open to anyone.
 	registryCopyStatus : () -> (RegistryCopyStatus) query;
@@ -1413,6 +1585,16 @@ service : (InitArgs) -> {
 	listProviderPrices : (principal) -> (vec PriceEntry) query;
 	listMarketplacePrices : () -> (vec MarketplaceEntry) query;
 
+	// Customer prices: a provider's price for one engine owner, vetted
+	// provider self-serve (keyed to the caller) or platform admin for any
+	// provider. Never for type4 or type4_5, which pay their provider nothing.
+	// Public read.
+	setCustomerPrice : (SetCustomerPriceArgs) -> (CustomerPriceEntryResult);
+	clearCustomerPrice : (ClearCustomerPriceArgs) -> (UnitResult);
+	adminSetCustomerPrice : (AdminSetCustomerPriceArgs) -> (CustomerPriceEntryResult);
+	adminClearCustomerPrice : (AdminClearCustomerPriceArgs) -> (UnitResult);
+	listCustomerPrices : () -> (vec CustomerPriceEntry) query;
+
 	// Derived funding subaccounts
 	billingSubaccount : (SubscriptionId) -> (blob) query;
 	freezeSubaccount : (SubscriptionId) -> (blob) query;
@@ -1434,8 +1616,10 @@ service : (InitArgs) -> {
 	// itself. deleteEngine above, the owner's delete, ends these too.
 	//
 	// reserveEngine prices the node set from the registry + marketplace and
-	// answers with a quote that holds the nodes for an hour; re-requesting a
-	// pending engine's live quote returns it unchanged, any other engine
+	// answers with a quote whose prices stand for an hour (it holds the nodes
+	// once its account covers it, see Quote); re-requesting a pending
+	// engine's live quote on the same node set returns it unchanged, any
+	// other engine
 	// under the id is AlreadyExists, and a refused reserve leaves no engine
 	// behind. An engine id whose reservation lapsed or was cancelled - a
 	// record never built, its subscription terminated with no cycle - may be
@@ -1448,8 +1632,17 @@ service : (InitArgs) -> {
 	// the quote's required amount (GUARANTEE_DAYS of every quoted node's
 	// gross - the guarantee floor, no more) starts the engine, even past
 	// expires_at: it builds the subnet, opens cycle 0 and prepays its first
-	// day. Only an account still short after expires_at lapses. The quote
-	// holds its nodes until then.
+	// day. Only an account still short after expires_at lapses. An unpaid
+	// quote holds no node (see Quote; buyEngine pays and starts it in one
+	// call).
+	// A covered quote some of whose nodes someone else holds is not built:
+	// the tick answers BadRequest opening "nodes_taken: " with those nodes,
+	// and the reservation waits, Pending, for its owner to move it.
+	// Re-requesting the owner's Pending reservation on another node set moves
+	// it onto those nodes - priced now, standing an hour from now, on the same
+	// subscription and so the same billing account, its name, replica version
+	// and subnet admins unchanged. On the same node set a live quote is
+	// answered unchanged.
 	// reserveEngine: any signed-in principal, for themselves - the owner is
 	// then the caller whatever the argument says, the id has to be the
 	// console's engine-<uuid v4>, and their reservations are held to
@@ -1477,7 +1670,9 @@ service : (InitArgs) -> {
 	// terminated Cancelled (UserCanceled on the log), the nodes free at
 	// once; a running engine's addition is simply released. A funded engine
 	// waiting on its build is refused: its build is owed, so delete the
-	// engine instead. NotFound when nothing is reserved.
+	// engine instead. So is a pending engine whose account covers the quote,
+	// or one a buyEngine is paying for this moment (BadRequest, retry).
+	// NotFound when nothing is reserved.
 	cancelReservation : (EngineId) -> (QuoteResult);
 	// forceTerminateManagedSubscription is the platform-admin teardown: the
 	// subnet is deleted, every guarantee still running is paid at once, the
@@ -1557,6 +1752,18 @@ service : (InitArgs) -> {
 	getCyclesLedger : () -> (opt principal) query;
 	setLedgerFee : (CyclesAmount) -> (UnitResult);
 	getLedgerFee : () -> (CyclesAmount) query;
+	// What an ended engine leaves on its billing account goes back, by a
+	// platform admin's hand, to the one account setReturnAccount names (the
+	// payment processor's that funded it; null stops returns, and this
+	// canister's own accounts are BadRequest). returnUnspent opens a Return
+	// payment of the whole balance less the ledger fee, which the settlement
+	// pass sends and records like a payout: only for a Terminated row with no
+	// payment waiting and no buyEngine return owed, and none for a balance the
+	// fee would swallow (BadRequest). Cycles that reach the account later are
+	// returned by calling again. Platform admin.
+	setReturnAccount : (opt LedgerAccount) -> (UnitResult);
+	getReturnAccount : () -> (opt LedgerAccount) query;
+	returnUnspent : (SubscriptionId) -> (PaymentIntentResult);
 	// The rollout switches (platform admin to set; also
 	// InitArgs.feature_flags). deferred_delete is read at an unfunded
 	// day-check: on, the engine is parked; off, it is deleted.
@@ -1567,6 +1774,27 @@ service : (InitArgs) -> {
 	// BadRequest). A lower limit ends no reservation that stands.
 	setReservationLimits : (ReservationLimits) -> (UnitResult);
 	getReservationLimits : () -> (ReservationLimits) query;
+	// Buy a reserved engine: take amount cycles from the caller's account into
+	// the engine's billing account (icrc2_transfer_from, out of an allowance
+	// the caller gave this canister and spender_subaccount) and start the
+	// engine on them. The quote has to stand (else BadRequest opening
+	// "quote_expired:") and amount cover its required. In order: its nodes
+	// checked (someone else's: nodes_taken; another purchase collecting for
+	// them right now: BadRequest "another write is in flight", ask again);
+	// the caller's allowance and balance read (short of amount and its fee:
+	// transfer_failed, nothing held, so no one claims a node without the
+	// cycles to pay); the nodes checked again and claimed for this call alone;
+	// the cycles taken, and the engine made ReadyToCreate in the message they
+	// land in. Two buyers never both pay for a node. Nodes found taken once
+	// the cycles landed all the same are answered nodes_taken with the block
+	// that sent the cycles back, the ledger's fee less. A refused transfer is
+	// transfer_failed, nothing moved. Anyone may pay for a reservation; the
+	// engine is its owner's. With created_at_time, a call repeated with the
+	// same caller, engine and time answers what the first did (a purchase
+	// that bought its engine, however late), one made while the first is
+	// still running is told to ask again (BadRequest "another write is in
+	// flight"), and the ledger deduplicates the transfer on it.
+	buyEngine : (BuyEngineArgs) -> (BuyEngineResult);
 	// Every parked engine - drained under deferred_delete, or a build
 	// fence's orphan the controller refused: which subnet, why, and since
 	// when (platform admin).
@@ -1588,7 +1816,10 @@ service : (InitArgs) -> {
 	// payout takes what it paid off it. A query, open to anyone; BadRequest
 	// for a row the canister neither bills nor has parked, and while nothing
 	// has read the account yet. listFundingPositions is every such engine's
-	// position in one call (one not read yet is left out).
+	// position in one call (one not read yet is left out). A reservation
+	// never built is answered only to a caller with a role on it, as
+	// getEngineViews answers it: NotFound, and no row in the list, to anyone
+	// else.
 	getFundingPosition : (SubscriptionId) -> (FundingPositionResult) query;
 	listFundingPositions : () -> (vec FundingPosition) query;
 	// Whether the principal manages the subscription's engine (its Owner or
@@ -1599,7 +1830,8 @@ service : (InitArgs) -> {
 	canManagePayments : (SubscriptionId, principal) -> (bool) query;
 	// The engine a subscription is for, as a payment processor checks the
 	// engine it was asked to fund against the subscription it delivers to.
-	// A query, open to anyone.
+	// A query, open to anyone; null for a reservation never built to a
+	// caller with no role on it.
 	engineOfSubscription : (SubscriptionId) -> (opt EngineId) query;
 	// Where a payment processor sends the cycles for an engine it knows only
 	// by id: its subscription, billing account (billingAccount), state, and
@@ -1691,13 +1923,22 @@ service : (InitArgs) -> {
 	setProxyWasm : (blob) -> (UnitResult);
 	getProxyWasmHash : () -> (opt blob) query;
 	// The engine-operator wasm this canister installs on every #Active engine
-	// with no operator, and its SHA-256. The uploader becomes those
-	// operators' platform admin and second controller. Upload: platform-admin
-	// only.
+	// with no operator, and its SHA-256. Operators running the wasm an upload
+	// replaces may be upgraded by the roll-out from then on. Upload: platform
+	// admin or controller.
 	setOperatorWasm : (blob) -> (UnitResult);
 	getOperatorWasmHash : () -> (opt blob) query;
-	// Who uploaded it: new operators' platform admin and second controller.
+	// New operators' platform admin and second controller, the backend that
+	// drives them; nothing is installed until one is named. Set:
+	// platform-admin only. getOperatorWasmUploader is its older name.
+	setOperatorPlatformAdmin : (principal) -> (UnitResult);
+	getOperatorPlatformAdmin : () -> (opt principal) query;
 	getOperatorWasmUploader : () -> (opt principal) query;
+	// The inference settings every new operator is installed with; operators
+	// already installed keep theirs. Set: platform-admin only, and settings
+	// the operator would trap its install on are refused.
+	setOperatorInference : (OperatorInference) -> (UnitResult);
+	getOperatorInference : () -> (OperatorInference) query;
 	// Install the engine's operator, or finish an install a failure stopped:
 	// the NNS engine controller creates the canister on the engine's subnet,
 	// this canister installs the uploaded wasm, records it on the engine and
@@ -1705,6 +1946,18 @@ service : (InitArgs) -> {
 	// one-minute pass does this for every engine due one. Platform admin, or
 	// this canister.
 	installEngineOperator : (EngineId) -> (PrincipalResult);
+	// The operator roll-out: a one-minute pass upgrades the operators already
+	// installed to the wasm in place, a few at a time, the canaries first and
+	// the others once every canary has run it for 30 minutes. Only an
+	// operator running a wasm this canister held before is upgraded; it is
+	// stopped, upgraded with its memory kept and started again. A failed
+	// install or an operator left stopped halts it. Off until turned on;
+	// turning it on lifts a halt. Platform-admin only.
+	setOperatorRollout : (OperatorRolloutSettings) -> (UnitResult);
+	getOperatorRollout : () -> (OperatorRolloutResult) query;
+	// Bring the engine's operator to the wasm in place now, whatever the
+	// roll-out's state; a failure does not halt it. Platform-admin only.
+	upgradeEngineOperator : (EngineId) -> (OperatorCheckResult);
 	// The ordinary subnet createProxy creates new proxies on; null lets the CMC
 	// choose. Proxies already made stay where they are. Platform-admin only.
 	setProxySubnet : (opt principal) -> (UnitResult);

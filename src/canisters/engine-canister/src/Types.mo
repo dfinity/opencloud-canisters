@@ -1049,6 +1049,16 @@ module {
 		/// through the ledger's `deposit`. `amount` is what was credited, `fee`
 		/// what the ledger kept of what the proxy sent.
 		#ProxyReclaim : { engine_id : EngineId; proxy_id : Text; canister_id : Principal };
+		/// What an ended engine left unspent on its billing account, sent to
+		/// the account a platform admin named for it (`returnUnspent`).
+		#Return : { to : LedgerAccount };
+	};
+
+	/// An account on the cycles ledger as ICRC-1 names it: `null` is the
+	/// owner's default subaccount.
+	public type LedgerAccount = {
+		owner : Principal;
+		subaccount : ?Blob;
 	};
 
 	public type PaymentIntent = {

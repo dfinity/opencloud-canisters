@@ -305,12 +305,6 @@ type SettingsArgs = record {
 	// Whether Stripe emails this account's payers (receipts, failed
 	// payments): what status().features.emails says.
 	emails : opt bool;
-	// Whether a page only authorizes the card, taken once the account can
-	// send the cycles and, for a purchase, the engine canister has sold the
-	// engine for them (buyEngine: the cycles taken and its nodes free, none
-	// held meanwhile); an open page then holds nothing of the float. Off (the default), a page takes the payment at once and holds
-	// its cycles from the float while it is open.
-	authorize_payments : opt bool;
 };
 
 type Settings = record {
@@ -327,7 +321,6 @@ type Settings = record {
 	checkout_expiry_seconds : nat;
 	webhook_tolerance_seconds : nat;
 	emails : bool;
-	authorize_payments : bool;
 };
 
 // Sent on install and on every upgrade. Roles replace their lists, settings
