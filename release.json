@@ -1,6 +1,6 @@
 {
-  "release": "v0.30.4",
-  "source_commit": "3c5e267907ee9400a2dfad0780c5d6f8eca38480",
+  "release": "v0.30.5",
+  "source_commit": "13acf7f2ce71b618dd2ba06ba2437a3550594b2f",
   "wasm_sha256": {
     "engine-canister": "7a9aa60d4526cac58a8c273a7adabf15cf512994cccfaa7f677ec471cceccb9b",
     "engine-operator": "301487f796a3c40f2fd8fb626c22ce956906b78a3c485e431debd5aaa63c5fa6",
