@@ -30,6 +30,7 @@ import Billing "./Billing";
 import Claims "./Claims";
 import Controller "./Controller";
 import Deferrals "./Deferrals";
+import EndedQuotes "./EndedQuotes";
 import Engines "./Engines";
 import Halts "./Halts";
 import Ledger "./Ledger";
@@ -2265,10 +2266,150 @@ shared ({ caller = installer }) actor class EngineCanister(
 				"engine-canister: tick pass: " # Nat.toText(ticked) # " ticked, " # Nat.toText(failed)
 				# " failed, " # Nat.toText(notSent) # " not sent in " # Telemetry.secondsText(telemetry.tickPassDuration())
 			);
+			let removed = await* pruneEndedQuotes();
+			if (removed > 0) telemetry.log(#tick_pass, "engine-canister: removed " # Nat.toText(removed) # " quotes that ended unpaid");
 			ticked;
 		} finally {
 			tickPassRunning := false;
 		};
+	};
+
+	/// Where the next pass's walk for ended quotes starts
+	/// ([pruneEndedQuotes]): past the last row the previous walk looked at,
+	/// and back at the first once a walk reached the end, so a record kept
+	/// for its balance never holds the others back. Transient: an upgrade
+	/// starts the walk over.
+	transient var endedQuotesFrom : Types.SubscriptionId = 0;
+
+	/// Every subscription a payment has named, waiting or recorded, as far as
+	/// the records were read ([notePayments]). Transient: an upgrade reads
+	/// them again before anything is removed.
+	transient let paidSubscriptions = Set.empty<Types.SubscriptionId>();
+
+	/// The payment id the next read of the records starts at.
+	transient var paymentRecordsFrom : Nat = 0;
+
+	/// Note in [paidSubscriptions] the subscription of every payment waiting,
+	/// and of the records from where the last read stopped, at most
+	/// [EndedQuotes.RECORDS_PER_PASS] of them; whether it reached the last
+	/// record. A record keeps its payment's id, allocated in order, and its
+	/// payment waited first: one recorded below where the read stopped was
+	/// waiting, so noted, when the read went past it.
+	private func notePayments() : Bool {
+		for (intent in paymentService.all().vals()) Set.add(paidSubscriptions, Nat.compare, intent.subscription_id);
+		var read = 0;
+		for ((id, record) in paymentService.recordsFrom(paymentRecordsFrom)) {
+			if (read == EndedQuotes.RECORDS_PER_PASS) return false;
+			Set.add(paidSubscriptions, Nat.compare, record.subscription_id);
+			paymentRecordsFrom := id + 1;
+			read += 1;
+		};
+		true;
+	};
+
+	/// Remove what quotes that ended unpaid left behind ([EndedQuotes]), as
+	/// `hardDeleteEngine` removes an engine, once kept [EndedQuotes.KEEP_NS]:
+	/// at most [EndedQuotes.PER_PASS] a pass, among
+	/// [EndedQuotes.SCAN_PER_PASS] rows. Only a record nothing of money names:
+	/// no payment waiting or recorded for its row ([notePayments], read to
+	/// the end first), no purchase kept, no proxy, and an account the ledger
+	/// reads empty. Each row's write claim is held from before its read to its
+	/// removal, so no return or payout lands on it in between. Cycles that
+	/// reached the account keep the row, for `returnUnspent`, and a failed
+	/// read keeps it for the next pass. Answers how many went.
+	private func pruneEndedQuotes() : async* Nat {
+		let at = now();
+		let found = List.empty<Types.Subscription>();
+		let rows = subscriptionService.from(endedQuotesFrom);
+		var scanned = 0;
+		var reachedEnd = false;
+		label walk while (scanned < EndedQuotes.SCAN_PER_PASS and List.size(found) < EndedQuotes.PER_PASS) {
+			switch (rows.next()) {
+				case null {
+					reachedEnd := true;
+					break walk;
+				};
+				case (?sub) {
+					scanned += 1;
+					endedQuotesFrom := sub.id + 1;
+					if (endedUnpaidQuote(sub, at)) List.add(found, sub);
+				};
+			};
+		};
+		if (reachedEnd) endedQuotesFrom := 0;
+		if (List.isEmpty(found)) return 0;
+		// With no cycles ledger to read, no account is known empty: a ledger
+		// named before may hold cycles on it.
+		let ?ledger = cyclesLedger else return 0;
+		if (not notePayments()) return 0;
+		let bought = Purchases.subscriptionIds(purchases);
+		let claimed = List.toArray(
+			List.filter<Types.Subscription>(
+				found,
+				func(sub) = not Set.contains(paidSubscriptions, Nat.compare, sub.id) and not Set.contains(bought, Nat.compare, sub.id) and writeClaims.claim(sub.id)
+			)
+		);
+		try {
+			let empty = await* emptyAccounts(Ledger.at(ledger), claimed);
+			// Checked again: the reads awaited.
+			let gone = List.empty<Types.Subscription>();
+			for (read in empty.vals()) {
+				switch (subscriptionService.get(read.id)) {
+					case (?sub) if (endedUnpaidQuote(sub, now()) and paymentService.pendingFor(sub.id).size() == 0) List.add(gone, sub);
+					case _ ();
+				};
+			};
+			engineService.hardDeleteEvery(List.toArray(List.map<Types.Subscription, Types.EngineId>(gone, func(sub) = sub.engine_id)));
+			for (sub in List.values(gone)) {
+				operatorService.forget(sub.engine_id);
+				subscriptionService.dropForEngine(sub.engine_id);
+				haltService.drop(sub.engine_id);
+				lifecycle.forgetReading(sub.id);
+			};
+			List.size(gone);
+		} finally {
+			for (sub in claimed.vals()) writeClaims.release(sub.id);
+		};
+	};
+
+	/// Whether `sub` is a quote that ended unpaid ([EndedQuotes.endedUnpaid])
+	/// long enough ago at `at`, its engine's current row, and nothing else at
+	/// work on it: not billed or parked, no operator install in flight, no
+	/// proxy. The row's write claim is the caller's to check.
+	private func endedUnpaidQuote(sub : Types.Subscription, at : Types.Timestamp) : Bool {
+		// Most rows walked are live: their log is never read.
+		switch (sub.state) {
+			case (#Terminated _) ();
+			case _ return false;
+		};
+		let ?engine = engineService.get(sub.engine_id) else return false;
+		if (subscriptionService.idForEngine(engine.id) != ?sub.id) return false;
+		let ?endedAt = EndedQuotes.endedUnpaid(engine, sub, subscriptionService.transitions(sub.id, 0, 3)) else return false;
+		EndedQuotes.due(endedAt, at) and billingService.listCycles(sub.id).size() == 0 and not lifecycle.isTracked(sub.id) and proxyService.forEngine(engine.id).size() == 0 and not Map.containsKey(subnetAdminWriters, Text.compare, engine.id);
+	};
+
+	/// The rows of `subs` whose billing account the ledger reads empty,
+	/// `TICKS_IN_FLIGHT` reads at a time. A read that fails leaves its row
+	/// out.
+	private func emptyAccounts(ledger : Ledger.Ledger, subs : [Types.Subscription]) : async* [Types.Subscription] {
+		let out = List.empty<Types.Subscription>();
+		var from = 0;
+		while (from < subs.size()) {
+			let to = Nat.min(from + TICKS_IN_FLIGHT, subs.size());
+			let reads = List.empty<(Types.Subscription, async Nat)>();
+			var i = from;
+			while (i < to) {
+				try {
+					List.add(reads, (subs[i], ledger.icrc1_balance_of(lifecycle.billingLedgerAccount(subs[i].id))));
+				} catch (_) {};
+				i += 1;
+			};
+			for ((sub, read) in List.values(reads)) {
+				try { if ((await read) == 0) List.add(out, sub) } catch (_) {};
+			};
+			from := to;
+		};
+		List.toArray(out);
 	};
 
 	private func transferIntent(
@@ -2554,7 +2695,8 @@ shared ({ caller = installer }) actor class EngineCanister(
 	/// An id another owner's record holds is theirs, whatever became of it:
 	/// a reservation that lapsed or was cancelled is reserved again only by
 	/// the owner it was made for, so nobody else can wipe it and take the id
-	/// over. Refused as taken, as a running engine's id always was.
+	/// over. Refused as taken, as a running engine's id always was, for as
+	/// long as the record is kept ([pruneEndedQuotes]).
 	private func takenByAnother(id : Types.EngineId, owner : Principal) : Bool {
 		switch (engineService.get(id)) {
 			case (?engine) not Principal.equal(engine.owner, owner);
@@ -3725,15 +3867,17 @@ shared ({ caller = installer }) actor class EngineCanister(
 	/// from the account: no payment waiting — its last cycle's payouts and burn
 	/// go first — and no `buyEngine` return. Answers the payment it opened; a
 	/// balance the fee would swallow opens none. Cycles that reach the account
-	/// later, a proxy's reclaim, are returned by calling again. Platform-admin
-	/// only.
+	/// later, a proxy's reclaim, are returned by calling again. A row no longer
+	/// kept — a quote that ended unpaid, removed by the tick pass
+	/// ([pruneEndedQuotes]), or a hard delete's — ended too: cycles sent to
+	/// its account since are returned the same way. Platform-admin only.
 	public shared ({ caller }) func returnUnspent(id : Types.SubscriptionId) : async Types.Result<Types.PaymentIntent> {
 		if (not authService.isPlatformAdmin(caller)) return #err(#Unauthorized);
 		let ?to = returnAccount else return #err(#BadRequest("no return account is set (setReturnAccount)"));
-		let ?sub = subscriptionService.get(id) else return #err(#NotFound);
-		switch (sub.state) {
-			case (#Terminated _) ();
-			case _ return #err(#BadRequest("subscription " # Nat.toText(id) # " has not ended"));
+		switch (subscriptionService.get(id)) {
+			case (?{ state = #Terminated _ }) ();
+			case (?_) return #err(#BadRequest("subscription " # Nat.toText(id) # " has not ended"));
+			case null if (id >= nextSubscriptionId) return #err(#NotFound);
 		};
 		// The settlement pass skips a claimed subscription, so nothing leaves the
 		// account between the balance read and the payment it opens.
@@ -3793,9 +3937,13 @@ shared ({ caller = installer }) actor class EngineCanister(
 	///   window or ahead of its clock — answered as the ledger would answer
 	///   it, nothing read; and a caller whose purchases moved nothing
 	///   `Purchases.MAX_REFUSALS` times within the hour is `Claims.BUSY`
-	///   until the oldest of them is an hour old, nothing read (a platform
-	///   admin apart). So no one holds a reservation from its buyers with
-	///   transfers that cannot land;
+	///   until the oldest of them is an hour old, nothing read; so is a
+	///   caller that never bought an engine asking for nodes that such
+	///   callers' purchases held and moved nothing
+	///   `Purchases.MAX_NODE_REFUSALS` times within the hour, however many
+	///   principals they asked from (a platform admin apart, both; the
+	///   payment processor named by `setReturnAccount` apart, the second). So no one
+	///   holds a reservation from its buyers with transfers that cannot land;
 	/// - the caller's money read on the ledger: an allowance or a balance
 	///   short of `amount` and its fee is `transfer_failed`, and nothing is
 	///   held — so no one claims a node without the cycles to pay for it;
@@ -3845,30 +3993,60 @@ shared ({ caller = installer }) actor class EngineCanister(
 	/// within the hour ([Purchases.refusedUntil]).
 	transient let buyRefusals = Purchases.emptyRefusals();
 
-	/// The answer to a purchase of `caller`'s while its purchases that moved
-	/// nothing fill the hour: busy, asked again once the oldest of them is an
-	/// hour old, so a payment processor waits rather than giving up. `null`
-	/// when it may buy, as a platform admin always may.
-	private func buysRefused(caller : Principal) : ?Types.BuyEngineResult {
+	/// Each node's purchases by callers that never bought an engine that held
+	/// it and moved nothing, within the hour ([Purchases.nodesRefusedUntil]).
+	transient let nodeBuyRefusals = Purchases.emptyRefusals();
+
+	/// The callers that bought an engine with `buyEngine` before
+	/// ([Purchases.buyers]).
+	transient let buyers = Purchases.buyers(purchases);
+
+	/// Whether `caller` is held to its own count of purchases that moved
+	/// nothing alone, never to a node's: one that bought an engine before,
+	/// or the payment processor — the owner of the account a platform admin
+	/// named for its returns (`setReturnAccount`), which buys for its card
+	/// buyers whether or not it bought before.
+	private func countedPerCallerOnly(caller : Principal) : Bool {
+		if (Purchases.isBuyer(buyers, caller)) return true;
+		switch (returnAccount) {
+			case (?{ owner }) Principal.equal(owner, caller);
+			case null false;
+		};
+	};
+
+	/// The answer to a purchase of `nodes` by `caller` while its purchases
+	/// that moved nothing fill the hour, or, for a caller that never bought
+	/// an engine and is not the payment processor, while such callers'
+	/// purchases of any of those nodes that
+	/// held them and moved nothing do: busy, asked again once the oldest of
+	/// them is an hour old, so a payment processor waits rather than giving
+	/// up. `null` when it may buy, as a platform admin always may.
+	private func buysRefused(caller : Principal, nodes : [Principal]) : ?Types.BuyEngineResult {
 		if (authService.isPlatformAdmin(caller)) return null;
 		let at = now();
-		let ?until = Purchases.refusedUntil(buyRefusals, caller, at) else return null;
-		let waitSeconds = Int.max(1, (Int64.toInt(until - at) + 999_999_999) / 1_000_000_000);
-		?#err(#BadRequest(Claims.BUSY_TEXT # " for this caller: its last " # Nat.toText(Purchases.MAX_REFUSALS) # " purchases within the hour moved nothing; ask again in " # Int.toText(waitSeconds) # " seconds"));
+		switch (Purchases.refusedUntil(buyRefusals, caller, at)) {
+			case (?until) return ?#err(#BadRequest(Claims.BUSY_TEXT # " for this caller: its last " # Nat.toText(Purchases.MAX_REFUSALS) # " purchases within the hour moved nothing; ask again in " # Int.toText(waitSeconds(until, at)) # " seconds"));
+			case null ();
+		};
+		if (countedPerCallerOnly(caller)) return null;
+		let ?until = Purchases.nodesRefusedUntil(nodeBuyRefusals, nodes, at) else return null;
+		?#err(#BadRequest(Claims.BUSY_TEXT # " for these nodes: " # Nat.toText(Purchases.MAX_NODE_REFUSALS) # " purchases of them within the hour by callers that never bought an engine moved nothing; ask again in " # Int.toText(waitSeconds(until, at)) # " seconds, or pay with a plain transfer to the reservation's account"));
 	};
+
+	private func waitSeconds(until : Types.Timestamp, at : Types.Timestamp) : Int = Int.max(1, (Int64.toInt(until - at) + 999_999_999) / 1_000_000_000);
 
 	/// `buyEngine` past its repeat checks: the purchase under `key` (none
 	/// without a time) is this call's alone.
 	private func buyChecked<system>(caller : Principal, args : Types.BuyEngineArgs, key : ?Text) : async* Types.BuyEngineResult {
-		switch (buyable(args)) {
-			case (#ok _) ();
+		let quoted = switch (buyable(args)) {
+			case (#ok((_, n))) n;
 			case (#refused r) return r;
 		};
 		switch (Purchases.foreseenRefusal(args, ledgerFee, now())) {
 			case (?r) return r;
 			case null ();
 		};
-		switch (buysRefused(caller)) {
+		switch (buysRefused(caller, quoted)) {
 			case (?r) return r;
 			case null ();
 		};
@@ -3906,7 +4084,7 @@ shared ({ caller = installer }) actor class EngineCanister(
 			case (#ok c) c;
 			case (#refused r) return r;
 		};
-		switch (buysRefused(caller)) {
+		switch (buysRefused(caller, nodes)) {
 			case (?r) return r;
 			case null ();
 		};
@@ -3918,7 +4096,7 @@ shared ({ caller = installer }) actor class EngineCanister(
 			};
 			case (#ok _) ();
 		};
-		let answer = try { await* buyClaimed(caller, args, key, sub, ledger) } finally {
+		let answer = try { await* buyClaimed(caller, args, key, sub, nodes, ledger) } finally {
 			lifecycle.releaseHolds(nodes);
 			writeClaims.release(sub.id);
 		};
@@ -3968,6 +4146,7 @@ shared ({ caller = installer }) actor class EngineCanister(
 		args : Types.BuyEngineArgs,
 		key : ?Text,
 		sub : Types.Subscription,
+		held : [Principal],
 		ledger : Ledger.Ledger
 	) : async* Types.BuyEngineResult {
 		let from = { owner = caller; subaccount = args.from_subaccount };
@@ -3991,6 +4170,7 @@ shared ({ caller = installer }) actor class EngineCanister(
 			case (#Err(#Duplicate { duplicate_of })) duplicate_of;
 			case (#Err e) {
 				Purchases.noteRefusal(buyRefusals, caller, now(), true);
+				if (not countedPerCallerOnly(caller)) Purchases.noteNodeRefusal(nodeBuyRefusals, held, now());
 				return #transfer_failed(e);
 			};
 		};
@@ -4012,6 +4192,7 @@ shared ({ caller = installer }) actor class EngineCanister(
 				if (pending and nodes.size() == 0) switch (lifecycle.startBought(current)) {
 					case (#ok _) {
 						Map.add(purchases, Text.compare, purchaseKey, { subscription_id = sub.id; block; outcome = #bought; at });
+						Purchases.noteBuyer(buyers, caller);
 						return #bought({ subscription_id = sub.id; block });
 					};
 					case (#err _) nodes;
@@ -4132,6 +4313,7 @@ shared ({ caller = installer }) actor class EngineCanister(
 	private func sendOwedReturns() : async* () {
 		Purchases.prune(purchases, now());
 		Purchases.pruneRefusals(buyRefusals, now());
+		Purchases.pruneRefusals(nodeBuyRefusals, now());
 		for ((key, p) in Purchases.owed(purchases).vals()) {
 			switch (await* sendBack(key, p.subscription_id)) {
 				case (#ok _) ();

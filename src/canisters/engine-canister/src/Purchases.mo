@@ -15,10 +15,12 @@
 ///
 /// What a purchase is refused before anything is read or claimed lives here
 /// too: a transfer the cycles ledger is sure to refuse ([foreseenRefusal]),
-/// and a caller whose purchases keep moving nothing ([refusedUntil]). A
-/// purchase holds its reservation and its nodes while its transfer is
-/// asked, so one that can only fail would otherwise keep them from every
-/// other buyer, as often as its caller asks.
+/// a caller whose purchases keep moving nothing ([refusedUntil]), and a
+/// caller that never bought an engine asking for nodes whose purchases by
+/// such callers keep moving nothing ([nodesRefusedUntil]). A purchase holds
+/// its reservation and its nodes while its transfer is asked, so one that
+/// can only fail would otherwise keep them from every other buyer, as often
+/// as its caller asks, from as many principals as it likes.
 
 import Array "mo:core/Array";
 import Blob "mo:core/Blob";
@@ -29,6 +31,7 @@ import Map "mo:core/Map";
 import Nat "mo:core/Nat";
 import Nat64 "mo:core/Nat64";
 import Principal "mo:core/Principal";
+import Set "mo:core/Set";
 import Text "mo:core/Text";
 
 import Types "./Types";
@@ -80,6 +83,13 @@ module {
 			};
 		};
 		found;
+	};
+
+	/// Every subscription a kept purchase names.
+	public func subscriptionIds(store : Store) : Set.Set<Types.SubscriptionId> {
+		let out = Set.empty<Types.SubscriptionId>();
+		for (p in Map.values(store)) Set.add(out, Nat.compare, p.subscription_id);
+		out;
 	};
 
 	/// The purchases whose cycles are still owed back.
@@ -209,5 +219,72 @@ module {
 	public func refusedUntil(store : Refusals, caller : Principal, now : Types.Timestamp) : ?Types.Timestamp {
 		let recent = recentRefusals(store, caller, now);
 		if (recent.size() < MAX_REFUSALS) null else ?(recent[0] + REFUSAL_WINDOW_NS);
+	};
+
+	// --- what a node's purchases by first-time buyers may hold ---
+
+	/// The callers that bought an engine with `buyEngine`, as the text their
+	/// purchases are keyed under, read off the purchases that did (kept for
+	/// good): a caller that has paid for an engine before. Kept as text so
+	/// that reading a key back can never trap the upgrade that rebuilds it;
+	/// added to as purchases land.
+	public type Buyers = Set.Set<Text>;
+
+	public func buyers(store : Store) : Buyers {
+		let out = Set.empty<Text>();
+		for ((k, p) in Map.entries(store)) {
+			if (bought(p)) switch (Text.split(k, #char '/').next()) {
+				case (?caller) Set.add(out, Text.compare, caller);
+				case null ();
+			};
+		};
+		out;
+	};
+
+	/// Note that `caller` bought an engine.
+	public func noteBuyer(set : Buyers, caller : Principal) = Set.add(set, Text.compare, Principal.toText(caller));
+
+	/// Whether `caller` bought an engine before.
+	public func isBuyer(set : Buyers, caller : Principal) : Bool = Set.contains(set, Text.compare, Principal.toText(caller));
+
+	/// How many purchases by callers that never bought an engine may hold a
+	/// node and then move nothing within [REFUSAL_WINDOW_NS] before the next
+	/// such purchase of it is refused unread. Counted per node rather than
+	/// per caller because a principal costs nothing to make, while the nodes
+	/// are what such a purchase keeps from every other buyer: a few seconds
+	/// an hour at most, however many principals ask. A caller that bought an
+	/// engine before, and the payment processor, are held to their own
+	/// [MAX_REFUSALS] alone, so neither is refused for what others did.
+	public let MAX_NODE_REFUSALS : Nat = 5;
+
+	/// Record that a purchase by a caller that never bought an engine held
+	/// `nodes` and moved nothing at `now`, keeping each node's last
+	/// [MAX_NODE_REFUSALS]: the ones that can still refuse the next. The
+	/// nodes are a quote's, so the map is bounded by the nodes there are.
+	public func noteNodeRefusal(store : Refusals, nodes : [Principal], now : Types.Timestamp) {
+		for (n in nodes.vals()) {
+			let times = Array.concat(recentRefusals(store, n, now), [now]);
+			let keep = Nat.min(times.size(), MAX_NODE_REFUSALS);
+			Map.add(store, Principal.compare, n, Array.sliceToArray<Types.Timestamp>(times, times.size() - keep, times.size()));
+		};
+	};
+
+	/// When a caller that never bought an engine may buy `nodes` again, if
+	/// any of them held such purchases that moved nothing [MAX_NODE_REFUSALS]
+	/// times within the window at `now`: once every one of them is below
+	/// that again. `null` when it may now.
+	public func nodesRefusedUntil(store : Refusals, nodes : [Principal], now : Types.Timestamp) : ?Types.Timestamp {
+		var until : ?Types.Timestamp = null;
+		for (n in nodes.vals()) {
+			let recent = recentRefusals(store, n, now);
+			if (recent.size() >= MAX_NODE_REFUSALS) {
+				let at = recent[recent.size() - MAX_NODE_REFUSALS] + REFUSAL_WINDOW_NS;
+				until := switch (until) {
+					case (?u) ?Int64.max(u, at);
+					case null ?at;
+				};
+			};
+		};
+		until;
 	};
 };

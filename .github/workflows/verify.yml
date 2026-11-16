@@ -1,7 +1,7 @@
 name: Verify
 
 # Rebuilds the canisters from this commit and checks them against the release
-# hashes in release.json, runs the Motoko unit tests, then reports whether
+# hashes in release.json, runs the unit tests, then reports whether
 # mainnet runs the release.
 
 on:
@@ -34,7 +34,7 @@ jobs:
       - name: Rebuild and compare with the release
         run: scripts/verify.sh
 
-      - name: Run the Motoko unit tests
+      - name: Run the unit tests
         run: scripts/test.sh
 
       - name: Compare with mainnet

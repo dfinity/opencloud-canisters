@@ -20,6 +20,7 @@ import Map "mo:core/Map";
 import Nat "mo:core/Nat";
 import Option "mo:core/Option";
 import Principal "mo:core/Principal";
+import Set "mo:core/Set";
 import Text "mo:core/Text";
 import Time "mo:core/Time";
 
@@ -495,12 +496,18 @@ module {
 		/// the only operation that shrinks the index; see
 		/// `NameSlugIndex.mo` for why neither a rename nor a backfill
 		/// releases anything.
-		public func hardDelete(id : Types.EngineId) {
-			nameSlugIndex.releaseAll(id);
-			Map.remove(store, Text.compare, id);
-			metadata.delete(id);
-			acl.drop(id);
-			members.drop(id);
+		public func hardDelete(id : Types.EngineId) = hardDeleteEvery([id]);
+
+		/// [hardDelete] for each of `ids`, the name/slug index scanned once
+		/// for all of them.
+		public func hardDeleteEvery(ids : [Types.EngineId]) {
+			nameSlugIndex.releaseEvery(Set.fromIter(ids.vals(), Text.compare));
+			for (id in ids.vals()) {
+				Map.remove(store, Text.compare, id);
+				metadata.delete(id);
+				acl.drop(id);
+				members.drop(id);
+			};
 		};
 
 		/// Stamp `deletedAt`, and drop the members its operator reported.

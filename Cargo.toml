@@ -1,0 +1,21 @@
+# OpenCloud's Cargo workspace settings, for the proxy canister alone.
+[workspace]
+members = ["src/canisters/proxy-canister"]
+resolver = "2"
+
+[workspace.package]
+authors = ["DFINITY Stiftung <sdk@dfinity.org>"]
+edition = "2024"
+license = "Apache-2.0"
+repository = "https://github.com/dfinity/open-cloud"
+
+[workspace.dependencies]
+candid = "0.10.34"
+ic-cdk = "0.19.0"
+ic-cdk-macros = "0.19.0"
+ic-cdk-timers = "1.0.0"
+serde = { version = "1.0.225", features = ["derive"] }
+
+[profile.dev]
+debug = "line-tables-only"
+

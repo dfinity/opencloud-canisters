@@ -1,10 +1,11 @@
 {
-  "release": "v0.30.5",
-  "source_commit": "13acf7f2ce71b618dd2ba06ba2437a3550594b2f",
+  "release": "v0.30.6",
+  "source_commit": "62b7ce572a84c07d8aed84180050d05aa7d29622",
   "wasm_sha256": {
-    "engine-canister": "7a9aa60d4526cac58a8c273a7adabf15cf512994cccfaa7f677ec471cceccb9b",
+    "engine-canister": "39ef1b229ef076f052aba9137ffa5593892e6e1c2047ba944ec3a1d5ca37fd59",
     "engine-operator": "301487f796a3c40f2fd8fb626c22ce956906b78a3c485e431debd5aaa63c5fa6",
-    "payment-processor": "51a9a3ae37b7ecf0e392f9a62e1aa3b764228e494408a7f6d3ac8e1cdbbde9be"
+    "payment-processor": "51a9a3ae37b7ecf0e392f9a62e1aa3b764228e494408a7f6d3ac8e1cdbbde9be",
+    "proxy-canister": "a1e6e40459f63d2d09e5b44e0babfcf564d3ad28ab76e144ce72b4e178b0eae2"
   },
   "mainnet": {
     "engine-canister": "q6cfj-fyaaa-aaaar-qb77q-cai",

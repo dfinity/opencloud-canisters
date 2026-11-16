@@ -1,6 +1,6 @@
-# The three canisters as OpenCloud builds them for release. The recipe settings
-# and the folder paths are the release build's own: moc writes source paths into
-# the wasm, so a different layout builds different bytes.
+# The four canisters as OpenCloud builds them for release. The recipe settings
+# and the folder paths are the release build's own: moc and rustc write source
+# paths into the wasm, so a different layout builds different bytes.
 canisters:
   - name: engine-canister
     recipe:
@@ -38,3 +38,17 @@ canisters:
         metadata:
           - name: 'motoko:version'
             value: '1.14.0'
+
+  # rustc writes the source paths of the crates.io dependencies into the wasm
+  # too, under Cargo's home: scripts/verify.sh maps the local one to the
+  # release build's.
+  - name: proxy-canister
+    recipe:
+      type: '@dfinity/rust@v3.1.0'
+      configuration:
+        package: proxy-canister
+        shrink: true
+        candid: ./src/canisters/proxy-canister/proxy-canister.did
+        metadata:
+          - name: 'crate:version'
+            value: 0.1.0

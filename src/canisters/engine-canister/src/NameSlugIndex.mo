@@ -45,6 +45,7 @@
 import List "mo:core/List";
 import Map "mo:core/Map";
 import Order "mo:core/Order";
+import Set "mo:core/Set";
 import Text "mo:core/Text";
 
 import Slug "./Slug";
@@ -104,10 +105,14 @@ module {
 		///
 		/// Keys are collected before removing: mutating the map while
 		/// iterating it is not safe.
-		public func releaseAll(engineId : Types.EngineId) {
+		public func releaseAll(engineId : Types.EngineId) = releaseEvery(Set.singleton(engineId));
+
+		/// [releaseAll] for each of `engineIds`, in one scan of the index
+		/// whatever their number.
+		public func releaseEvery(engineIds : Set.Set<Types.EngineId>) {
 			let doomed = List.empty<Key>();
 			for ((key, owner) in Map.entries(store)) {
-				if (owner == engineId) List.add(doomed, key);
+				if (Set.contains(engineIds, Text.compare, owner)) List.add(doomed, key);
 			};
 			for (key in List.values(doomed)) {
 				Map.remove(store, compareKey, key);

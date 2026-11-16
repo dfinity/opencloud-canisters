@@ -1,3 +1,4 @@
+import Iter "mo:core/Iter";
 import List "mo:core/List";
 import Map "mo:core/Map";
 import Nat "mo:core/Nat";
@@ -335,6 +336,9 @@ module {
 			};
 			{ records = List.toArray(out); next; pending = List.toArray(pending) };
 		};
+
+		/// The records from payment id `start` on, in id order, read lazily.
+		public func recordsFrom(start : Nat) : Iter.Iter<(Nat, Types.PaymentRecord)> = Map.entriesFrom(records, Nat.compare, start);
 
 		public func recordsFor(subscriptionId : Types.SubscriptionId) : [Types.PaymentRecord] {
 			let out = List.empty<Types.PaymentRecord>();

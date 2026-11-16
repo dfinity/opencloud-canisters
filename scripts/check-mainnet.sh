@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Says whether mainnet runs the wasms in release.json: the engine canister's and
 # the payment processor's module hashes, read from the IC's state tree, and the
-# hash of the engine-operator wasm the engine canister installs on new engines.
+# hashes of the engine-operator wasm the engine canister installs on new engines
+# and of the proxy canister wasm it installs on new proxies.
 # Reads only public data, as the anonymous identity. A release reaches mainnet
 # some time after it is published, so a difference is reported, not an error.
 set -euo pipefail
@@ -26,10 +27,13 @@ engine_canister=$(jq -er '.mainnet["engine-canister"]' release.json)
 report engine-canister "$(module_hash "$engine_canister")"
 report payment-processor "$(module_hash "$(jq -er '.mainnet["payment-processor"]' release.json)")"
 
-# `getOperatorWasmHash : () -> (opt blob) query`, raw: the Candid header for
-# `opt blob` holding 32 bytes, then the bytes.
-reply=$(icp canister call "$engine_canister" getOperatorWasmHash '()' --query -n ic -o hex)
-some_32_bytes=4449444c026e016d7b01000120
-operator=""
-if [[ "$reply" == "$some_32_bytes"* ]]; then operator=${reply#"$some_32_bytes"}; fi
-report engine-operator "$operator"
+# wasm_hash <query>: the hash an engine canister query of type
+# `() -> (opt blob)` answers, read raw: the Candid header for `opt blob`
+# holding 32 bytes, then the bytes.
+wasm_hash() {
+	local reply some_32_bytes=4449444c026e016d7b01000120
+	reply=$(icp canister call "$engine_canister" "$1" '()' --query -n ic -o hex)
+	if [[ "$reply" == "$some_32_bytes"* ]]; then echo "${reply#"$some_32_bytes"}"; fi
+}
+report engine-operator "$(wasm_hash getOperatorWasmHash)"
+report proxy-canister "$(wasm_hash getProxyWasmHash)"

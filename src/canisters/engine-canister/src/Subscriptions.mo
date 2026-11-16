@@ -48,6 +48,10 @@ module {
 
 		public func all() : [Types.Subscription] = Iter.toArray(Map.values(store));
 
+		/// The rows from id `start` on, in id order, read lazily: a walk that
+		/// stops early copies nothing.
+		public func from(start : Types.SubscriptionId) : Iter.Iter<Types.Subscription> = Iter.map<(Types.SubscriptionId, Types.Subscription), Types.Subscription>(Map.entriesFrom(store, Nat.compare, start), func((_, sub)) = sub);
+
 		public func idForEngine(engineId : Types.EngineId) : ?Types.SubscriptionId = Map.get(byEngine, Text.compare, engineId);
 
 		/// The subscription currently linked to `engineId`.

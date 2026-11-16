@@ -364,8 +364,9 @@ platform admin returns it. `setReturnAccount` names the one account returns go
 to — the payment processor's that funded it; never one of this canister's own,
 which would land on a billing account — and `returnUnspent(subscription)` opens
 a `#Return` payment of the whole balance less the ledger fee, which the
-settlement pass sends and records like a payout. Only for a `#Terminated` row
-with no payment waiting (the teardown's payouts and burn go first) and no
+settlement pass sends and records like a payout. Only for a `#Terminated` row,
+or one no longer kept (a quote that ended unpaid, removed a week on, or a hard
+delete's), with no payment waiting (the teardown's payouts and burn go first) and no
 `buyEngine` return owed; a balance the fee would swallow opens nothing. Cycles
 that reach the account later, a proxy's reclaim, are returned by calling
 again. The return holds the subscription's write claim from its balance read
@@ -436,7 +437,9 @@ or a commit point of its own.
    backend, which offers none of them. A lapsed quote
    holds nothing from the instant it lapses, whether or not the pass has
    swept the pending row yet, and the id it was made under can be reserved
-   again at once by the owner it was made for, and nobody else: what a
+   again at once by the owner it was made for, and nobody else, until the
+   pass removes what it left behind a week on (**Quotes that ended
+   unpaid**): what a
    lapse or a cancel left behind — a never-built record, its row terminated
    with no cycle — is purged for the owner's new reservation, in the
    message that persists it, so a payment that lands late can re-reserve
@@ -1597,6 +1600,31 @@ cooldowns are: an upgrade forgets them. A platform admin reserving for an
 owner is not bound, and its cancels count for nobody. `ReservationLimits.mo`
 holds the rules; `test/ReservationLimits.test.mo` pins them.
 
+**Quotes that ended unpaid.** A quote nobody paid — lapsed, cancelled, or its
+engine deleted before anyone bought it — leaves a never-built record
+(soft-deleted, out of every list), its metadata, ACL and labels, and its row
+`#Terminated` with its log. Anyone signed in may make a quote, so the tick pass
+removes them, as `hardDeleteEngine` does, a week after the quote ended
+(`EndedQuotes.KEEP_NS`): what the canister holds follows the quotes of the
+last week, not every quote ever made. Only a row that went from the
+`#Pending` it was born in straight to `#Terminated`, with no billing cycle,
+no subnet, no payment waiting or recorded, no `buyEngine` purchase kept, no
+proxy and no write in flight, and whose account the ledger reads empty: cycles
+that reached the account keep the row, for `returnUnspent`, and a failed read
+keeps it for the next pass, as does having no cycles ledger to read; the row's write claim is held from before its read
+to its removal, so no return or payout lands in between. At most 100 go a
+pass, among 5,000 rows looked at from where the last pass stopped; the payment
+records are read on from where the last pass stopped too, 20,000 a pass, and
+nothing goes until they are read to the end; the name/slug index is scanned
+once for the whole batch. The week is well past the two days a
+purchase that bought nothing is kept and the ledger's deduplication window,
+so a purchase asked again under a removed id is refused by its age before
+anything is read, and a payment processor's order names its subscription,
+which is never minted again: a read naming another, or none, is never funded
+as the order's. Cycles sent to a removed row's account later still go back
+with `returnUnspent`. `EndedQuotes.mo` holds the rules;
+`test/EndedQuotes.test.mo` pins them.
+
 **Buying a reserved engine.** An unpaid engine reservation holds no node:
 its `#Pending` quote holds them only once its account covers the quote (its
 last reading, `Billing.engineQuoteHolds`), so `listHeldNodeIds`,
@@ -1631,7 +1659,17 @@ hour old, before anything is read (a platform admin apart; a transient
 map, so an upgrade forgets it, and the tick pass forgets a caller with
 nothing in the hour; past `Purchases.MAX_CALLERS_KEPT` callers, a new one
 refused off its reads is not kept, one refused while it held the
-reservation always is). The free-node checks gather what keeps a pending
+reservation always is). A caller that never bought an engine with
+`buyEngine` is also `Claims.BUSY` for a quote any of whose nodes such
+callers' purchases held and then moved nothing `Purchases.MAX_NODE_REFUSALS`
+(5) times within the hour, until the node is below that again, before
+anything is read: counted per node, since a principal costs nothing to make
+and the nodes are what such a purchase keeps from others. A caller that
+bought an engine before (read off the purchases kept for good), and the
+payment processor (the owner of the account `setReturnAccount` names), are
+held to their own count alone, and a plain
+transfer to the reservation's account is never refused this way. The
+free-node checks gather what keeps a pending
 reservation from being built once per lookup, not once per covered quote. A purchase holds its reservation and its
 nodes while its transfer is asked, so these keep anyone from holding them
 with transfers that cannot land. Then the caller's allowance and balance are

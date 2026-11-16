@@ -3,9 +3,9 @@
 # the directory given (default ~/.local/bin), on x86_64 Linux. Needs curl, tar,
 # Node.js with npm, and rustup.
 #
-# rustup is there for one line of output: the Motoko recipe records
-# `cargo --version` in the wasm's `cargo:version` metadata, so a build without
-# the release's Rust toolchain differs from it in that section alone.
+# rustup installs the release's Rust toolchain (rust-toolchain.toml), which
+# builds the proxy canister and which the Motoko recipe records too:
+# `cargo --version` goes into each wasm's `cargo:version` metadata.
 set -euo pipefail
 
 ICP_CLI_VERSION=1.3.0
