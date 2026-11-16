@@ -2121,3 +2121,7 @@ Deferred to a follow-up so this PR stays reviewable:
    path in `src/backend/src/services/engine.rs` with a delegating
    client for this canister, behind a feature flag while both stacks
    coexist.
+
+## License
+
+Licensed under the [Apache License, Version 2.0](LICENSE).

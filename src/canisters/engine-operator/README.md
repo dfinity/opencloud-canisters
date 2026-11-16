@@ -938,3 +938,7 @@ There is one operator per live engine. The engine canister's roll-out
 upgrades them to the wasm it holds, which each release's deploy uploads, on
 dev and on mainnet. See
 [`docs/ai/backend/canister-deploy.md`](../../../docs/ai/backend/canister-deploy.md#upgrading-the-engine-operator-fleet).
+
+## License
+
+Licensed under the [Apache License, Version 2.0](LICENSE).

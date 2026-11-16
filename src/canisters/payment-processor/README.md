@@ -645,3 +645,7 @@ python3 scripts/deploy/wasm-metadata.py .icp/cache/artifacts/payment-processor '
 
 `diff /tmp/live.most /tmp/new.most` is the review: every stable variable whose
 type moved shows up there, and each one needs a step in the chain.
+
+## License
+
+Licensed under the [Apache License, Version 2.0](LICENSE).
