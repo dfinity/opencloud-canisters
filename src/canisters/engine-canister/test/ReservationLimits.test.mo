@@ -1,13 +1,17 @@
 /// Pins `ReservationLimits`: what a user's own reservations may hold, how
-/// many cancels an owner keeps and when they refuse the next reservation, and
-/// which limits a platform admin may set. Driven by
+/// many cancels an owner keeps and when they refuse the next reservation, how
+/// many new reservations all users together make in an hour, and which
+/// limits a platform admin may set. Driven by
 /// `engine_canister_reservation_limits_rules_tests` through `moc -r`.
 
+import Array "mo:core/Array";
 import Debug "mo:core/Debug";
+import Int "mo:core/Int";
 import Principal "mo:core/Principal";
 import Runtime "mo:core/Runtime";
 import Text "mo:core/Text";
 
+import EndedQuotes "../src/EndedQuotes";
 import ReservationLimits "../src/ReservationLimits";
 import Types "../src/Types";
 
@@ -20,6 +24,7 @@ let limits : Types.ReservationLimits = {
 };
 let SECOND : Types.Timestamp = 1_000_000_000;
 let HOUR : Types.Timestamp = 3_600 * SECOND;
+func secs(n : Nat) : Types.Timestamp = Int.toInt64(n) * SECOND;
 let none : ReservationLimits.Open = { reservations = 0; nodes = 0 };
 
 func refusedWith(r : ?Types.EngineError, fragment : Text) {
@@ -89,6 +94,38 @@ do {
 	assert ReservationLimits.recentCancels(fresh, strict, owner, HOUR) == [];
 };
 
+// --- what all users make together ---
+do {
+	let cap = ReservationLimits.USERS_PER_WINDOW;
+	// A tenth of what the tick pass removes in an hour, at a pass every five
+	// minutes, so the removal keeps ahead whatever number of principals users
+	// reserve under.
+	assert cap * 10 <= EndedQuotes.PER_PASS * 12;
+
+	var times : [Types.Timestamp] = [];
+	var i = 0;
+	while (i < cap) {
+		assert ReservationLimits.usersRefusal(ReservationLimits.recentReservations(times, secs(i)), secs(i)) == null;
+		times := ReservationLimits.noteReservation(times, secs(i));
+		i += 1;
+	};
+	assert times.size() == cap;
+	// The next waits for the first, made at 0, to be an hour old.
+	let at = secs(cap);
+	refusedWith(ReservationLimits.usersRefusal(ReservationLimits.recentReservations(times, at), at), "reserve again in " # Int.toText(3_600 - cap : Int) # " seconds");
+
+	// Only the last [cap] are kept.
+	let more = ReservationLimits.noteReservation(times, at);
+	assert more.size() == cap;
+	assert more[0] == SECOND and more[cap - 1] == at;
+
+	// An hour after the first, it has left the window and one more may go.
+	assert ReservationLimits.usersRefusal(ReservationLimits.recentReservations(times, HOUR), HOUR) == null;
+	assert ReservationLimits.recentReservations(times, HOUR).size() + 1 == cap;
+	// Two hours on, none count.
+	assert ReservationLimits.recentReservations(times, 2 * HOUR) == [];
+};
+
 // --- what a platform admin may set ---
 assert ReservationLimits.validate(limits) == #ok(());
 assert ReservationLimits.validate({ limits with max_open_reservations = 0 }) == #ok(());
@@ -99,6 +136,34 @@ switch (ReservationLimits.validate({ limits with max_nodes = 3 })) {
 switch (ReservationLimits.validate({ limits with max_open_nodes = 3 })) {
 	case (#err(#BadRequest _)) ();
 	case other Runtime.trap("a node limit below an engine was taken: " # debug_show (other));
+};
+
+// --- a reservation's own fields, bounded for every caller ---
+do {
+	let principal = Principal.fromText("aaaaa-aa");
+	let args : Types.ReserveEngineArgs = {
+		id = "engine-00000000-0000-4000-8000-000000000001";
+		metadata = { name = "shop"; slug = "abc" };
+		node_ids = [];
+		replica_version = "";
+		extra_subnet_admins = [];
+	};
+	assert ReservationLimits.argsRefusal(args) == null;
+	let tenAdmins = Array.tabulate<Principal>(ReservationLimits.MAX_EXTRA_SUBNET_ADMINS, func(_) = principal);
+	assert ReservationLimits.argsRefusal({ args with extra_subnet_admins = tenAdmins }) == null;
+	refusedWith(
+		ReservationLimits.argsRefusal({
+			args with extra_subnet_admins = Array.concat(tenAdmins, [principal])
+		}),
+		"at most 10 extra subnet admins"
+	);
+	// An elected version is a 40-character commit id.
+	assert ReservationLimits.argsRefusal({
+		args with replica_version = "3333333333333333333333333333333333333333"
+	}) == null;
+	let longest = Text.join(Array.tabulate<Text>(ReservationLimits.MAX_REPLICA_VERSION_CHARS, func(_) = "a").values(), "");
+	assert ReservationLimits.argsRefusal({ args with replica_version = longest }) == null;
+	refusedWith(ReservationLimits.argsRefusal({ args with replica_version = longest # "a" }), "at most 128 characters");
 };
 
 Debug.print("ENGINE CANISTER RESERVATION LIMITS OK");

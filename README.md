@@ -12,8 +12,8 @@ Internet Computer, as each OpenCloud release builds and deploys them:
 
 ## How this repository is made
 
-OpenCloud is developed in a private repository. Each release copies these four
-canister folders here as one commit, `Sync OpenCloud <release>`, with nothing of
+OpenCloud is developed in a private repository. Once a release is deployed to
+mainnet, its four canister folders are copied here as one commit, `Sync OpenCloud <release>`, with nothing of
 that repository's history. Changes are made there, so this repository takes no
 pull requests. Paths the code and READMEs mention outside `src/canisters/`
 (`src/backend/`, `local-env/`, `docs/ai/`) are in that repository.

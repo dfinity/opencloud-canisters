@@ -29,7 +29,9 @@ module {
 	public let KEEP_NS : Types.Timestamp = 604_800_000_000_000; // 7 days
 
 	/// The most records one pass removes: each costs a read of its account's
-	/// balance first.
+	/// balance first. What users may make in an hour together
+	/// ([ReservationLimits.USERS_PER_WINDOW]) is sized against it, so the
+	/// removal keeps ahead of them.
 	public let PER_PASS : Nat = 100;
 
 	/// The most rows one pass looks at, from where the last one stopped, so

@@ -7,7 +7,13 @@
 /// The cancels are counted here, per owner, in a transient map like the tick
 /// cooldowns: an upgrade forgets them. An owner keeps at most
 /// `cancel_allowance + 1` of them, and none older than the window; the rest
-/// can no longer refuse anything.
+/// can no longer refuse anything. An owner who ends their own unpaid
+/// reservation by deleting its engine has cancelled it as surely as
+/// `cancelQuote` would, so that counts the same.
+///
+/// Those limits are per principal, and principals are free to mint, so on
+/// their own they bound nothing the canister holds. [USERS_PER_WINDOW] does:
+/// the new reservations all users together make within an hour.
 
 import Array "mo:core/Array";
 import Int "mo:core/Int";
@@ -29,6 +35,31 @@ module {
 			return #err(#BadRequest("max_nodes and max_open_nodes must be at least " # Nat.toText(Billing.MIN_NODES) # ", an engine's smallest size"));
 		};
 		#ok(());
+	};
+
+	/// The most extra subnet admins one reservation names. The console names
+	/// none, and the backend's own creates a developer neuron at most; the
+	/// quote keeps them until the build, so the list is bounded for every
+	/// caller.
+	public let MAX_EXTRA_SUBNET_ADMINS : Nat = 10;
+
+	/// The longest replica version one reservation names, in characters. An
+	/// elected version is a 40-character commit id; the quote keeps it until
+	/// the build.
+	public let MAX_REPLICA_VERSION_CHARS : Nat = 128;
+
+	/// Why a reservation's own fields are refused whoever reserves, before
+	/// anything is read or held; `null` when they are not. Unlike the limits
+	/// above these are no setting: nothing a console or a backend sends comes
+	/// near them.
+	public func argsRefusal(args : Types.ReserveEngineArgs) : ?Types.EngineError {
+		if (args.extra_subnet_admins.size() > MAX_EXTRA_SUBNET_ADMINS) {
+			return ?#BadRequest("a reservation names at most " # Nat.toText(MAX_EXTRA_SUBNET_ADMINS) # " extra subnet admins");
+		};
+		if (args.replica_version.size() > MAX_REPLICA_VERSION_CHARS) {
+			return ?#BadRequest("a replica version has at most " # Nat.toText(MAX_REPLICA_VERSION_CHARS) # " characters");
+		};
+		null;
 	};
 
 	/// What an owner's reservations waiting on their funding hold.
@@ -100,5 +131,47 @@ module {
 			return ?#BadRequest("you cancelled " # Nat.toText(cancels.size()) # " reservations within " # Nat.toText(limits.cancel_window_seconds) # " seconds; reserve again in " # Int.toText(waitSeconds) # " seconds");
 		};
 		null;
+	};
+
+	/// The most new reservations all users together make within
+	/// [USERS_WINDOW_NS]; a platform admin's are not counted. A move onto
+	/// other nodes counts as one: it stands its quote another hour, so
+	/// uncounted it would keep unpaid rows alive past any bound. Every quote
+	/// leaves records behind until the tick pass removes them, a week after it
+	/// ended unpaid ([EndedQuotes.KEEP_NS]) and at most [EndedQuotes.PER_PASS]
+	/// a pass: 1,200 an hour at a pass every five minutes. Users making a
+	/// tenth of that keeps the removal ahead of them however many principals
+	/// they reserve under, and what the canister holds of quotes nobody paid
+	/// under 120 × 24 × 7, about 20,000, while staying far above what the
+	/// console sells in an hour. A constant rather than one of
+	/// `reservationLimits`: set above what the removal keeps up with, it would
+	/// bound nothing.
+	public let USERS_PER_WINDOW : Nat = 120;
+
+	public let USERS_WINDOW_NS : Int = 3_600_000_000_000;
+
+	/// `times`, users' reservations oldest first, still within the window at
+	/// `now`.
+	public func recentReservations(times : [Types.Timestamp], now : Types.Timestamp) : [Types.Timestamp] {
+		Array.filter<Types.Timestamp>(times, func(t) = Int64.toInt(now) - Int64.toInt(t) < USERS_WINDOW_NS);
+	};
+
+	/// `times` with a user's new reservation at `now`, keeping only those
+	/// that can still refuse one.
+	public func noteReservation(times : [Types.Timestamp], now : Types.Timestamp) : [Types.Timestamp] {
+		let kept = Array.concat(recentReservations(times, now), [now]);
+		let keep = Nat.min(kept.size(), USERS_PER_WINDOW);
+		Array.sliceToArray<Types.Timestamp>(kept, kept.size() - keep, kept.size());
+	};
+
+	/// Why users together may not make another reservation at `now`, `recent`
+	/// being theirs within the window, oldest first; `null` when they may.
+	public func usersRefusal(recent : [Types.Timestamp], now : Types.Timestamp) : ?Types.EngineError {
+		if (recent.size() < USERS_PER_WINDOW) return null;
+		// The oldest of the last [USERS_PER_WINDOW] has to leave the window
+		// before the count drops below it.
+		let waitNs = Int64.toInt(recent[recent.size() - USERS_PER_WINDOW]) + USERS_WINDOW_NS - Int64.toInt(now);
+		let waitSeconds = Int.max(1, (waitNs + 999_999_999) / 1_000_000_000);
+		?#BadRequest("too many engines are being reserved right now; reserve again in " # Int.toText(waitSeconds) # " seconds");
 	};
 };

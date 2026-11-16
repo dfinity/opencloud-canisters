@@ -33,6 +33,7 @@ import Deferrals "./Deferrals";
 import EndedQuotes "./EndedQuotes";
 import Engines "./Engines";
 import Halts "./Halts";
+import Ingress "./Ingress";
 import Ledger "./Ledger";
 import Lifecycle "./Lifecycle";
 import Log "./Log";
@@ -697,13 +698,17 @@ shared ({ caller = installer }) actor class EngineCanister(
 
 	/// Delete an engine: its owner (the record's `owner`, as the console
 	/// signs for them), or a platform admin (the backend, for support). Both
-	/// take the same path below.
+	/// take the same path below. An owner deleting their own unpaid
+	/// reservation has cancelled it, and it counts toward the cooldown
+	/// `reservationLimits` sets as `cancelQuote` does; a platform admin's
+	/// delete does not.
 	public shared ({ caller }) func deleteEngine(id : Types.EngineId) : async Types.Result<Types.Engine> {
 		let engine = switch (engineService.get(id)) {
 			case (?e) e;
 			case null return #err(#NotFound);
 		};
-		if (not authService.isPlatformAdmin(caller) and not Auth.isRecordOwner(caller, engine)) {
+		let admin = authService.isPlatformAdmin(caller);
+		if (not admin and not Auth.isRecordOwner(caller, engine)) {
 			return #err(#Unauthorized);
 		};
 
@@ -733,6 +738,13 @@ shared ({ caller = installer }) actor class EngineCanister(
 					switch (await* lifecycle.teardown(sub, #Deleted)) {
 						case (#err e) return #err(e);
 						case (#ok _) ();
+					};
+					// A `#Pending` row ends at once, its records left for the
+					// tick pass to remove; uncounted, deleting would be a way
+					// round the cooldown on the next reservation.
+					switch (sub.state) {
+						case (#Pending) if (not admin) ReservationLimits.noteCancel(reservationCancels, reservationLimits, caller, now());
+						case _ ();
 					};
 					switch (engineService.get(id)) {
 						case (?e) #ok(e);
@@ -2735,19 +2747,22 @@ shared ({ caller = installer }) actor class EngineCanister(
 	/// it, past its hour included; and the owner's reserves still in flight.
 	/// The
 	/// record under `renewing` is left out, as is the reserve holding
-	/// `ticket`: the reservation being made is counted by the caller.
+	/// `ticket`: the reservation being made is counted by the caller. Walks
+	/// the quotes rather than every row: a quote is dropped once its
+	/// reservation ends, so the walk follows what is live, not every row the
+	/// canister still keeps.
 	func openReservationsOf(owner : Principal, renewing : Types.EngineId, ticket : ?Nat) : ReservationLimits.Open {
 		var reservations = 0;
 		var nodes = 0;
-		for (sub in subscriptionService.all().vals()) {
-			switch (sub.state) {
-				case (#Pending) {
-					switch (engineService.get(sub.engine_id), billingService.quote(sub.id)) {
-						case (?engine, ?quote) if (Principal.equal(engine.owner, owner) and engine.id != renewing) {
+		for (subId in billingService.quotedIds().vals()) {
+			switch (subscriptionService.get(subId), billingService.quote(subId)) {
+				case (?{ state = #Pending; engine_id }, ?quote) {
+					switch (engineService.get(engine_id)) {
+						case (?engine) if (Principal.equal(engine.owner, owner) and engine.id != renewing) {
 							reservations += 1;
 							nodes += quote.nodes.size();
 						};
-						case _ ();
+						case null ();
 					};
 				};
 				case _ ();
@@ -2774,6 +2789,18 @@ shared ({ caller = installer }) actor class EngineCanister(
 	/// tick cooldowns.
 	transient let reservationCancels = ReservationLimits.emptyCancels();
 
+	/// When users made their latest new reservations and moves, oldest first, for
+	/// [ReservationLimits.USERS_PER_WINDOW]. Transient: an upgrade lets at
+	/// most one more window's worth through.
+	transient var usersReservations : [Types.Timestamp] = [];
+
+	/// Why users together may not make another new reservation now
+	/// ([ReservationLimits.usersRefusal]); `null` when they may.
+	private func usersReservationRefusal() : ?Types.EngineError {
+		usersReservations := ReservationLimits.recentReservations(usersReservations, now());
+		ReservationLimits.usersRefusal(usersReservations, now());
+	};
+
 	/// Why `reservationLimits` refuse `owner` a reservation of `nodes` nodes
 	/// under `id` now, besides the reserve holding `ticket`; `null` when they
 	/// do not.
@@ -2795,8 +2822,10 @@ shared ({ caller = installer }) actor class EngineCanister(
 	/// reservations are bound by `reservationLimits`: the nodes one quotes,
 	/// how many wait on their funding at once and the nodes those hold, and
 	/// how soon they reserve again after cancelling many. A platform admin
-	/// reserves for the owner it names, unbounded, as the backend's checkout
-	/// does. An id another owner's record holds is refused, whatever became
+	/// reserves for the owner it names, unbounded by those, as the backend's
+	/// checkout does; the subnet admins and replica version a reservation
+	/// names are bounded for everyone (`ReservationLimits.argsRefusal`). An
+	/// id another owner's record holds is refused, whatever became
 	/// of that record. The owner's own pending reservation asked for on other
 	/// nodes moves onto them when [movableReservation] says it may, keeping
 	/// its subscription and so its account.
@@ -2824,6 +2853,10 @@ shared ({ caller = installer }) actor class EngineCanister(
 		args : Types.ReserveEngineArgs
 	) : async* Types.Result<Types.Quote> {
 		if (Principal.isAnonymous(caller)) return #err(#Unauthorized);
+		switch (ReservationLimits.argsRefusal(args)) {
+			case (?e) return #err(e);
+			case null ();
+		};
 		let admin = authService.isPlatformAdmin(caller);
 		let effectiveOwner = if (admin) owner else caller;
 		if (not admin and not Engines.isUserMintedId(args.id)) return #err(#BadRequest("an engine id is engine-<uuid v4>"));
@@ -2908,6 +2941,13 @@ shared ({ caller = installer }) actor class EngineCanister(
 		args : Types.ReserveEngineArgs,
 		ticket : ?Nat
 	) : async* Types.Result<Types.Quote> {
+		// A move stands its quote another hour, so it counts as a new
+		// reservation does: uncounted, moving would keep unpaid rows alive
+		// past what all users together may make.
+		if (Option.isSome(ticket)) switch (usersReservationRefusal()) {
+			case (?e) return #err(e);
+			case null ();
+		};
 		switch (lifecycle.refuseToMove(sub, args.node_ids)) {
 			case (#err e) return #err(e);
 			case _ ();
@@ -2939,6 +2979,10 @@ shared ({ caller = installer }) actor class EngineCanister(
 			case (?e) return #err(e);
 			case null ();
 		};
+		if (Option.isSome(ticket)) switch (usersReservationRefusal()) {
+			case (?e) return #err(e);
+			case null ();
+		};
 		let at = now();
 		let quote : Types.Quote = {
 			old with
@@ -2950,6 +2994,7 @@ shared ({ caller = installer }) actor class EngineCanister(
 		billingService.putQuote(quote);
 		let leaving = Array.filter<Principal>(lifecycle.nodeIdsOf(old), func(n) = not Array.any<Principal>(args.node_ids, func(m) = Principal.equal(m, n)));
 		ignore engineService.updateNodeIds(sub.engine_id, args.node_ids, leaving);
+		if (Option.isSome(ticket)) usersReservations := ReservationLimits.noteReservation(usersReservations, at);
 		#ok(quote);
 	};
 
@@ -2961,6 +3006,13 @@ shared ({ caller = installer }) actor class EngineCanister(
 		caller : Principal,
 		ticket : ?Nat
 	) : async* Types.Result<Types.Quote> {
+		// Before any read: every new reservation leaves records behind for
+		// the tick pass to remove, so it is held to what all users make
+		// together. A standing quote answered again leaves none.
+		if (Option.isSome(ticket)) switch (usersReservationRefusal()) {
+			case (?e) return #err(e);
+			case null ();
+		};
 		// An id whose hour is over is decided first, as a tick decides it:
 		// an account that covers it starts the engine, which then exists;
 		// one still short lapses. An id whose reservation lapsed or was
@@ -3011,6 +3063,10 @@ shared ({ caller = installer }) actor class EngineCanister(
 			case (?e) return #err(e);
 			case null ();
 		};
+		if (Option.isSome(ticket)) switch (usersReservationRefusal()) {
+			case (?e) return #err(e);
+			case null ();
+		};
 		// Cleared in the message that persists the new reservation, so the
 		// id is never free for another owner in between.
 		purgeLapsedReservation(args.id);
@@ -3050,6 +3106,7 @@ shared ({ caller = installer }) actor class EngineCanister(
 			extra_subnet_admins = args.extra_subnet_admins;
 		};
 		billingService.putQuote(quote);
+		if (Option.isSome(ticket)) usersReservations := ReservationLimits.noteReservation(usersReservations, at);
 		#ok(quote);
 	};
 
@@ -5528,5 +5585,325 @@ shared ({ caller = installer }) actor class EngineCanister(
 		#nanoseconds(0),
 		func() : async () { ignore await* readRate({ clearing = false }) }
 	);
+
+	// --- ingress inspection ---------------------------------------------------------------
+
+	/// Drops ingress that could never succeed before its execution costs the
+	/// canister anything: an argument past what any caller of the method
+	/// sends, the anonymous principal on an update that refuses it, and a
+	/// wasm upload from anyone but a platform admin or a controller
+	/// (`Ingress`). Not the access check: every method checks its caller
+	/// again. The payloads are `Any` since no rule reads an argument, so none
+	/// is decoded here.
+	system func inspect({
+		caller : Principal;
+		arg : Blob;
+		msg : {
+			#createEngine : Any;
+			#deleteEngine : Any;
+			#getApiDoc : Any;
+			#listAllEngines : Any;
+			#listHeldNodeIds : Any;
+			#listAvailableNodes : Any;
+			#listAvailableNodesPage : Any;
+			#listTakenNodes : Any;
+			#registryCopyStatus : Any;
+			#getRegistrySubnets : Any;
+			#getRegistryNodes : Any;
+			#listDataCenters : Any;
+			#listVisibleEngines : Any;
+			#listMyEngines : Any;
+			#listUnreportedEngines : Any;
+			#reportMembers : Any;
+			#getEngineViews : Any;
+			#listEngineViews : Any;
+			#getEngineNodes : Any;
+			#getEnginesByIds : Any;
+			#getEngine : Any;
+			#getEngineMetadata : Any;
+			#getEngineBySubnet : Any;
+			#getEngineOperatorBySubnet : Any;
+			#getHttpGatewayConfigBySubnet : Any;
+			#listEnginesByOwner : Any;
+			#updateSubnetAdmins : Any;
+			#setSubnetResourceLimits : Any;
+			#changeSubnetMembership : Any;
+			#upgradeSubnet : Any;
+			#setEngineOperator : Any;
+			#setAllInOne : Any;
+			#renameEngine : Any;
+			#enrollEngineDeveloper : Any;
+			#backfillEngine : Any;
+			#hardDeleteEngine : Any;
+			#addPlatformAdmin : Any;
+			#removePlatformAdmin : Any;
+			#setEngineController : Any;
+			#getEngineController : Any;
+			#setDnsLbPrincipal : Any;
+			#getDnsLbPrincipal : Any;
+			#reactivateSubscription : Any;
+			#getSubscription : Any;
+			#getSubscriptionByEngine : Any;
+			#listAllSubscriptions : Any;
+			#getSubscriptionTransitions : Any;
+			#checkSubscriptionLogConsistency : Any;
+			#vetProvider : Any;
+			#unvetProvider : Any;
+			#setNetworkFee : Any;
+			#getNetworkFee : Any;
+			#setPrice : Any;
+			#clearPrice : Any;
+			#adminSetPrice : Any;
+			#adminClearPrice : Any;
+			#isVettedProvider : Any;
+			#listVettedProviders : Any;
+			#listProviderPrices : Any;
+			#listMarketplacePrices : Any;
+			#setCustomerPrice : Any;
+			#clearCustomerPrice : Any;
+			#adminSetCustomerPrice : Any;
+			#adminClearCustomerPrice : Any;
+			#listCustomerPrices : Any;
+			#billingSubaccount : Any;
+			#freezeSubaccount : Any;
+			#billingAccount : Any;
+			#freezeAccount : Any;
+			#quoteEngine : Any;
+			#reserveEngine : Any;
+			#reserveNodes : Any;
+			#cancelQuote : Any;
+			#cancelReservation : Any;
+			#forceTerminateManagedSubscription : Any;
+			#changeSubnetMembershipManaged : Any;
+			#changeEngineNodes : Any;
+			#previewFunding : Any;
+			#adoptEngine : Any;
+			#runBillingPass : Any;
+			#tickSubscription : Any;
+			#runSettlementPass : Any;
+			#runReadingPass : Any;
+			#runRegistrySync : Any;
+			#setCyclesLedger : Any;
+			#getCyclesLedger : Any;
+			#setLedgerFee : Any;
+			#getLedgerFee : Any;
+			#setReturnAccount : Any;
+			#getReturnAccount : Any;
+			#returnUnspent : Any;
+			#setReservationLimits : Any;
+			#getReservationLimits : Any;
+			#buyEngine : Any;
+			#setFeatureFlags : Any;
+			#getFeatureFlags : Any;
+			#listDeferredDeletions : Any;
+			#executeDeferredDeletion : Any;
+			#createProxy : Any;
+			#deleteProxy : Any;
+			#listProxies : Any;
+			#requestProxyTopUp : Any;
+			#setProxyWasm : Any;
+			#getProxyWasmHash : Any;
+			#setOperatorWasm : Any;
+			#getOperatorWasmHash : Any;
+			#setOperatorPlatformAdmin : Any;
+			#getOperatorPlatformAdmin : Any;
+			#getOperatorWasmUploader : Any;
+			#setOperatorInference : Any;
+			#getOperatorInference : Any;
+			#installEngineOperator : Any;
+			#setOperatorRollout : Any;
+			#getOperatorRollout : Any;
+			#upgradeEngineOperator : Any;
+			#setProxySubnet : Any;
+			#getProxySubnet : Any;
+			#setPlatformBaseDomain : Any;
+			#getPlatformBaseDomain : Any;
+			#upgradeProxy : Any;
+			#upgradeProxies : Any;
+			#getFundingPosition : Any;
+			#listFundingPositions : Any;
+			#canManagePayments : Any;
+			#engineOfSubscription : Any;
+			#getEngineFunding : Any;
+			#setHaltDays : Any;
+			#refreshFundingPosition : Any;
+			#getEngineQuote : Any;
+			#getBillingCycle : Any;
+			#listBillingCycles : Any;
+			#getBilledNode : Any;
+			#listProviderAccruals : Any;
+			#listProviderPayments : Any;
+			#listSubscriptionPayments : Any;
+			#listPayments : Any;
+			#listBilledEngines : Any;
+			#listSettlementAlerts : Any;
+			#listUnobservedTransfers : Any;
+			#rate : Any;
+			#listRates : Any;
+			#setRate : Any;
+			#clearRate : Any;
+			#setExchangeRateCanister : Any;
+			#getExchangeRateCanister : Any;
+			#http_request : Any;
+		};
+	}) : Bool {
+		let rule : Ingress.Rule = switch (msg) {
+			// The release's deploy uploads the operator wasm as a controller, the
+			// backend both wasms as a platform admin.
+			case (#setOperatorWasm _ or #setProxyWasm _) #privileged;
+			// It steps a subscription for whoever asks.
+			case (#tickSubscription _) #anyone;
+			// A query sent as an update, as a deploy script or a certified read
+			// sends it: each answers anyone, or refuses as it would the query.
+			case (
+				#getApiDoc _ or
+				#listAllEngines _ or
+				#listHeldNodeIds _ or
+				#listAvailableNodes _ or
+				#listAvailableNodesPage _ or
+				#listTakenNodes _ or
+				#registryCopyStatus _ or
+				#getRegistrySubnets _ or
+				#getRegistryNodes _ or
+				#listDataCenters _ or
+				#listVisibleEngines _ or
+				#listMyEngines _ or
+				#listUnreportedEngines _ or
+				#getEngineViews _ or
+				#listEngineViews _ or
+				#getEngineNodes _ or
+				#getEnginesByIds _ or
+				#getEngine _ or
+				#getEngineMetadata _ or
+				#getEngineBySubnet _ or
+				#getEngineOperatorBySubnet _ or
+				#listEnginesByOwner _ or
+				#getEngineController _ or
+				#getDnsLbPrincipal _ or
+				#getSubscription _ or
+				#getSubscriptionByEngine _ or
+				#listAllSubscriptions _ or
+				#getSubscriptionTransitions _ or
+				#checkSubscriptionLogConsistency _ or
+				#getNetworkFee _ or
+				#isVettedProvider _ or
+				#listVettedProviders _ or
+				#listProviderPrices _ or
+				#listMarketplacePrices _ or
+				#listCustomerPrices _ or
+				#billingSubaccount _ or
+				#freezeSubaccount _ or
+				#billingAccount _ or
+				#freezeAccount _ or
+				#previewFunding _ or
+				#getCyclesLedger _ or
+				#getLedgerFee _ or
+				#getReturnAccount _ or
+				#getReservationLimits _ or
+				#getFeatureFlags _ or
+				#listDeferredDeletions _ or
+				#listProxies _ or
+				#getProxyWasmHash _ or
+				#getOperatorWasmHash _ or
+				#getOperatorPlatformAdmin _ or
+				#getOperatorWasmUploader _ or
+				#getOperatorInference _ or
+				#getOperatorRollout _ or
+				#getProxySubnet _ or
+				#getPlatformBaseDomain _ or
+				#getFundingPosition _ or
+				#listFundingPositions _ or
+				#canManagePayments _ or
+				#engineOfSubscription _ or
+				#getEngineFunding _ or
+				#getEngineQuote _ or
+				#getBillingCycle _ or
+				#listBillingCycles _ or
+				#getBilledNode _ or
+				#listProviderAccruals _ or
+				#listProviderPayments _ or
+				#listSubscriptionPayments _ or
+				#listPayments _ or
+				#listBilledEngines _ or
+				#listSettlementAlerts _ or
+				#listUnobservedTransfers _ or
+				#rate _ or
+				#listRates _ or
+				#getExchangeRateCanister _ or
+				#http_request _
+			) #anyone;
+			case (
+				#createEngine _ or
+				#deleteEngine _ or
+				#reportMembers _ or
+				#getHttpGatewayConfigBySubnet _ or
+				#updateSubnetAdmins _ or
+				#setSubnetResourceLimits _ or
+				#changeSubnetMembership _ or
+				#upgradeSubnet _ or
+				#setEngineOperator _ or
+				#setAllInOne _ or
+				#renameEngine _ or
+				#enrollEngineDeveloper _ or
+				#backfillEngine _ or
+				#hardDeleteEngine _ or
+				#addPlatformAdmin _ or
+				#removePlatformAdmin _ or
+				#setEngineController _ or
+				#setDnsLbPrincipal _ or
+				#reactivateSubscription _ or
+				#vetProvider _ or
+				#unvetProvider _ or
+				#setNetworkFee _ or
+				#setPrice _ or
+				#clearPrice _ or
+				#adminSetPrice _ or
+				#adminClearPrice _ or
+				#setCustomerPrice _ or
+				#clearCustomerPrice _ or
+				#adminSetCustomerPrice _ or
+				#adminClearCustomerPrice _ or
+				#quoteEngine _ or
+				#reserveEngine _ or
+				#reserveNodes _ or
+				#cancelQuote _ or
+				#cancelReservation _ or
+				#forceTerminateManagedSubscription _ or
+				#changeSubnetMembershipManaged _ or
+				#changeEngineNodes _ or
+				#adoptEngine _ or
+				#runBillingPass _ or
+				#runSettlementPass _ or
+				#runReadingPass _ or
+				#runRegistrySync _ or
+				#setCyclesLedger _ or
+				#setLedgerFee _ or
+				#setReturnAccount _ or
+				#returnUnspent _ or
+				#setReservationLimits _ or
+				#buyEngine _ or
+				#setFeatureFlags _ or
+				#executeDeferredDeletion _ or
+				#createProxy _ or
+				#deleteProxy _ or
+				#requestProxyTopUp _ or
+				#setOperatorPlatformAdmin _ or
+				#setOperatorInference _ or
+				#installEngineOperator _ or
+				#setOperatorRollout _ or
+				#upgradeEngineOperator _ or
+				#setProxySubnet _ or
+				#setPlatformBaseDomain _ or
+				#upgradeProxy _ or
+				#upgradeProxies _ or
+				#setHaltDays _ or
+				#refreshFundingPosition _ or
+				#setRate _ or
+				#clearRate _ or
+				#setExchangeRateCanister _
+			) #signedIn;
+		};
+		Ingress.accepts(rule, caller, authService.isPlatformAdmin(caller) or Principal.isController(caller), arg.size());
+	};
 
 };

@@ -63,6 +63,7 @@ import Journal "./Journal";
 import Json "./Json";
 import Ledger "./Ledger";
 import Log "./Log";
+import LookupBudget "./LookupBudget";
 import Metrics "./Metrics";
 import Orders "./Orders";
 import Pricing "./Pricing";
@@ -623,12 +624,13 @@ shared actor class PaymentProcessor(initArgs : ?Types.InitArgs) = self {
 	// --- promotion codes -----------------------------------------------------------
 
 	/// Codes looked up on Stripe lately, so a quote and the page that follows
-	/// cost one outcall; and the lookups a minute, bounded. Transient.
+	/// cost one outcall; and the lookups a minute, bounded for the processor
+	/// and shared out by payer and by engine (`LookupBudget`). Transient: an
+	/// upgrade only starts the minute's counts again.
 	transient let promotionCache = Map.empty<Text, (Types.Timestamp, ?Stripe.PromotionCode)>();
-	transient var lookupsThisMinute : (Int, Nat) = (0, 0);
+	transient let lookupBudget = LookupBudget.Budget(LookupBudget.PER_MINUTE, LookupBudget.PER_CALLER_PER_MINUTE);
 	transient let PROMOTION_CACHE_NANOS : Int = 60_000_000_000;
 	transient let MAX_CACHED_CODES : Nat = 256;
-	transient let MAX_LOOKUPS_PER_MINUTE : Nat = 60;
 
 	/// Every active code of the account by its lowercased code, as the
 	/// processor API's last read of them left it (`refreshCatalogue`): `price`
@@ -645,23 +647,15 @@ shared actor class PaymentProcessor(initArgs : ?Types.InitArgs) = self {
 		};
 	};
 
-	func admitLookup() : Bool {
-		let minute = Int64.toInt(now()) / 60_000_000_000;
-		let (atMinute, count) = lookupsThisMinute;
-		let soFar = if (atMinute == minute) count else 0;
-		if (soFar >= MAX_LOOKUPS_PER_MINUTE) return false;
-		lookupsThisMinute := (minute, soFar + 1);
-		true;
-	};
-
 	/// The code as Stripe lists it on this processor's account, from the cache
-	/// or one GET; `#ok null` for a code Stripe does not list as active.
-	func lookupPromotionCode(code : Text) : async* Types.Result<?Stripe.PromotionCode> {
+	/// or one GET counted against `spender`'s share of the minute's lookups;
+	/// `#ok null` for a code Stripe does not list as active.
+	func lookupPromotionCode(code : Text, spender : LookupBudget.Spender) : async* Types.Result<?Stripe.PromotionCode> {
 		switch (Map.get(promotionCache, Text.compare, code)) {
 			case (?(at, found)) if (Int64.toInt(now()) - Int64.toInt(at) <= PROMOTION_CACHE_NANOS) return #ok(found);
 			case null {};
 		};
-		if (not admitLookup()) return #err(#Busy);
+		if (not lookupBudget.admit(spender, Int64.toInt(now()))) return #err(#Busy);
 		let #ok config = stripeConfig() else return #err(#NotConfigured("stripe api key"));
 		switch (await* Stripe.send(config, Stripe.listPromotionCodes(code))) {
 			case (#ok json) {
@@ -728,8 +722,9 @@ shared actor class PaymentProcessor(initArgs : ?Types.InitArgs) = self {
 
 	/// The quote of the money with its code judged: a code that does not
 	/// apply is reported, not refused. The code as Stripe listed it comes
-	/// back when it applies.
-	func priced(money : Types.Money, code : ?Text) : async* Types.Result<(Types.Quote, ?Stripe.PromotionCode)> {
+	/// back when it applies. A code looked up on Stripe counts against
+	/// `spender`'s share of the minute's lookups.
+	func priced(money : Types.Money, code : ?Text, spender : LookupBudget.Spender) : async* Types.Result<(Types.Quote, ?Stripe.PromotionCode)> {
 		let ?c = code else return switch (quoteOf(money, null, false)) {
 			case (#ok q) #ok((q, null));
 			case (#err e) #err(e);
@@ -741,7 +736,7 @@ shared actor class PaymentProcessor(initArgs : ?Types.InitArgs) = self {
 			case (#ok b) b;
 			case (#err reason) return #err(#BadRequest(reason));
 		};
-		let promo = switch (await* lookupPromotionCode(c)) {
+		let promo = switch (await* lookupPromotionCode(c, spender)) {
 			case (#err e) return #err(e);
 			case (#ok null) return withoutCode(money, "no active promotion code " # c);
 			case (#ok(?p)) p;
@@ -1630,7 +1625,7 @@ shared actor class PaymentProcessor(initArgs : ?Types.InitArgs) = self {
 			let typed = trimmedCode(args.code);
 			await* replaceDueFor(payer, typed);
 			let code = codeFor(payer, typed);
-			let (q, promo) = switch (await* priced(money, code)) {
+			let (q, promo) = switch (await* priced(money, code, { caller = payer; engine_id = args.engine_id })) {
 				case (#ok result) result;
 				case (#err e) return #err(Api.refusalOf(e));
 			};

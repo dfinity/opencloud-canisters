@@ -1414,7 +1414,9 @@ service : (InitArgs) -> {
 	// owner, from the console) or a platform admin; anyone else is
 	// Unauthorized. A row the canister bills takes its managed teardown
 	// (every guarantee paid at once). Idempotent: a deleted engine is
-	// answered as it is.
+	// answered as it is. An owner deleting their own unpaid (Pending)
+	// reservation has cancelled it: it counts toward the cancel wait of
+	// getReservationLimits as cancelQuote does; a platform admin's does not.
 	deleteEngine : (EngineId) -> (EngineResult);
 	updateSubnetAdmins : (EngineId, vec principal) -> (PrincipalListResult);
 	// Set the state limits of the engine's subnet (platform admin only).
@@ -1668,7 +1670,10 @@ service : (InitArgs) -> {
 	// then the caller whatever the argument says, the id has to be the
 	// console's engine-<uuid v4>, and their reservations are held to
 	// getReservationLimits (nodes per reservation, reservations and nodes
-	// waiting on their funding at once, and a wait after too many cancels);
+	// waiting on their funding at once, and a wait after too many cancels),
+	// and all users together make at most 120 new reservations an hour
+	// (BadRequest "too many engines are being reserved right now; reserve
+	// again in N seconds"; a move onto other nodes counts as one);
 	// a platform admin reserves for the owner it names, unbounded. An id
 	// another owner's record holds - a reservation of theirs that lapsed or
 	// was cancelled included - is AlreadyExists.

@@ -226,7 +226,11 @@ can ask nothing of anyone; it answers off what the canister keeps:
   timer (`refreshCatalogue`, up to 2,000) and by `runWorker`; `fund` looks its
   code up fresh and writes what it finds back. A code minted a moment ago may
   quote as not applied until the next read. `allows_nano` is the coupon's
-  `metadata.allow_nano`.
+  `metadata.allow_nano`. A code looked up within the last minute is answered
+  from a cache; each other lookup counts against the minute's 60 for the whole
+  processor and against 5 for the payer and 5 for the engine
+  (`LookupBudget.mo`, transient), and past any of them `fund` answers
+  `unavailable` and asks Stripe nothing. `quote` looks nothing up.
 - **The cover.** `quote` refuses (`not_accepting`) cycles the balance reading,
   less what is spoken for (an unpaid page speaks for nothing: it only
   authorizes its card), does not cover; `fund` reads the

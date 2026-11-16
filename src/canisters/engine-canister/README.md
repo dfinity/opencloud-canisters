@@ -1348,8 +1348,20 @@ it does.
   canister pays for the walk, so anyone could spend its cycles: they answer
   `BadRequest` when
   `InternetComputer.isReplicated()`; `listEngineViews`, whose reply has no error
-  case, traps. A `system func inspect` would have to name every method on the
-  canister.
+  case, traps. Ingress inspection (below) lets a query sent as an update
+  through, since it cannot tell a walk from a cheap read.
+- **Ingress inspection.** `system func inspect` (rules in `Ingress.mo`,
+  pinned by `test/Ingress.test.mo`) drops ingress that could never succeed
+  before its execution costs the canister anything: an argument past 64 KiB
+  (`Ingress.MAX_ARG_BYTES`), whoever sends it; the anonymous principal on an
+  update, unless it is a platform admin or a controller (as a local stack
+  installs the canister); and a wasm upload (`setOperatorWasm`,
+  `setProxyWasm`) from anyone but a platform admin or a controller, which
+  alone may send one past 64 KiB. Queries sent as updates and
+  `tickSubscription` stay open to anyone. It is not the access check:
+  inspection runs on one replica and never for a call from another canister
+  (operators, proxies, payment processors), so every method checks its
+  caller again.
 
 ### The cycles/USD rate
 
@@ -1591,14 +1603,33 @@ platform admin's setting, `reservationLimits` (`setReservationLimits`,
 (2) and the nodes those hold together (26), and how many the owner may
 cancel within a window (10 an hour) and still reserve again at once; past
 that, the next reservation waits until the oldest of those cancels leaves
-the window. The defaults refuse nothing the console sells (engines of 4
-nodes; it cancels the reservation it holds each time the order changes).
-`quoteEngine` checks them before it holds anything, and again in the
-message that persists the reservation, so calls in flight together cannot
-all pass. The cancels are counted in a transient map, as the tick
-cooldowns are: an upgrade forgets them. A platform admin reserving for an
-owner is not bound, and its cancels count for nobody. `ReservationLimits.mo`
-holds the rules; `test/ReservationLimits.test.mo` pins them.
+the window. An owner's `deleteEngine` of their own unpaid reservation is a
+cancel too, and counts the same. The defaults refuse nothing the console
+sells (engines of 4 nodes; it cancels the reservation it holds each time
+the order changes). `quoteEngine` checks them before it holds anything, and
+again in the message that persists the reservation, so calls in flight
+together cannot all pass. The cancels are counted in a transient map, as
+the tick cooldowns are: an upgrade forgets them. A platform admin reserving
+for an owner is not bound, and its cancels and deletes count for nobody.
+
+Those limits are per principal, and anyone may sign in under as many as
+they like, so on top of them all users together make at most 120 new
+reservations an hour (`ReservationLimits.USERS_PER_WINDOW`, a constant):
+every quote leaves records that the tick pass removes a week after it ended
+unpaid, 100 a pass, 1,200 an hour, so a tenth of that keeps the removal
+ahead whatever number of principals reserve, and what the canister holds of
+quotes nobody paid under about 20,000. Past it, `quoteEngine` refuses a new
+reservation, any user's, until the oldest of the hour's leaves the window
+(`BadRequest` "too many engines are being reserved right now; reserve
+again in N seconds"). A move onto other nodes counts as a new reservation,
+since it stands its quote another hour and would otherwise keep unpaid rows
+alive indefinitely; a standing quote answered again and a platform admin's
+reservation are not counted, and are never refused by it. Counted in transient state too: an upgrade lets at most one
+more window's worth through. What any reservation names is bounded whoever
+reserves, since its quote keeps it until the build: at most 10
+`extra_subnet_admins` and a `replica_version` of at most 128 characters
+(`ReservationLimits.argsRefusal`). `ReservationLimits.mo` holds the rules;
+`test/ReservationLimits.test.mo` pins them.
 
 **Quotes that ended unpaid.** A quote nobody paid — lapsed, cancelled, or its
 engine deleted before anyone bought it — leaves a never-built record
