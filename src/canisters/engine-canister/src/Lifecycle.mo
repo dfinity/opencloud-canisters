@@ -1441,6 +1441,16 @@ module {
 				case (?{ state = #Pending }) ();
 				case _ return true;
 			};
+			if (not covered(q)) return false;
+			let taken = blocked();
+			for (n in q.nodes.vals()) if (Map.containsKey(taken, Principal.compare, n.node_id)) return false;
+			true;
+		};
+
+		/// Whether `q`'s account covered it at its last reading
+		/// ([Billing.engineQuoteHolds]): its buyer paid. `false` while nothing
+		/// has read the account.
+		public func covered(q : Types.Quote) : Bool {
 			// Cycles owed back to a beaten purchase are not this buyer's: they
 			// hold nothing.
 			let owed = switch (env.owedReturn(q.subscription_id)) {
@@ -1451,10 +1461,7 @@ module {
 				case (?r) ?(if (r.balance > owed) Nat.sub(r.balance, owed) else 0);
 				case null null;
 			};
-			if (not Billing.engineQuoteHolds(q, balance)) return false;
-			let taken = blocked();
-			for (n in q.nodes.vals()) if (Map.containsKey(taken, Principal.compare, n.node_id)) return false;
-			true;
+			Billing.engineQuoteHolds(q, balance);
 		};
 
 		/// [engineReservationHolds] for one lookup of the held nodes. What

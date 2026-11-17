@@ -331,9 +331,9 @@ module {
 		count : Nat;
 	};
 
-	/// Registry datacenter id (e.g. `"br-sp-001"`). Opaque text on chain
-	/// — the canister has no registry to validate it against; the backend
-	/// validates when it consumes the table.
+	/// Registry datacenter id (e.g. `"br-sp-001"`). A price takes one only
+	/// in the registry's shape (`Marketplace.dcRefusal`), not checked
+	/// against the registry copy, which can lag a datacenter just added.
 	public type DatacenterId = Text;
 
 	/// A price in cycles for **one day**.

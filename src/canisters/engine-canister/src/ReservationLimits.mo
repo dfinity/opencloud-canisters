@@ -1,6 +1,6 @@
 /// What a user's own reservations may hold, and how soon a user who keeps
-/// cancelling them may reserve again (`quoteEngine`): what keeps one
-/// principal from holding the marketplace's nodes behind quotes it never
+/// cancelling or moving them may reserve again (`quoteEngine`): what keeps
+/// one principal from holding the marketplace's nodes behind quotes it never
 /// pays. The limits are a platform admin's setting (`setReservationLimits`);
 /// a platform admin reserving for an owner is not bound by them.
 ///
@@ -9,11 +9,14 @@
 /// `cancel_allowance + 1` of them, and none older than the window; the rest
 /// can no longer refuse anything. An owner who ends their own unpaid
 /// reservation by deleting its engine has cancelled it as surely as
-/// `cancelQuote` would, so that counts the same.
+/// `cancelQuote` would, so that counts the same; so does moving it onto other
+/// nodes, which ends the quote it replaces and stands a new one, as the
+/// console's cancel and reserve again do.
 ///
 /// Those limits are per principal, and principals are free to mint, so on
-/// their own they bound nothing the canister holds. [USERS_PER_WINDOW] does:
-/// the new reservations all users together make within an hour.
+/// their own they bound nothing the canister holds. What all users together
+/// make within an hour does ([usersRefusal]), and how long one reservation
+/// nobody paid may be kept alive by moving it ([moveRefusal]).
 
 import Array "mo:core/Array";
 import Int "mo:core/Int";
@@ -128,27 +131,66 @@ module {
 			// leave the window first.
 			let waitNs = Int64.toInt(cancels[cancels.size() - limits.cancel_allowance - 1]) + windowNs(limits) - Int64.toInt(now);
 			let waitSeconds = Int.max(1, (waitNs + 999_999_999) / 1_000_000_000);
-			return ?#BadRequest("you cancelled " # Nat.toText(cancels.size()) # " reservations within " # Nat.toText(limits.cancel_window_seconds) # " seconds; reserve again in " # Int.toText(waitSeconds) # " seconds");
+			return ?#BadRequest("you cancelled or moved " # Nat.toText(cancels.size()) # " reservations within " # Nat.toText(limits.cancel_window_seconds) # " seconds; reserve again in " # Int.toText(waitSeconds) # " seconds");
 		};
 		null;
 	};
 
+	/// How long after it was made a reservation nobody paid may still be
+	/// moved onto other nodes. A move stands its quote another hour without
+	/// counting against what all users make together, so without this one
+	/// reservation could be kept alive, and held as a record, indefinitely. A
+	/// day is far more than a buyer choosing their nodes takes; past it,
+	/// reserving the engine again is a new reservation. One whose account
+	/// covers it is not bound: its owner paid, and moving it is how it gets
+	/// built once its nodes were taken.
+	public let MOVABLE_FOR_NS : Int = 86_400_000_000_000;
+
+	/// Why a reservation nobody paid, made at `reservedAt`, may not be moved
+	/// at `now` ([MOVABLE_FOR_NS]); `null` when it may.
+	public func moveRefusal(reservedAt : Types.Timestamp, now : Types.Timestamp) : ?Types.EngineError {
+		if (Int64.toInt(now) - Int64.toInt(reservedAt) < MOVABLE_FOR_NS) return null;
+		?#BadRequest("a reservation is moved onto other nodes within a day of being made; cancel it and reserve the engine again");
+	};
+
 	/// The most new reservations all users together make within
-	/// [USERS_WINDOW_NS]; a platform admin's are not counted. A move onto
-	/// other nodes counts as one: it stands its quote another hour, so
-	/// uncounted it would keep unpaid rows alive past any bound. Every quote
-	/// leaves records behind until the tick pass removes them, a week after it
-	/// ended unpaid ([EndedQuotes.KEEP_NS]) and at most [EndedQuotes.PER_PASS]
-	/// a pass: 1,200 an hour at a pass every five minutes. Users making a
-	/// tenth of that keeps the removal ahead of them however many principals
-	/// they reserve under, and what the canister holds of quotes nobody paid
-	/// under 120 × 24 × 7, about 20,000, while staying far above what the
-	/// console sells in an hour. A constant rather than one of
-	/// `reservationLimits`: set above what the removal keeps up with, it would
-	/// bound nothing.
+	/// [USERS_WINDOW_NS] by default, until a platform admin sets another
+	/// (`setUsersReservationCap`). A platform admin's are not counted, nor are
+	/// those of an owner the canister built an engine for: they paid, and
+	/// what they reserve is bounded by their own limits, under principals
+	/// they paid for — about a dozen new reservations an hour each at the
+	/// default limits, so what they add to the records grows with how many
+	/// paid, not with principals minted for free, and a platform admin
+	/// lowers it with `setReservationLimits`. Not a pool of their own: one
+	/// would let a few of them keep the rest from reserving, which the
+	/// exemption is there to prevent. Moves are not counted either: a move
+	/// adds no record, and how long it keeps one alive is bounded by
+	/// [MOVABLE_FOR_NS] and by its owner's own cancel allowance, which counts
+	/// it.
+	///
+	/// Every quote leaves records behind until the tick pass removes them, a
+	/// week after it ended unpaid ([EndedQuotes.KEEP_NS]) and at most
+	/// [EndedQuotes.PER_PASS] a pass: 1,200 an hour at a pass every five
+	/// minutes. Users making a tenth of that keeps the removal ahead of them
+	/// however many principals they reserve under, and what the canister holds
+	/// of quotes nobody paid under 120 × (24 × 7 + 25), about 23,000 — the
+	/// week each is kept once ended, and the day and hour one may be moved
+	/// and stand — while staying far above what the console sells in an hour.
+	/// A higher cap raises that bound in proportion, and one above 1,200 an
+	/// hour outruns the removal; lifting it (`null`) leaves only the
+	/// per-principal limits, which bound nothing against principals minted
+	/// for free: what it is for is an incident, not a standing setting.
 	public let USERS_PER_WINDOW : Nat = 120;
 
 	public let USERS_WINDOW_NS : Int = 3_600_000_000_000;
+
+	/// A cap a platform admin may set: at least one reservation an hour, or
+	/// none (`null`, no shared cap). `max_open_reservations = 0` is how to
+	/// stop users reserving.
+	public func validateUsersCap(cap : ?Nat) : Types.Result<()> {
+		if (cap == ?0) return #err(#BadRequest("the users' reservation cap is at least 1 an hour, or null for none; max_open_reservations = 0 stops users reserving"));
+		#ok(());
+	};
 
 	/// `times`, users' reservations oldest first, still within the window at
 	/// `now`.
@@ -157,20 +199,25 @@ module {
 	};
 
 	/// `times` with a user's new reservation at `now`, keeping only those
-	/// that can still refuse one.
-	public func noteReservation(times : [Types.Timestamp], now : Types.Timestamp) : [Types.Timestamp] {
+	/// that can still refuse one under `cap`; none with no cap.
+	public func noteReservation(times : [Types.Timestamp], cap : ?Nat, now : Types.Timestamp) : [Types.Timestamp] {
+		let ?perWindow = cap else return [];
 		let kept = Array.concat(recentReservations(times, now), [now]);
-		let keep = Nat.min(kept.size(), USERS_PER_WINDOW);
+		let keep = Nat.min(kept.size(), perWindow);
 		Array.sliceToArray<Types.Timestamp>(kept, kept.size() - keep, kept.size());
 	};
 
-	/// Why users together may not make another reservation at `now`, `recent`
-	/// being theirs within the window, oldest first; `null` when they may.
-	public func usersRefusal(recent : [Types.Timestamp], now : Types.Timestamp) : ?Types.EngineError {
-		if (recent.size() < USERS_PER_WINDOW) return null;
-		// The oldest of the last [USERS_PER_WINDOW] has to leave the window
-		// before the count drops below it.
-		let waitNs = Int64.toInt(recent[recent.size() - USERS_PER_WINDOW]) + USERS_WINDOW_NS - Int64.toInt(now);
+	/// Why users together may not make another reservation at `now` under
+	/// `cap`, `recent` being theirs within the window, oldest first; `null`
+	/// when they may.
+	public func usersRefusal(recent : [Types.Timestamp], cap : ?Nat, now : Types.Timestamp) : ?Types.EngineError {
+		let ?set = cap else return null;
+		// 0 is refused where it is set ([validateUsersCap]).
+		let perWindow = Nat.max(set, 1);
+		if (recent.size() < perWindow) return null;
+		// The oldest of the last `perWindow` has to leave the window before
+		// the count drops below it.
+		let waitNs = Int64.toInt(recent[recent.size() - perWindow]) + USERS_WINDOW_NS - Int64.toInt(now);
 		let waitSeconds = Int.max(1, (waitNs + 999_999_999) / 1_000_000_000);
 		?#BadRequest("too many engines are being reserved right now; reserve again in " # Int.toText(waitSeconds) # " seconds");
 	};

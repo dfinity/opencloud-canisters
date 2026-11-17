@@ -1,6 +1,8 @@
 /// Pins the shape of an engine id a user may bring when reserving an engine
 /// themselves: `engine-` and a lowercase, hyphenated v4 UUID, what the
-/// console mints; and `page`, which `listEngineViews` walks the engines with.
+/// console mints; `page`, which `listEngineViews` walks the engines with;
+/// and `hasBuilt`, the owners `quoteEngine` does not hold to what all users
+/// reserve together.
 /// Driven by `engine_canister_engines_rules_tests` through `moc -r`.
 
 import Array "mo:core/Array";
@@ -104,5 +106,55 @@ assert engines.page(null, 1, notE3).next == ?"e4";
 
 // `keep` never sees a deleted engine.
 ignore engines.page(null, 100, func(e) { assert not Text.equal(e.id, "e2"); true });
+
+// --- `hasBuilt`: owners of an engine the canister built ---------------------
+
+do {
+	let buyer = Principal.fromText("aaaaa-aa");
+	let builtBefore = Principal.fromText("rrkah-fqaaa-aaaaa-aaaaq-cai");
+	let subnet = Principal.fromText("ryjl3-tyaaa-aaaaa-aaaba-cai");
+	let base : Types.Engine = {
+		id = "";
+		owner;
+		subnet_id = null;
+		node_ids = [];
+		created_at = 0;
+		deleted_at = null;
+		subscription_id = null;
+		engine_operator_id = null;
+		all_in_one = null;
+	};
+	// A store as an upgrade finds it: an engine with a subnet, deleted since,
+	// and a reservation never built.
+	let store = Map.empty<Types.EngineId, Types.Engine>();
+	Map.add(store, Text.compare, "b1", { base with id = "b1"; owner = builtBefore; subnet_id = ?subnet; deleted_at = ?(5 : Types.Timestamp) });
+	Map.add(store, Text.compare, "r1", { base with id = "r1"; owner = buyer });
+	let service = Engines.Service(
+		store,
+		Acl.Service(Map.empty<Types.EngineId, Acl.EngineAcl>()),
+		Metadata.Service(Map.empty<Types.EngineId, Types.Metadata>()),
+		NameSlugIndex.Service(Map.empty<NameSlugIndex.Key, Types.EngineId>()),
+		Members.Service(Members.empty())
+	);
+	assert service.hasBuilt(builtBefore);
+	// A reservation is no build: its owner has paid for nothing yet.
+	assert not service.hasBuilt(buyer);
+	// Its subnet built, they have.
+	switch (service.stampSubnet("r1", subnet)) {
+		case (#ok _) ();
+		case (#err e) Runtime.trap("stamp refused: " # debug_show (e));
+	};
+	assert service.hasBuilt(buyer);
+
+	// A backfilled engine with a subnet counts; one without does not.
+	assert not engines.hasBuilt(owner);
+	seed("e7", false);
+	assert not engines.hasBuilt(owner);
+	switch (engines.backfill({ engine = { base with id = "e8"; subnet_id = ?subnet }; metadata = { name = "e8"; slug = "e8" }; admins = [] })) {
+		case (#ok()) ();
+		case (#err e) Runtime.trap("backfill refused: " # debug_show (e));
+	};
+	assert engines.hasBuilt(owner);
+};
 
 Debug.print("ENGINE CANISTER ENGINES OK");

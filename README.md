@@ -63,6 +63,11 @@ private repository.
 The [Verify](.github/workflows/verify.yml) workflow runs all three checks on
 every commit.
 
+## Reporting a vulnerability
+
+Please do not open a public report. [SECURITY.md](SECURITY.md) says how to
+reach DFINITY privately.
+
 ## License
 
 Licensed under the [Apache License, Version 2.0](LICENSE).

@@ -224,6 +224,13 @@ shared ({ caller = installer }) actor class EngineCanister(
 	// setting (`setReservationLimits`).
 	var reservationLimits : Types.ReservationLimits;
 
+	// The most new reservations all users together make within an hour,
+	// `null` for no such cap — supplied by the
+	// `20261117_082429_UsersReservationCap` migration,
+	// `ReservationLimits.USERS_PER_WINDOW`; a platform admin's setting
+	// (`setUsersReservationCap`).
+	var usersReservationCap : ?Nat;
+
 	// The members each engine's operator last reported (`reportMembers`), and
 	// who is on which engine, for `listMyEngines` — supplied by the
 	// `20261030_000200_MemberCache` migration, empty: until an operator
@@ -2015,7 +2022,10 @@ shared ({ caller = installer }) actor class EngineCanister(
 	// `setPrice`/`clearPrice` (always keyed to the caller); a platform
 	// admin uses `adminSetPrice`/`adminClearPrice`, which additionally can
 	// target any provider (or the global default with `provider = null`)
-	// and bypass the vetting requirement. All reads are public. Every
+	// and bypass the vetting requirement; `adminClearProviderPrices` drops
+	// all of one provider's rows. Every write is
+	// bounded (`Marketplace` "row bounds"), so the public reads, which
+	// answer whole tables, stay within the reply limit. Every
 	// stored price carries the provider net payout and the customer-facing
 	// gross (net + `networkFee`; the protocol burns the fee portion).
 	//
@@ -2030,10 +2040,20 @@ shared ({ caller = installer }) actor class EngineCanister(
 	};
 
 	/// Remove `p` from the vetted-provider set. Their already-set prices
-	/// are left in place (idempotent removal); platform-admin only.
+	/// are left in place, as an admin also prices providers it never
+	/// vetted; `adminClearProviderPrices` removes them. Idempotent;
+	/// platform-admin only.
 	public shared ({ caller }) func unvetProvider(p : Principal) : async Types.Result<()> {
 		if (not authService.isPlatformAdmin(caller)) return #err(#Unauthorized);
 		marketplaceService.unvet(p);
+		#ok(());
+	};
+
+	/// Remove every public and customer price `provider` owns, without
+	/// naming each row; its vetting stands. Idempotent; platform-admin only.
+	public shared ({ caller }) func adminClearProviderPrices(provider : Principal) : async Types.Result<()> {
+		if (not authService.isPlatformAdmin(caller)) return #err(#Unauthorized);
+		ignore marketplaceService.clearProvider(provider);
 		#ok(());
 	};
 
@@ -2784,34 +2804,55 @@ shared ({ caller = installer }) actor class EngineCanister(
 	transient let reservesInFlight = Map.empty<Nat, (Principal, Nat)>();
 	transient var nextReserveTicket = 0;
 
-	/// The owners' cancels of their own reservations, for the cooldown
+	/// The owners' cancels and moves of their own reservations, for the cooldown
 	/// `reservationLimits` sets (`ReservationLimits.mo`). Transient, like the
 	/// tick cooldowns.
 	transient let reservationCancels = ReservationLimits.emptyCancels();
 
-	/// When users made their latest new reservations and moves, oldest first, for
-	/// [ReservationLimits.USERS_PER_WINDOW]. Transient: an upgrade lets at
-	/// most one more window's worth through.
+	/// When users made their latest new reservations, oldest first, for
+	/// `usersReservationCap` ([ReservationLimits.USERS_PER_WINDOW]).
+	/// Transient: an upgrade lets at most one more window's worth through.
 	transient var usersReservations : [Types.Timestamp] = [];
 
-	/// Why users together may not make another new reservation now
-	/// ([ReservationLimits.usersRefusal]); `null` when they may.
-	private func usersReservationRefusal() : ?Types.EngineError {
+	/// Why users together may not make another new reservation for `owner`
+	/// now ([ReservationLimits.usersRefusal]); `null` when they may. An owner
+	/// the canister built an engine for is not held to it, nor counted
+	/// ([noteUsersReservation]): they paid before.
+	private func usersReservationRefusal(owner : Principal) : ?Types.EngineError {
+		if (engineService.hasBuilt(owner)) return null;
 		usersReservations := ReservationLimits.recentReservations(usersReservations, now());
-		ReservationLimits.usersRefusal(usersReservations, now());
+		ReservationLimits.usersRefusal(usersReservations, usersReservationCap, now());
+	};
+
+	/// Count `owner`'s new reservation at `at` against what users make
+	/// together, unless [usersReservationRefusal] does not hold them to it.
+	private func noteUsersReservation(owner : Principal, at : Types.Timestamp) {
+		if (engineService.hasBuilt(owner)) return;
+		usersReservations := ReservationLimits.noteReservation(usersReservations, usersReservationCap, at);
 	};
 
 	/// Why `reservationLimits` refuse `owner` a reservation of `nodes` nodes
 	/// under `id` now, besides the reserve holding `ticket`; `null` when they
-	/// do not.
-	private func reservationRefusal(owner : Principal, id : Types.EngineId, nodes : Nat, ticket : ?Nat) : ?Types.EngineError {
+	/// do not. `covered`: the reservation is a move of one whose account
+	/// covers it, which no cancel or move of the owner's holds back
+	/// ([movableReservation]).
+	private func reservationRefusal(owner : Principal, id : Types.EngineId, nodes : Nat, ticket : ?Nat, covered : Bool) : ?Types.EngineError {
 		ReservationLimits.refusal(
 			reservationLimits,
 			openReservationsOf(owner, id, ticket),
 			nodes,
-			ReservationLimits.recentCancels(reservationCancels, reservationLimits, owner, now()),
+			if (not covered) ReservationLimits.recentCancels(reservationCancels, reservationLimits, owner, now()) else [],
 			now()
 		);
+	};
+
+	/// Whether `sub`'s reservation is one its account covers at its last
+	/// reading ([Lifecycle.covered]): paid, and waiting only on its nodes.
+	private func coveredReservation(sub : Types.Subscription) : Bool {
+		switch (billingService.quote(sub.id)) {
+			case (?quote) lifecycle.covered(quote);
+			case null false;
+		};
 	};
 
 	/// Reserve an engine: price its nodes for an hour while the owner funds
@@ -2885,7 +2926,11 @@ shared ({ caller = installer }) actor class EngineCanister(
 		// moved, counted in place of the one it replaces — counts against the
 		// user's limits, with their other reserves in flight, and joins those
 		// until it ends. Checked again where it is persisted.
-		let ticket = if (admin) null else switch (reservationRefusal(caller, args.id, args.node_ids.size(), null)) {
+		let covered = switch (moving) {
+			case (?sub) coveredReservation(sub);
+			case null false;
+		};
+		let ticket = if (admin) null else switch (reservationRefusal(caller, args.id, args.node_ids.size(), null, covered)) {
 			case (?e) return #err(e);
 			case null {
 				let t = nextReserveTicket;
@@ -2913,7 +2958,11 @@ shared ({ caller = installer }) actor class EngineCanister(
 	/// not decided yet, on another node set. Unpaid, it holds nothing, so
 	/// moving it takes nothing from anyone. A reservation paid for with
 	/// cycles whose nodes were taken waits on exactly this: it is not built,
-	/// and its account covering it, it is not cancelled either.
+	/// and its account covering it, it is not cancelled either. A user's move
+	/// counts as a cancel against their own allowance and is refused once the
+	/// reservation is a day old ([ReservationLimits.moveRefusal]), unless its
+	/// account covers it; it never counts against what all users make
+	/// together, so nobody's moves refuse anyone else's reservation.
 	private func movableReservation(engineId : Types.EngineId, owner : Principal, nodeIds : [Principal]) : ?Types.Subscription {
 		let ?engine = engineService.get(engineId) else return null;
 		if (not Principal.equal(engine.owner, owner) or Option.isSome(engine.deleted_at)) return null;
@@ -2941,10 +2990,10 @@ shared ({ caller = installer }) actor class EngineCanister(
 		args : Types.ReserveEngineArgs,
 		ticket : ?Nat
 	) : async* Types.Result<Types.Quote> {
-		// A move stands its quote another hour, so it counts as a new
-		// reservation does: uncounted, moving would keep unpaid rows alive
-		// past what all users together may make.
-		if (Option.isSome(ticket)) switch (usersReservationRefusal()) {
+		// A move stands its quote another hour: bounded per reservation, so
+		// what nobody paid for is not kept alive past what the users' cap
+		// sizes the canister's records for.
+		if (Option.isSome(ticket) and not coveredReservation(sub)) switch (ReservationLimits.moveRefusal(sub.created_at, now())) {
 			case (?e) return #err(e);
 			case null ();
 		};
@@ -2975,11 +3024,14 @@ shared ({ caller = installer }) actor class EngineCanister(
 			case (?{ state = #Pending }, ?q) q;
 			case _ return #err(#BadRequest("the reservation ended meanwhile; reserve the engine again"));
 		};
-		if (Option.isSome(ticket)) switch (reservationRefusal(owner, args.id, args.node_ids.size(), ticket)) {
+		let covered = lifecycle.covered(old);
+		if (Option.isSome(ticket)) switch (reservationRefusal(owner, args.id, args.node_ids.size(), ticket, covered)) {
 			case (?e) return #err(e);
 			case null ();
 		};
-		if (Option.isSome(ticket)) switch (usersReservationRefusal()) {
+		// Again after the reads: a move begun just inside the day must not
+		// stand a new hour once it is over.
+		if (Option.isSome(ticket) and not covered) switch (ReservationLimits.moveRefusal(sub.created_at, now())) {
 			case (?e) return #err(e);
 			case null ();
 		};
@@ -2994,7 +3046,9 @@ shared ({ caller = installer }) actor class EngineCanister(
 		billingService.putQuote(quote);
 		let leaving = Array.filter<Principal>(lifecycle.nodeIdsOf(old), func(n) = not Array.any<Principal>(args.node_ids, func(m) = Principal.equal(m, n)));
 		ignore engineService.updateNodeIds(sub.engine_id, args.node_ids, leaving);
-		if (Option.isSome(ticket)) usersReservations := ReservationLimits.noteReservation(usersReservations, at);
+		// It ends the quote it replaces, as a cancel does: the owner's own
+		// allowance bounds how often they move, not what others reserve.
+		if (Option.isSome(ticket) and not covered) ReservationLimits.noteCancel(reservationCancels, reservationLimits, owner, at);
 		#ok(quote);
 	};
 
@@ -3009,7 +3063,7 @@ shared ({ caller = installer }) actor class EngineCanister(
 		// Before any read: every new reservation leaves records behind for
 		// the tick pass to remove, so it is held to what all users make
 		// together. A standing quote answered again leaves none.
-		if (Option.isSome(ticket)) switch (usersReservationRefusal()) {
+		if (Option.isSome(ticket)) switch (usersReservationRefusal(owner)) {
 			case (?e) return #err(e);
 			case null ();
 		};
@@ -3059,11 +3113,11 @@ shared ({ caller = installer }) actor class EngineCanister(
 			case (#ok null) ();
 		};
 		if (takenByAnother(args.id, owner)) return #err(#AlreadyExists);
-		if (Option.isSome(ticket)) switch (reservationRefusal(owner, args.id, args.node_ids.size(), ticket)) {
+		if (Option.isSome(ticket)) switch (reservationRefusal(owner, args.id, args.node_ids.size(), ticket, false)) {
 			case (?e) return #err(e);
 			case null ();
 		};
-		if (Option.isSome(ticket)) switch (usersReservationRefusal()) {
+		if (Option.isSome(ticket)) switch (usersReservationRefusal(owner)) {
 			case (?e) return #err(e);
 			case null ();
 		};
@@ -3106,7 +3160,7 @@ shared ({ caller = installer }) actor class EngineCanister(
 			extra_subnet_admins = args.extra_subnet_admins;
 		};
 		billingService.putQuote(quote);
-		if (Option.isSome(ticket)) usersReservations := ReservationLimits.noteReservation(usersReservations, at);
+		if (Option.isSome(ticket)) noteUsersReservation(owner, at);
 		#ok(quote);
 	};
 
@@ -3976,6 +4030,28 @@ shared ({ caller = installer }) actor class EngineCanister(
 	/// to anyone, like the prices.
 	public query func getReservationLimits() : async Types.ReservationLimits {
 		reservationLimits;
+	};
+
+	/// Set the most new reservations all users together make within an
+	/// hour (`ReservationLimits.USERS_PER_WINDOW` until set), or lift that cap
+	/// with `null`. Owners the canister built an engine for and a platform
+	/// admin's reservations are never counted. Applies to the next
+	/// reservation. Refused for 0: `max_open_reservations = 0` stops users
+	/// reserving. Platform-admin only.
+	public shared ({ caller }) func setUsersReservationCap(cap : ?Nat) : async Types.Result<()> {
+		if (not authService.isPlatformAdmin(caller)) return #err(#Unauthorized);
+		switch (ReservationLimits.validateUsersCap(cap)) {
+			case (#err e) return #err(e);
+			case (#ok()) ();
+		};
+		usersReservationCap := cap;
+		#ok(());
+	};
+
+	/// The cap `quoteEngine` holds what all users reserve together in an
+	/// hour to, `null` for none. Open to anyone, like the limits.
+	public query func getUsersReservationCap() : async ?Nat {
+		usersReservationCap;
 	};
 
 	// --- reservations and purchases ---
@@ -5655,6 +5731,7 @@ shared ({ caller = installer }) actor class EngineCanister(
 			#clearPrice : Any;
 			#adminSetPrice : Any;
 			#adminClearPrice : Any;
+			#adminClearProviderPrices : Any;
 			#isVettedProvider : Any;
 			#listVettedProviders : Any;
 			#listProviderPrices : Any;
@@ -5692,6 +5769,8 @@ shared ({ caller = installer }) actor class EngineCanister(
 			#returnUnspent : Any;
 			#setReservationLimits : Any;
 			#getReservationLimits : Any;
+			#setUsersReservationCap : Any;
+			#getUsersReservationCap : Any;
 			#buyEngine : Any;
 			#setFeatureFlags : Any;
 			#getFeatureFlags : Any;
@@ -5800,6 +5879,7 @@ shared ({ caller = installer }) actor class EngineCanister(
 				#getLedgerFee _ or
 				#getReturnAccount _ or
 				#getReservationLimits _ or
+				#getUsersReservationCap _ or
 				#getFeatureFlags _ or
 				#listDeferredDeletions _ or
 				#listProxies _ or
@@ -5859,6 +5939,7 @@ shared ({ caller = installer }) actor class EngineCanister(
 				#clearPrice _ or
 				#adminSetPrice _ or
 				#adminClearPrice _ or
+				#adminClearProviderPrices _ or
 				#setCustomerPrice _ or
 				#clearCustomerPrice _ or
 				#adminSetCustomerPrice _ or
@@ -5881,6 +5962,7 @@ shared ({ caller = installer }) actor class EngineCanister(
 				#setReturnAccount _ or
 				#returnUnspent _ or
 				#setReservationLimits _ or
+				#setUsersReservationCap _ or
 				#buyEngine _ or
 				#setFeatureFlags _ or
 				#executeDeferredDeletion _ or

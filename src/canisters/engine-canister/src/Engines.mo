@@ -77,6 +77,21 @@ module {
 
 		public func get(id : Types.EngineId) : ?Types.Engine = Map.get(store, Text.compare, id);
 
+		/// The owners of the engines the canister holds with a subnet: those
+		/// it built an engine for, a purchase that was paid for or a platform
+		/// admin's. Built once from the store when the service is (on every
+		/// upgrade), then kept by [stampSubnet] and [backfill]; an owner stays
+		/// in it until the next upgrade after their record is removed. One
+		/// entry per engine built at most, so it grows with what was paid
+		/// for, not with principals minted for free.
+		let builders = Set.empty<Principal>();
+		for (engine in Map.values(store)) {
+			if (Option.isSome(engine.subnet_id)) Set.add(builders, Principal.compare, engine.owner);
+		};
+
+		/// Whether the canister built an engine for `owner` ([builders]).
+		public func hasBuilt(owner : Principal) : Bool = Set.contains(builders, Principal.compare, owner);
+
 		public func all() : [Types.Engine] = Iter.toArray(Map.values(store));
 
 		/// The most characters of an engine's name a funding position carries.
@@ -395,6 +410,7 @@ module {
 				case (?engine) {
 					let updated : Types.Engine = { engine with subnet_id = ?subnetId };
 					Map.add(store, Text.compare, id, updated);
+					Set.add(builders, Principal.compare, engine.owner);
 					#ok(updated);
 				};
 			};
@@ -481,6 +497,7 @@ module {
 				case null null;
 			};
 			Map.add(store, Text.compare, args.engine.id, args.engine);
+			if (Option.isSome(args.engine.subnet_id)) Set.add(builders, Principal.compare, args.engine.owner);
 			metadata.put(args.engine.id, { args.metadata with slug = slur });
 			acl.seedOwnerAndAdmins(args.engine.id, args.engine.owner, args.admins);
 			if (Option.isSome(args.engine.deleted_at) or args.engine.engine_operator_id != operatorBefore) {

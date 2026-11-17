@@ -745,10 +745,12 @@ type ReservationLimits = record {
 	max_open_reservations : nat;
 	// The most nodes those reservations hold together.
 	max_open_nodes : nat;
-	// How many reservations an owner may cancel within cancel_window_seconds
-	// and still reserve again at once. Past that, the next reservation waits
-	// until the oldest of those cancels is cancel_window_seconds old; 0 makes
-	// every cancel wait that long.
+	// How many reservations an owner may cancel or move onto other nodes
+	// within cancel_window_seconds and still reserve again at once. Past that,
+	// the next reservation or move waits until the oldest of those is
+	// cancel_window_seconds old; 0 makes every cancel wait that long. A move
+	// of a reservation whose account covers it is neither counted nor held
+	// back.
 	cancel_allowance : nat;
 	cancel_window_seconds : nat;
 };
@@ -1595,6 +1597,10 @@ service : (InitArgs) -> {
 	// default) and bypass vetting. The network fee (net -> gross) is
 	// configurable by a platform admin. Prices are cycles per day; each
 	// stores net (provider share) + gross (net + fee). All reads public.
+	// Writes are bounded: a dc of 1-32 letters, digits, '-' or '_', a net of
+	// at most 10^15, and capped row counts per provider and in all.
+	// adminClearProviderPrices drops every public and customer price the
+	// provider owns; unvetProvider leaves them in place.
 	vetProvider : (principal) -> (UnitResult);
 	unvetProvider : (principal) -> (UnitResult);
 	setNetworkFee : (NetworkFee) -> (UnitResult);
@@ -1602,6 +1608,7 @@ service : (InitArgs) -> {
 	clearPrice : (ClearPriceArgs) -> (UnitResult);
 	adminSetPrice : (AdminSetPriceArgs) -> (PriceEntryResult);
 	adminClearPrice : (AdminClearPriceArgs) -> (UnitResult);
+	adminClearProviderPrices : (principal) -> (UnitResult);
 	getNetworkFee : () -> (NetworkFee) query;
 	isVettedProvider : (principal) -> (bool) query;
 	listVettedProviders : () -> (vec principal) query;
@@ -1670,11 +1677,15 @@ service : (InitArgs) -> {
 	// then the caller whatever the argument says, the id has to be the
 	// console's engine-<uuid v4>, and their reservations are held to
 	// getReservationLimits (nodes per reservation, reservations and nodes
-	// waiting on their funding at once, and a wait after too many cancels),
-	// and all users together make at most 120 new reservations an hour
-	// (BadRequest "too many engines are being reserved right now; reserve
-	// again in N seconds"; a move onto other nodes counts as one);
-	// a platform admin reserves for the owner it names, unbounded. An id
+	// waiting on their funding at once, and a wait after too many cancels and
+	// moves), and all users together make at most getUsersReservationCap new
+	// reservations an hour, 120 by default (BadRequest "too many engines are
+	// being reserved right now; reserve again in N seconds"). An owner the
+	// canister built an engine for is not counted there, nor is a move. A
+	// reservation nobody paid is moved within a day of being made (BadRequest
+	// "a reservation is moved onto other nodes within a day of being made;
+	// ..."); one whose account covers it at any time.
+	// A platform admin reserves for the owner it names, unbounded. An id
 	// another owner's record holds - a reservation of theirs that lapsed or
 	// was cancelled included - is AlreadyExists.
 	quoteEngine : (principal, ReserveEngineArgs) -> (QuoteResult);
@@ -1806,6 +1817,12 @@ service : (InitArgs) -> {
 	// BadRequest). A lower limit ends no reservation that stands.
 	setReservationLimits : (ReservationLimits) -> (UnitResult);
 	getReservationLimits : () -> (ReservationLimits) query;
+	// The most new reservations all users together make within an hour
+	// (platform admin to set; 120 until set, 0 is BadRequest), or null for no
+	// such cap. Owners the canister built an engine for and a platform
+	// admin's reservations are not counted.
+	setUsersReservationCap : (opt nat) -> (UnitResult);
+	getUsersReservationCap : () -> (opt nat) query;
 	// Buy a reserved engine: take amount cycles from the caller's account into
 	// the engine's billing account (icrc2_transfer_from, out of an allowance
 	// the caller gave this canister and spender_subaccount) and start the

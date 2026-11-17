@@ -1,7 +1,8 @@
 /// Pins `ReservationLimits`: what a user's own reservations may hold, how
-/// many cancels an owner keeps and when they refuse the next reservation, how
-/// many new reservations all users together make in an hour, and which
-/// limits a platform admin may set. Driven by
+/// many cancels and moves an owner keeps and when they refuse the next
+/// reservation, how long one nobody paid may still be moved, how many new
+/// reservations all users together make in an hour, and which limits a
+/// platform admin may set. Driven by
 /// `engine_canister_reservation_limits_rules_tests` through `moc -r`.
 
 import Array "mo:core/Array";
@@ -94,36 +95,92 @@ do {
 	assert ReservationLimits.recentCancels(fresh, strict, owner, HOUR) == [];
 };
 
+// --- moves: counted as cancels, against the mover's own allowance ---
+do {
+	let moves = ReservationLimits.emptyCancels();
+	let mover = Principal.fromText("2vxsx-fae");
+	let other = Principal.fromText("aaaaa-aa");
+	// One reservation moved back and forth: each move is noted as a cancel.
+	var i = 0;
+	while (i <= limits.cancel_allowance) {
+		let at = secs(i);
+		assert ReservationLimits.refusal(limits, none, 4, ReservationLimits.recentCancels(moves, limits, mover, at), at) == null;
+		ReservationLimits.noteCancel(moves, limits, mover, at);
+		i += 1;
+	};
+	// Past the allowance the mover waits, on their own account.
+	let at = secs(i);
+	refusedWith(ReservationLimits.refusal(limits, none, 4, ReservationLimits.recentCancels(moves, limits, mover, at), at), "you cancelled or moved 3 reservations");
+	// Nobody else does.
+	assert ReservationLimits.recentCancels(moves, limits, other, at) == [];
+	assert ReservationLimits.refusal(limits, none, 4, ReservationLimits.recentCancels(moves, limits, other, at), at) == null;
+	// However often the mover tries, only allowance + 1 are kept.
+	ReservationLimits.noteCancel(moves, limits, mover, at);
+	assert ReservationLimits.recentCancels(moves, limits, mover, at).size() == limits.cancel_allowance + 1;
+};
+
+// --- how long a reservation nobody paid may still be moved ---
+do {
+	let DAY : Types.Timestamp = 24 * HOUR;
+	assert ReservationLimits.MOVABLE_FOR_NS == 86_400_000_000_000;
+	assert ReservationLimits.moveRefusal(0, 0) == null;
+	assert ReservationLimits.moveRefusal(HOUR, DAY + HOUR - 1) == null;
+	refusedWith(ReservationLimits.moveRefusal(HOUR, DAY + HOUR), "within a day of being made");
+	refusedWith(ReservationLimits.moveRefusal(0, 3 * DAY), "reserve the engine again");
+};
+
 // --- what all users make together ---
 do {
 	let cap = ReservationLimits.USERS_PER_WINDOW;
+	let set = ?cap;
 	// A tenth of what the tick pass removes in an hour, at a pass every five
 	// minutes, so the removal keeps ahead whatever number of principals users
 	// reserve under.
 	assert cap * 10 <= EndedQuotes.PER_PASS * 12;
+	// A reservation nobody paid stands a day and an hour at most, moved.
+	assert ReservationLimits.MOVABLE_FOR_NS <= 24 * ReservationLimits.USERS_WINDOW_NS;
 
 	var times : [Types.Timestamp] = [];
 	var i = 0;
 	while (i < cap) {
-		assert ReservationLimits.usersRefusal(ReservationLimits.recentReservations(times, secs(i)), secs(i)) == null;
-		times := ReservationLimits.noteReservation(times, secs(i));
+		assert ReservationLimits.usersRefusal(ReservationLimits.recentReservations(times, secs(i)), set, secs(i)) == null;
+		times := ReservationLimits.noteReservation(times, set, secs(i));
 		i += 1;
 	};
 	assert times.size() == cap;
 	// The next waits for the first, made at 0, to be an hour old.
 	let at = secs(cap);
-	refusedWith(ReservationLimits.usersRefusal(ReservationLimits.recentReservations(times, at), at), "reserve again in " # Int.toText(3_600 - cap : Int) # " seconds");
+	refusedWith(ReservationLimits.usersRefusal(ReservationLimits.recentReservations(times, at), set, at), "reserve again in " # Int.toText(3_600 - cap : Int) # " seconds");
 
 	// Only the last [cap] are kept.
-	let more = ReservationLimits.noteReservation(times, at);
+	let more = ReservationLimits.noteReservation(times, set, at);
 	assert more.size() == cap;
 	assert more[0] == SECOND and more[cap - 1] == at;
 
 	// An hour after the first, it has left the window and one more may go.
-	assert ReservationLimits.usersRefusal(ReservationLimits.recentReservations(times, HOUR), HOUR) == null;
+	assert ReservationLimits.usersRefusal(ReservationLimits.recentReservations(times, HOUR), set, HOUR) == null;
 	assert ReservationLimits.recentReservations(times, HOUR).size() + 1 == cap;
 	// Two hours on, none count.
 	assert ReservationLimits.recentReservations(times, 2 * HOUR) == [];
+
+	// A platform admin raises the cap: the same hour takes more.
+	assert ReservationLimits.usersRefusal(times, ?(cap + 1), at) == null;
+	// Lowers it: the newest of what the window holds count, so the wait is
+	// for the oldest of those to leave.
+	refusedWith(ReservationLimits.usersRefusal(times, ?10, at), "reserve again in 3590 seconds");
+	// Lifts it: nothing refuses, and nothing is kept.
+	assert ReservationLimits.usersRefusal(times, null, at) == null;
+	assert ReservationLimits.noteReservation(times, null, at) == [];
+	// What it may be set to: at least one an hour, or none.
+	assert ReservationLimits.validateUsersCap(?1) == #ok(());
+	assert ReservationLimits.validateUsersCap(?10_000) == #ok(());
+	assert ReservationLimits.validateUsersCap(null) == #ok(());
+	switch (ReservationLimits.validateUsersCap(?0)) {
+		case (#err(#BadRequest _)) ();
+		case other Runtime.trap("a cap of 0 was taken: " # debug_show (other));
+	};
+	// A 0 that got through anyway refuses rather than traps.
+	refusedWith(ReservationLimits.usersRefusal([at], ?0, at), "too many engines");
 };
 
 // --- what a platform admin may set ---

@@ -209,6 +209,35 @@ fallback. Prices are **cycles per day** (`Nat`), and every stored price keeps
   admins use `adminSetPrice` / `adminClearPrice`, which do the same thing
   but can additionally target any `provider` (or the global default with
   `provider = null`) and bypass the vetting requirement.
+- **Dropping a provider's rows**: `adminClearProviderPrices(provider)`
+  (platform admin) removes every public and customer price the provider
+  owns without naming a key, rows an admin set for it included, and leaves
+  its vetting as it is. Its nodes then price off the defaults (a node
+  already priced keeps its locked price). `unvetProvider` only unvets and
+  leaves the rows in place, since an admin also prices providers it never
+  vetted; to drop a provider entirely, unvet it and then clear its rows.
+- **Bounded rows** (`Marketplace.mo`, "row bounds"). The public reads
+  answer whole tables, so every write path (`setPrice`, `adminSetPrice`,
+  `setCustomerPrice`, `adminSetCustomerPrice`, the `initial_prices` seed)
+  refuses with `#BadRequest`, before storing anything:
+  - a `dc` that is not a plausible registry datacenter id: 1 to 32
+    (`MAX_DC_BYTES`) letters, digits, `-` or `_` (mainnet's run to nine,
+    `br-sp-001`);
+  - a daily net above 10^15 cycles (`MAX_NET_CYCLES`, some 40 times the
+    dearest type on mainnet);
+  - a **new** row past 128 public rows for its provider
+    (`MAX_PROVIDER_PRICES`; the defaults count as one more owner) or 128
+    customer rows (`MAX_PROVIDER_CUSTOMER_PRICES`), or past 4,096 rows in
+    either table (`MAX_PRICES`, `MAX_CUSTOMER_PRICES`). An update of an
+    existing row is never refused by a cap.
+
+  A public row is at most ~200 bytes of Candid and a customer row ~115, so
+  `listMarketplacePrices` answers in at most ~820 KB and
+  `listCustomerPrices` in ~470 KB, inside the 2 MiB reply limit whatever
+  the tables hold (mainnet on 11-17: 20 public rows, at most 8 for one
+  provider, and 4 customer rows). The clears take any `dc`, so a row stored
+  before the bounds can still be removed.
+
 - **Non-breaking args** — every price mutator takes a single request
   record (`SetPriceArgs` / `ClearPriceArgs` / `AdminSetPriceArgs` /
   `AdminClearPriceArgs`) rather than positional arguments, so a new
@@ -1604,7 +1633,16 @@ platform admin's setting, `reservationLimits` (`setReservationLimits`,
 cancel within a window (10 an hour) and still reserve again at once; past
 that, the next reservation waits until the oldest of those cancels leaves
 the window. An owner's `deleteEngine` of their own unpaid reservation is a
-cancel too, and counts the same. The defaults refuse nothing the console
+cancel too, and counts the same; so does moving their pending reservation
+onto other nodes (`quoteEngine` again under its id), which ends the quote it
+replaces as the console's cancel and reserve again do: an owner moving one
+reservation back and forth is held back on their own account, and nobody
+else's. A reservation whose account covers it — paid, and waiting only on
+nodes another engine took — is moved without being counted or held back by
+cancels, so its owner can always get it built. One nobody paid is moved
+within a day of being made (`ReservationLimits.MOVABLE_FOR_NS`; `BadRequest`
+"a reservation is moved onto other nodes within a day of being made; …");
+past that, reserving again is a new reservation. The defaults refuse nothing the console
 sells (engines of 4 nodes; it cancels the reservation it holds each time
 the order changes). `quoteEngine` checks them before it holds anything, and
 again in the message that persists the reservation, so calls in flight
@@ -1614,18 +1652,31 @@ for an owner is not bound, and its cancels and deletes count for nobody.
 
 Those limits are per principal, and anyone may sign in under as many as
 they like, so on top of them all users together make at most 120 new
-reservations an hour (`ReservationLimits.USERS_PER_WINDOW`, a constant):
-every quote leaves records that the tick pass removes a week after it ended
-unpaid, 100 a pass, 1,200 an hour, so a tenth of that keeps the removal
-ahead whatever number of principals reserve, and what the canister holds of
-quotes nobody paid under about 20,000. Past it, `quoteEngine` refuses a new
-reservation, any user's, until the oldest of the hour's leaves the window
-(`BadRequest` "too many engines are being reserved right now; reserve
-again in N seconds"). A move onto other nodes counts as a new reservation,
-since it stands its quote another hour and would otherwise keep unpaid rows
-alive indefinitely; a standing quote answered again and a platform admin's
-reservation are not counted, and are never refused by it. Counted in transient state too: an upgrade lets at most one
-more window's worth through. What any reservation names is bounded whoever
+reservations an hour, a platform admin's setting (`usersReservationCap`,
+`setUsersReservationCap`, `getUsersReservationCap`, open to anyone; minted
+at `ReservationLimits.USERS_PER_WINDOW`): every quote leaves records that
+the tick pass removes a week after it ended unpaid, 100 a pass, 1,200 an
+hour, so a tenth of that keeps the removal ahead whatever number of
+principals reserve, and what the canister holds of quotes nobody paid under
+about 23,000 (120 an hour, each kept a week once ended and standing at most
+a day and an hour before, moved). Past it, `quoteEngine` refuses a new
+reservation until the oldest of the hour's leaves the window (`BadRequest`
+"too many engines are being reserved right now; reserve again in N
+seconds"). An owner the canister built an engine for (`Engines.hasBuilt`:
+the owner of a record with a subnet) is neither counted nor refused: they
+paid, and each such owner is one an engine was built for, not a principal
+minted for free; what they add to the records, about a dozen reservations
+an hour each at the default limits, grows with how many paid, and
+`setReservationLimits` lowers it. A move is not counted either: it adds no record, and how
+long it keeps one alive is bounded per reservation, as above. A standing
+quote answered again and a platform admin's reservation are not counted,
+and are never refused by it. A platform admin may raise the cap, lower it
+(0 is refused: `max_open_reservations = 0` stops users reserving) or lift it
+with `null` during an incident; the bound above grows in proportion, a cap
+past 1,200 an hour outruns the removal, and with none only the
+per-principal limits stand. Counted in transient state too: an upgrade lets
+at most one more window's worth through, and the owners exempt are read off
+the engine records again. What any reservation names is bounded whoever
 reserves, since its quote keeps it until the build: at most 10
 `extra_subnet_admins` and a `replica_version` of at most 128 characters
 (`ReservationLimits.argsRefusal`). `ReservationLimits.mo` holds the rules;
@@ -2076,7 +2127,10 @@ Schema evolution uses moc's **enhanced multi-migration** (built with
   for `ProxyPayments`; reads `DropBillingHistory`'s `V3Payment*` shapes and
   freezes `V4Payment*`) →
   `20261113_153348_OperatorSetAside` (adds `operatorSetAsides`, empty: the
-  operators the roll-out set aside after a failed upgrade).
+  operators the roll-out set aside after a failed upgrade) →
+  `20261117_082429_UsersReservationCap` (adds `usersReservationCap`, minted
+  at 120: what all users reserve together in an hour, until then a
+  constant).
   Each step that a later migration consumes freezes the shape it wrote
   (`Init.V1Engine`, `Subscriptions.V2Engine` / `V1Subscription` /
   `V1Transition`, `EngineOperator.V3Engine`, `Marketplace.V1PriceEntry`,

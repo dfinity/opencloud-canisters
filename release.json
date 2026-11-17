@@ -1,8 +1,8 @@
 {
-  "release": "v0.30.9",
-  "source_commit": "d4ac64298b04c4882b9ba43d54325b1a2eef81cc",
+  "release": "v0.30.10",
+  "source_commit": "505428e7b1374f28c6199792732a425473d6768f",
   "wasm_sha256": {
-    "engine-canister": "3c2a4f174176472ca98c06226db737fdec4f6c0fb64cae93a0bea6ef702b6f39",
+    "engine-canister": "f3160cc9de2f0717f372acd7ac619542731c2059799db4543380332d1a16e9fc",
     "engine-operator": "301487f796a3c40f2fd8fb626c22ce956906b78a3c485e431debd5aaa63c5fa6",
     "payment-processor": "780a5685c96652e29816e195147c26eb04a3d96250650461afb65a87a570bd74",
     "proxy-canister": "337e4ec79328c3ef235c791edd30b1c0b370811b4ccce5a54c3325c25c84fb5d"
