@@ -3014,7 +3014,7 @@ shared ({ caller = installer }) actor class EngineCanister(
 		args : Types.ReserveEngineArgs,
 		ticket : ?Nat
 	) : async* Types.Result<Types.Quote> {
-		let quoted = switch (await* lifecycle.priceNodes(args.node_ids, owner)) {
+		let quoted = switch (await* priceQuote(args.node_ids, owner)) {
 			case (#err e) return #err(e);
 			case (#ok q) q;
 		};
@@ -3101,7 +3101,7 @@ shared ({ caller = installer }) actor class EngineCanister(
 			case (#err e) return #err(e);
 			case (#ok v) v;
 		};
-		let quoted = switch (await* lifecycle.priceNodes(args.node_ids, owner)) {
+		let quoted = switch (await* priceQuote(args.node_ids, owner)) {
 			case (#err e) return #err(e);
 			case (#ok q) q;
 		};
@@ -3164,6 +3164,32 @@ shared ({ caller = installer }) actor class EngineCanister(
 		#ok(quote);
 	};
 
+	/// A quote's nodes priced off the canister's registry copy, as
+	/// `previewFunding` prices them: the registry sits on another subnet,
+	/// and its reads were most of a checkout's wait. Off the registry itself
+	/// while the copy catches up, or when it has no priceable record of a
+	/// node (one registered since its last sync), so the refusal is the
+	/// registry's.
+	private func priceQuote(nodeIds : [Principal], owner : Principal) : async* Types.Result<[Types.QuotedNode]> {
+		if (registryMirror.caughtUp()) {
+			let fromCopy = lifecycle.priceRecords(
+				nodeIds,
+				owner,
+				func(nodeId) {
+					switch (registryMirror.registryNode(nodeId)) {
+						case (#ok node) ?node;
+						case (#err _) null;
+					};
+				}
+			);
+			switch (fromCopy) {
+				case (?priced) return priced;
+				case null ();
+			};
+		};
+		await* lifecycle.priceNodes(nodeIds, owner);
+	};
+
 	/// The replica version a reservation builds with. One the registry
 	/// would refuse fails the build only once the reservation is funded,
 	/// and the build is retried until the engine is deleted, so it is
@@ -3174,6 +3200,17 @@ shared ({ caller = installer }) actor class EngineCanister(
 	/// build still checks — but not a failed read of the NNS subnet's
 	/// version: the blank one is known to fail there.
 	private func reservedReplicaVersion(requested : Text) : async* Types.Result<Text> {
+		// The copy answers as the registry would, with no cross-subnet read:
+		// a version it holds, or for a blank one on a network without the
+		// standard version, the NNS subnet's. A copy that is behind, or lacks
+		// a named version (elected since its last sync), asks the registry.
+		if (registryMirror.caughtUp()) {
+			if (registryMirror.holdsReplicaVersion(requested)) return #ok(requested);
+			if (requested == "") switch (registryMirror.nnsReplicaVersion()) {
+				case (?version) return #ok(version);
+				case null ();
+			};
+		};
 		switch (await Registry.fetchReplicaVersion(requested)) {
 			case (#err(#NotFound)) ();
 			case _ return #ok(requested);

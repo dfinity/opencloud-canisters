@@ -4,17 +4,17 @@
 /// and the elected replica versions. It says which nodes are free
 /// (`listAvailableNodes`), serves the registry to the backend
 /// (`getRegistrySubnets`, `getRegistryNodes`), the datacenters to the
-/// console (`listDataCenters`), and an engine's subnet and nodes to anyone
-/// (`getEngineViews`, `getEngineNodes`). Each key keeps its latest value
+/// console (`listDataCenters`), an engine's subnet and nodes to anyone
+/// (`getEngineViews`, `getEngineNodes`), and a quote's node records and
+/// replica version (`quoteEngine`). Each key keeps its latest value
 /// only. It is kept current by replaying the registry's
 /// change log (`Registry.fetchChangesSince`) from the version the copy is
 /// at, so the first sync reads the whole history and every later one only
 /// what changed since.
 ///
 /// Values are kept as the registry's protobuf bytes and decoded when read,
-/// so a field nobody reads yet is already there the day someone does. The
-/// replica versions are kept for the same reason, though nothing reads them
-/// yet: a record family added later costs another full replay.
+/// so a field nobody reads yet is already there the day someone does: a
+/// record family added later costs another full replay.
 
 import Array "mo:core/Array";
 import List "mo:core/List";
@@ -299,6 +299,23 @@ module {
 				node_type = nodeType;
 				dc = if (operator.dc_id == "") null else ?operator.dc_id;
 			});
+		};
+
+		/// Whether the copy holds the record a new engine on `versionId`
+		/// needs, the standard engine version's for `""`
+		/// (`Registry.fetchReplicaVersion`).
+		public func holdsReplicaVersion(versionId : Text) : Bool = Map.containsKey(store.values, Text.compare, Registry.replicaVersionKey(versionId));
+
+		/// The replica version the NNS subnet runs, as the copy has it
+		/// (`Registry.fetchNnsReplicaVersion`): the subnet `nns_subnet_id`
+		/// names, then that subnet record's `replica_version_id`. `null` when
+		/// either is missing or can't be read, or the record names none.
+		public func nnsReplicaVersion() : ?Text {
+			let ?idValue = Map.get(store.values, Text.compare, Registry.ROOT_SUBNET_ID_KEY) else return null;
+			let #ok(nnsSubnet) = Registry.decodeSubnetId(idValue.value) else return null;
+			let ?recordValue = Map.get(store.values, Text.compare, Registry.SUBNET_RECORD_KEY_PREFIX # Principal.toText(nnsSubnet)) else return null;
+			let #ok(version) = Registry.decodeSubnetReplicaVersion(recordValue.value) else return null;
+			if (version == "") null else ?version;
 		};
 
 		/// The subnet `subnetId` as an engine's view answers it

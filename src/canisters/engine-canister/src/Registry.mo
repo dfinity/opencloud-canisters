@@ -377,8 +377,7 @@ module {
 	/// be elected, i.e. have its `replica_version_<id>` record. Only presence
 	/// counts, so nothing is decoded.
 	public func fetchReplicaVersion(versionId : Text) : async Result<()> {
-		let key = if (versionId == "") STANDARD_ENGINE_REPLICA_VERSION_KEY else REPLICA_VERSION_KEY_PREFIX # versionId;
-		switch (await fetchValue(Text.encodeUtf8(key))) {
+		switch (await fetchValue(Text.encodeUtf8(replicaVersionKey(versionId)))) {
 			case (#err e) #err(e);
 			case (#ok _) #ok(());
 		};
@@ -525,6 +524,10 @@ module {
 	public func nodeOperatorRecordKey(operatorId : Principal) : Blob = Text.encodeUtf8(NODE_OPERATOR_RECORD_KEY_PREFIX # Principal.toText(operatorId));
 
 	public func subnetRecordKey(subnetId : Principal) : Blob = Text.encodeUtf8(SUBNET_RECORD_KEY_PREFIX # Principal.toText(subnetId));
+
+	/// The record a new engine on `versionId` needs ([fetchReplicaVersion]),
+	/// as text: the registry copy keys its values by it.
+	public func replicaVersionKey(versionId : Text) : Text = if (versionId == "") STANDARD_ENGINE_REPLICA_VERSION_KEY else REPLICA_VERSION_KEY_PREFIX # versionId;
 
 	public func encodeGetValueRequest(key : Blob) : Blob = Array.toBlob(Protobuf.bytesField(REQUEST_KEY_FIELD, key));
 

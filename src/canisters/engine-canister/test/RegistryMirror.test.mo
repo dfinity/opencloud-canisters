@@ -741,4 +741,30 @@ switch (mirror.subnets()) {
 // A node's datacenter needs no subnet.
 assert mirror.dataCenters().size() == 2;
 
+// --- the replica version a quote builds with ---
+
+// What `quoteEngine` reads off the copy rather than the registry: the
+// standard engine version's record for "", an elected version's for any
+// other id, and none once the registry deletes it; without the standard
+// version, the NNS subnet's (`nns_subnet_id`'s record names "v1").
+assert not mirror.holdsReplicaVersion("");
+assert not mirror.holdsReplicaVersion("v1");
+assert mirror.nnsReplicaVersion() == ?"v1";
+assert mirror.apply(
+	41,
+	{
+		latest = 42;
+		reached = ?42;
+		changes = [
+			("standard_engine_replica_version", #set({ value = message([text(1, "v1")]); version = 42 })),
+			("replica_version_v1", #set({ value = message([]); version = 42 }))
+		];
+	}
+) == #ok(false);
+assert mirror.holdsReplicaVersion("");
+assert mirror.holdsReplicaVersion("v1");
+assert not mirror.holdsReplicaVersion("v2");
+assert mirror.apply(42, { latest = 43; reached = ?43; changes = [("replica_version_v1", #deleted(43))] }) == #ok(false);
+assert not mirror.holdsReplicaVersion("v1");
+
 Debug.print("REGISTRY MIRROR RULES OK");

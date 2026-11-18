@@ -1201,6 +1201,27 @@ module {
 			#ok(List.toArray(out));
 		};
 
+		/// [priceNodes] off `registryNode`'s record of each node (the
+		/// canister's registry copy) rather than off the registry: no
+		/// cross-subnet read. `null` once it has no priceable record of a
+		/// node, for the caller to read the registry, whose refusal is the
+		/// one [priceNodes] gives.
+		public func priceRecords(
+			nodeIds : [Principal],
+			customer : Principal,
+			registryNode : Principal -> ?Types.RegistryNode
+		) : ?Types.Result<[Types.QuotedNode]> {
+			let out = List.empty<Types.QuotedNode>();
+			for (nodeId in nodeIds.vals()) {
+				let ?node = registryNode(nodeId) else return null;
+				switch (priceRegistryNode(node, customer)) {
+					case (#err e) return ?#err(e);
+					case (#ok quoted) List.add(out, quoted);
+				};
+			};
+			?#ok(List.toArray(out));
+		};
+
 		/// [priceNodes] for `nodeIds[from..to)`: every node record read at
 		/// once, then every operator not yet in `operators` read at once, then
 		/// the nodes priced in order into `out`. A node's failure is only

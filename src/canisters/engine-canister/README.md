@@ -1213,9 +1213,10 @@ must be one that reads `allowed_subnet` (#4335) before `upgradeProxies` runs.
 
 `Registry.mo` + `Protobuf.mo` read node facts from the **NNS registry**, so
 they come from the registry rather than from whatever a caller passes in.
-A quote reads the registry live, and `Engine.node_ids` remains only a
-creation-time snapshot. The one thing persisted is the
-[registry copy](#registry-copy) behind `listAvailableNodes`.
+`Engine.node_ids` remains only a creation-time snapshot. The one thing
+persisted is the [registry copy](#registry-copy) behind `listAvailableNodes`;
+a quote reads its records from there and reads the registry live only while
+the copy catches up or lacks one.
 
 Two records are readable, each one `get_value` call:
 `fetchNodeRecord(nodeId)` and `fetchNodeOperatorRecord(operatorId)`. The
@@ -1225,7 +1226,8 @@ change log is readable too, a reply at a time:
 **Node → provider** is two reads, node → operator: the **provider
 principal lives on the node-operator record**, beside the operator's
 `dc_id`, so the datacenter is a sibling of the provider, not a step on the
-way to it. A quote prices its nodes this way (`Lifecycle.priceNodes`).
+way to it. A quote prices its nodes this way (`Lifecycle.priceNodes`) when the
+copy cannot.
 Nothing does the reverse direction: the registry has a candid
 `get_node_operators_and_dcs_of_node_provider`, but that goes provider →
 operators, so it can't answer node → provider.
@@ -1300,10 +1302,21 @@ registry's protobuf bytes (`registryCopy`, migration
 `20261027_000000_RegistryCopy`; the routing table, the NNS subnet and the
 replica versions since `20261027_000300_RegistryCopyFamilies`, which emptied
 the copy to replay it). Values are decoded when read, so a field nobody reads
-yet is already there the day someone does. The replica versions are kept for
-the same reason, though nothing reads them yet: a record family added later
+yet is already there the day someone does: a record family added later
 means replaying the whole history again, and the shop answers nothing while
 it does.
+
+- **Quotes.** `quoteEngine` prices its nodes off the copy
+  (`Lifecycle.priceRecords` over `registryNode`, as `previewFunding` does) and
+  takes a replica version the copy holds (`holdsReplicaVersion`), or for a
+  blank one on a network without the standard version the NNS subnet's
+  (`nnsReplicaVersion`), without asking the registry. The registry sits on
+  another subnet, and its reads in a row (version, nodes, operators) were
+  most of a checkout's wait.
+  While the copy catches up, or when it has no priceable record of a node or
+  no record of the version, the quote reads the registry live as before, so
+  a refusal is still the registry's. A record the registry changed since the
+  last 1-minute sync prices as the copy has it.
 
 - **Sync.** A 1-minute timer (or `runRegistrySync`, platform admin) asks
   `get_changes_since` from the copy's version and applies each reply until
