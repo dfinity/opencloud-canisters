@@ -62,6 +62,9 @@ The operator has grown past the original skeleton. Today it hosts:
     in through. See "Canister registry and domain files" below.
 15. **OQL** (`Oql.mo`) — `schema` and `execute`, the queries an agent on
     ICP MCP reads the engine's data through. See "OQL" below.
+16. **Principal names** (`Names.mo`) — one name for each principal, member
+    or not, so the console can show a name instead of a raw principal. See
+    "Principal names" below.
 
 Everything else is future work: add methods to `main.mo` and mirror
 them in `engine-operator.did` as needs appear.
@@ -281,6 +284,46 @@ executes replicated.
 > replicas _are_ the engine's nodes — the intended readers — so that is not a
 > leak here, but the access checks guard callers **outside** the subnet and
 > nothing more. These are the first secrets stored in a canister in this repo.
+
+## Principal names
+
+`listPrincipalNames` and `setPrincipalName` keep one name for each
+principal: a team member, a canister controller such as a CI key, both, or
+neither. The console shows the name with the principal next to it. Any
+member reads the names; a non-member gets `Unauthorized`.
+
+A name can pass for another principal, so nobody names a peer or a higher
+role (`Acl.canName`):
+
+| Caller            | Names it may write         |
+| ----------------- | -------------------------- |
+| `EngineOwner`     | each principal, itself too |
+| `PlatformAdmin`   | none                       |
+| `EngineAdmin`     | developers and non-members |
+| `EngineDeveloper` | none                       |
+
+The platform admin is one principal on every engine, and the console writes
+names as the signed-in user, so it names nobody.
+
+Nobody names the anonymous principal, this operator, the management
+canister or the engine canister: the console gives them their own badge.
+
+The text rules (`Names.mo`) keep one name from passing for another:
+
+- Printable ASCII only (0x20 to 0x7E), so no look-alike letter and no
+  zero-width or bidi character. The ends are trimmed and each run of inner
+  spaces is cut to one.
+- At most 50 characters, at most 500 names on the engine.
+- No two principals whose names match once case, spaces and punctuation are
+  dropped ("Alice B." and "alice b"). The reject names the holder.
+- The names of the console's badges (`Engine operator`, `You`, the roles,
+  ...) are reserved.
+
+A write is a direct call, not a governed action: a name grants no access.
+Each entry keeps who wrote it last and when, so the console can show that
+before a vote. A name stays when its principal leaves the team, so the
+history can still show it. The map is a stable field from the
+`AddPrincipalNames` migration.
 
 ## Member reports
 
@@ -935,7 +978,8 @@ enhanced-migration chain in `src/migrations/` (built with
   `canisterCreators`, see "Who created a canister") →
   `20261118_120000_AddDomainFileRecords` (adds `domainFileRecords`,
   `loginClaims` and `signInCanisters`, see "Canister registry and domain
-  files").
+  files") → `20261119_074920_AddPrincipalNames` (adds `principalNames`, see
+  "Principal names"; its type is spelled out in the migration).
 - The migration chain only mints/evolves stable fields. Governance's
   heap⇄stored conversion additionally uses a `system func preupgrade`
   (serialize heap → stored) plus an actor-body rebuild (stored → heap);

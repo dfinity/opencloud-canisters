@@ -250,6 +250,26 @@ module {
 	/// `listMembers` result — the `principal -> role` map.
 	public type ListMembersResult = { members : ?[Member] };
 
+	// --- principal names ---
+
+	/// `setPrincipalName` argument. A `null` `principal_id` is a bad request;
+	/// a `null` or blank `name` clears the name.
+	public type SetPrincipalNameArgs = {
+		principal_id : ?Principal;
+		name : ?Text;
+	};
+
+	/// A principal's name and its last write (`updated_at` in nanoseconds).
+	public type PrincipalName = {
+		principal_id : ?Principal;
+		name : ?Text;
+		updated_by : ?Principal;
+		updated_at : ?Nat64;
+	};
+
+	/// `listPrincipalNames` result.
+	public type ListPrincipalNamesResult = { names : ?[PrincipalName] };
+
 	/// `getEngineOwner` result.
 	public type GetEngineOwnerResult = { engine_owner : ?Principal };
 	/// `getPlatformAdmin` result.

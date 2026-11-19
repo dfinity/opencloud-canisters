@@ -12,6 +12,7 @@ import Iter "mo:core/Iter";
 import InternetComputer "mo:core/InternetComputer";
 import List "mo:core/List";
 import Map "mo:core/Map";
+import Nat64 "mo:core/Nat64";
 import Option "mo:core/Option";
 import Principal "mo:core/Principal";
 import Queue "mo:core/Queue";
@@ -43,6 +44,7 @@ import Iig "./Iig";
 import Inference "./Inference";
 import Management "./Management";
 import MemberReports "./MemberReports";
+import Names "./Names";
 import Nodes "./Nodes";
 import Oql "./Oql";
 import Protected "./Protected";
@@ -123,6 +125,10 @@ shared actor class EngineOperator(
 	// operator writes this, so the console can tell whose canister claims to
 	// belong to an app (see `canisterStatus`).
 	let canisterCreators : Map.Map<Principal, Principal>;
+
+	// A name for each principal, member or not, from the `AddPrincipalNames`
+	// migration (see `Names.mo`). Kept when the principal leaves the team.
+	let principalNames : Names.Names;
 
 	// All-in-one node config — what a node needs to run its `ic-gateway` and
 	// terminate TLS for the engine. Added by the `AddNodeConfig` migration.
@@ -467,6 +473,52 @@ shared actor class EngineOperator(
 
 	public query func getPlatformAdmin() : async Types.GetPlatformAdminResult {
 		{ platform_admin = acl.principalWithRole(members, #PlatformAdmin) };
+	};
+
+	// --- principal names ---
+	//
+	// A name for each principal, so the console can show one instead of the
+	// raw principal. A direct write, not a governed action: a name grants no
+	// access. Who may write is `Acl.canName`; the text rules are in `Names.mo`.
+
+	/// Every principal name on the engine, with who wrote it last and when.
+	/// Restricted to engine members; a non-member gets `#err(#Unauthorized)`.
+	public shared query ({ caller }) func listPrincipalNames() : async Types.Result<Types.ListPrincipalNamesResult> {
+		if (not acl.isMember(members, caller)) return #err(#Unauthorized);
+		let names = Array.map<(Principal, Names.Entry), Types.PrincipalName>(
+			Names.entries(principalNames),
+			func((p, e)) = {
+				principal_id = ?p;
+				name = ?e.name;
+				updated_by = ?e.updated_by;
+				updated_at = ?e.updated_at;
+			}
+		);
+		#ok({ names = ?names });
+	};
+
+	/// Set `principal_id`'s name, or clear it with a `null` or blank `name`.
+	/// `#Unauthorized` unless `Acl.canName` lets the caller name the target.
+	/// `#BadRequest` for a `null` `principal_id`, a principal that has its own
+	/// badge in the console (the anonymous principal, this operator, the
+	/// management canister, the engine canister), or a name `Names.set`
+	/// refuses; a name another principal holds names that principal.
+	public shared ({ caller }) func setPrincipalName(args : Types.SetPrincipalNameArgs) : async Types.Result<()> {
+		let ?target = args.principal_id else return #err(#BadRequest("principal_id is required"));
+		if (not acl.canName(acl.roleOf(members, caller), acl.roleOf(members, target))) {
+			return #err(#Unauthorized);
+		};
+		if (not nameable(target)) return #err(#BadRequest("this principal cannot have a name"));
+		switch (Names.set(principalNames, target, args.name, caller, Nat64.fromIntWrap(Time.now()))) {
+			case (#ok) #ok(());
+			case (#badRequest(reason)) #err(#BadRequest(reason));
+		};
+	};
+
+	/// Whether `p` may have a name: not a principal the console gives its own
+	/// badge, which a name could copy.
+	func nameable(p : Principal) : Bool {
+		not Principal.isAnonymous(p) and p != selfId and p != Principal.fromActor(Management.management) and ?p != engineCanister;
 	};
 
 	// --- permission reads ---

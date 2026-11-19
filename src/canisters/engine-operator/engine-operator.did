@@ -107,6 +107,25 @@ type ListMembersResult = record { members : opt vec Member };
 // listMembers is restricted to engine members; a non-member gets err = Unauthorized.
 type ListMembersResponse = variant { ok : ListMembersResult; err : Error };
 
+// setPrincipalName argument. A null or blank name clears the name.
+type SetPrincipalNameArgs = record {
+	principal_id : opt principal;
+	name : opt text;
+};
+
+// A principal's name, with who wrote it last and when (nanoseconds).
+type PrincipalName = record {
+	principal_id : opt principal;
+	name : opt text;
+	updated_by : opt principal;
+	updated_at : opt nat64;
+};
+
+type ListPrincipalNamesResult = record { names : opt vec PrincipalName };
+
+// listPrincipalNames is restricted to engine members; a non-member gets err = Unauthorized.
+type ListPrincipalNamesResponse = variant { ok : ListPrincipalNamesResult; err : Error };
+
 type GetEngineOwnerResult = record { engine_owner : opt principal };
 type GetPlatformAdminResult = record { platform_admin : opt principal };
 
@@ -965,6 +984,13 @@ service : (opt InitArgs) -> {
 	// Engine-canister only: its enrollEngineDeveloper relays an owner's grant of
 	// EngineDeveloper here. Idempotent.
 	enrollDeveloperFromRegistry : (EnrollMemberArgs) -> (UnitResult);
+
+	// Principal names: one name per principal, member or not. Any member
+	// reads them. The owner names anyone; an admin developers and
+	// non-members only; nobody else names. Printable ASCII, at most 50
+	// characters, unique on the engine.
+	listPrincipalNames : () -> (ListPrincipalNamesResponse) query;
+	setPrincipalName : (SetPrincipalNameArgs) -> (UnitResult);
 
 	// Permission reads (role -> many permissions)
 	getPermissions : (GetPermissionsArgs) -> (GetPermissionsResult) query;

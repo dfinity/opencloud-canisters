@@ -159,6 +159,21 @@ module {
 			};
 		};
 
+		/// Whether a caller with `callerRole` may write the name of a target
+		/// with `targetRole` (`null`: not a member). A name can pass for
+		/// another principal, so nobody names a peer or a higher role: the
+		/// owner names anyone, itself too, as nobody outranks it; an admin
+		/// names developers and non-members only. The platform admin names
+		/// nobody: it is one principal on every engine, and the console writes
+		/// names as the signed-in user.
+		public func canName(callerRole : ?Types.Role, targetRole : ?Types.Role) : Bool {
+			switch (callerRole, targetRole) {
+				case (?#EngineOwner, _) true;
+				case (?#EngineAdmin, null or ?#EngineDeveloper) true;
+				case _ false;
+			};
+		};
+
 		/// Grant `role` to `target`, authorized by `caller`. Enforces the
 		/// hierarchy, singleton guard, per-role cap, and one role per
 		/// principal.
