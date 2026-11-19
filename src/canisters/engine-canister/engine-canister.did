@@ -502,6 +502,9 @@ type AvailableNode = record {
 	ip_address : text;
 	// The node's record carries a chip_id.
 	sev_enabled : bool;
+	// The node's public IPv4 address, off its registry public_ipv4_config; null
+	// when it has none.
+	ipv4_address : opt text;
 };
 
 type AvailableNodes = record {
@@ -519,6 +522,7 @@ type EngineMember = record {
 	dc : opt DatacenterId;
 	ip_address : text;
 	sev_enabled : bool;
+	ipv4_address : opt text;
 	// When it joined, for a join in the last day that did not open its billing
 	// cycle; null otherwise.
 	joined_at : opt Timestamp;
@@ -534,6 +538,7 @@ type ReplacedNode = record {
 	dc : opt DatacenterId;
 	ip_address : text;
 	sev_enabled : bool;
+	ipv4_address : opt text;
 	// When it left: the instant replaced_by joined.
 	left_at : Timestamp;
 	replaced_by : principal;

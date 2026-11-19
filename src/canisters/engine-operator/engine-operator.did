@@ -155,7 +155,8 @@ type DomainFilesStatus = variant {
 };
 
 // Times in ns since epoch. current: the files last written hold the record's
-// domains; false until the first write after an upgrade.
+// domains, and so does the list of the canister the app signs in through when
+// that one takes it; false until the first write after an upgrade.
 type DomainFiles = record {
 	status : opt DomainFilesStatus;
 	written_at : opt int;
@@ -163,10 +164,40 @@ type DomainFiles = record {
 	current : opt bool;
 };
 
+// Whether an app's domains go into the list of the canister its
+// /.well-known/ii-derivation-origin names: the one whose
+// ii-alternative-origins Internet Identity reads when the app signs in. The
+// engine adds them only when that canister's own list names the app's
+// canister address.
+type LoginState = variant {
+	pending;
+	confirmed;
+	notListed;
+	governed;
+	refused : text;
+	unreadable : text;
+};
+
+type LoginCanister = record {
+	canister_id : opt principal;
+	state : opt LoginState;
+};
+
 type CanisterRecord = record {
 	canister_id : opt principal;
 	domains : opt vec CanisterDomain;
 	domain_files : opt DomainFiles;
+	// null while the app signs in as itself.
+	login : opt LoginCanister;
+	// An owner marked it as the canister the apps its own list names sign in
+	// through (setSignInCanister).
+	sign_in_canister : opt bool;
+};
+
+// enabled: true marks the canister, false unmarks it.
+type SetSignInCanisterArgs = record {
+	canister_id : opt principal;
+	enabled : opt bool;
 };
 
 type GetCanisterRegistryResult = record { canisters : opt vec CanisterRecord };
@@ -977,6 +1008,10 @@ service : (opt InitArgs) -> {
 	removeCanisterDomain : (CanisterDomainArgs) -> (UnitResult);
 	setPlatformDomains : (SetPlatformDomainsArgs) -> (UnitResult);
 	refreshCanister : (RefreshCanisterArgs) -> (UnitResult);
+	// Mark (or unmark) the canister the apps its own ii-alternative-origins
+	// names sign in through: an app serving no ii-derivation-origin has its
+	// domains added to that list too. Owner, admins, platform admin.
+	setSignInCanister : (SetSignInCanisterArgs) -> (UnitResult);
 
 	// All-in-one node config: what a node needs to run its ic-gateway and
 	// terminate TLS. None of this touches the certified

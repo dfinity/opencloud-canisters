@@ -57,6 +57,8 @@ let registry = Oql.registry({
 				{ domain = ?"shop.eng.opencloud.org"; source = ?#platform }
 			];
 			domain_files = ?{ status = ?#synced; written_at = ?5; checked_at = ?6; current = ?true };
+			login = ?{ canister_id = ?vault; state = ?#confirmed };
+			sign_in_canister = ?false;
 		},
 		{
 			canister_id = ?broken;
@@ -67,6 +69,8 @@ let registry = Oql.registry({
 				checked_at = ?7;
 				current = ?false;
 			};
+			login = null;
+			sign_in_canister = ?true;
 		}
 	];
 	protectedCanisters = func() = [broken, vault];
@@ -150,6 +154,11 @@ let failed = rows("{\"start\":\"canister\",\"where\":{\"eq\":{\"field\":\"domain
 assert failed.size() == 1;
 assert cell(failed[0], "canister_id") == text(broken);
 assert cell(failed[0], "domain_files_error") == #text("no certified assets");
+// The canister an app signs in through, and whether its list takes the app.
+let linked = rows("{\"start\":\"canister\",\"where\":{\"eq\":{\"field\":\"login_state\",\"value\":\"confirmed\"}}}", member);
+assert linked.size() == 1;
+assert cell(linked[0], "canister_id") == text(shop);
+assert cell(linked[0], "login_canister") == text(vault);
 let synced = rows("{\"start\":\"canister\",\"where\":{\"eq\":{\"field\":\"domain_files\",\"value\":\"synced\"}}}", member);
 assert cell(synced[0], "protected") == #bool(false);
 assert cell(synced[0], "domain_files_written_at") == #int(5);

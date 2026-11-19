@@ -8,6 +8,7 @@ import Array "mo:core/Array";
 import Debug "mo:core/Debug";
 import Error "mo:core/Error";
 import Int "mo:core/Int";
+import Iter "mo:core/Iter";
 import InternetComputer "mo:core/InternetComputer";
 import List "mo:core/List";
 import Map "mo:core/Map";
@@ -97,6 +98,17 @@ shared actor class EngineOperator(
 	// Per canister, its domains; from the `AddCanisterRegistry` migration.
 	let canisterRegistry : CanisterRegistry.Registry;
 
+	// From the `AddDomainFileRecords` migration (see `DomainFiles.mo`): per canister, what the operator last read and wrote at each
+	// of its files, so it keeps the app's own entries; and per app, the canister its `ii-derivation-origin` names.
+	let domainFileRecords : DomainFiles.Records;
+	let loginClaims : Map.Map<Principal, DomainFiles.Claim>;
+	// Canisters an owner marked as the one the apps their own list names sign in through: their list is read for those apps even
+	// when they serve no domain.
+	let signInCanisters : Set.Set<Principal>;
+	// Per app, the canisters it no longer signs in through whose lists the operator has not rewritten since: a domain release
+	// waits on them through the app's `current`, even after a request that gave up.
+	let loginReleases : Map.Map<Principal, [Principal]>;
+
 	// Protected canisters — the set of canister ids whose sole controller
 	// is this operator (see `Protected.mo`). Minted empty by the
 	// `AddProtectedCanisters` migration; a plain `Set<Principal>` carried
@@ -169,6 +181,22 @@ shared actor class EngineOperator(
 	transient let engineCallers : EngineCallers.Cache = EngineCallers.emptyCache();
 	// Domain-file writes: per canister how it went, the queue, the one pass draining it and the canister it writes (see `DomainFiles.mo`).
 	transient let domainFileSyncs = Map.empty<Principal, DomainFiles.Sync>();
+	// Canisters deleted while another canister's list still names one of their domains, with those domains: kept in the
+	// registry, so a release waits on them, until no list holds the names (see `forgetCanister`).
+	let goneButPinned : Map.Map<Principal, [Text]>;
+	// Whether each canister's list was read for the apps it names at its last pass: a change relinks them as a changed list does.
+	transient let listEligible = Map.empty<Principal, Bool>();
+	// Why an app's `ii-derivation-origin` names no canister, while it claims none: the next pass reads it again.
+	transient let derivationProblems = Map.empty<Principal, Text>();
+	// Each canister's domains as this upgrade found them, which the files an earlier operator wrote follow: a domain removed
+	// before the canister's first pass must not turn those files into the app's own.
+	transient let domainsAtUpgrade : Map.Map<Principal, [Text]> = Map.fromIter<Principal, [Text]>(
+		Iter.map<Principal, (Principal, [Text])>(
+			CanisterRegistry.ids(canisterRegistry).values(),
+			func(id) = (id, CanisterRegistry.domainNamesOf(canisterRegistry, id))
+		),
+		Principal.compare
+	);
 	transient let domainFileQueue = Queue.empty<Principal>();
 	transient let domainFileQueued = Set.empty<Principal>();
 	transient var domainFileDraining : Bool = false;
@@ -708,7 +736,11 @@ shared actor class EngineOperator(
 			func((d, source)) = { domain = ?d; source = ?source }
 		);
 		let s = Option.get(Map.get(domainFileSyncs, Principal.compare, id), DomainFiles.initSync());
-		let wanted = DomainFiles.contentHash(DomainFiles.uploads(CanisterRegistry.domainNamesOf(canisterRegistry, id), id, domainsApi.list(baseDomains)));
+		let throughLogin = switch (Map.get(loginClaims, Principal.compare, id)) {
+			case (?{ canister; state = #confirmed }) filesWritten(canister);
+			case _ true;
+		};
+		let released = Array.all<Principal>(Option.get(Map.get(loginReleases, Principal.compare, id), []), filesWritten);
 		{
 			canister_id = ?id;
 			domains = ?domainsView;
@@ -717,10 +749,22 @@ shared actor class EngineOperator(
 				status = ?(if (domainFileWriting == ?id) #pending else s.status);
 				written_at = s.writtenAt;
 				checked_at = s.checkedAt;
-				// A write in flight may carry names the registry has dropped since it started.
-				current = ?(s.writtenHash == ?wanted and domainFileWriting != ?id);
+				current = ?(filesWritten(id) and throughLogin and released);
 			};
+			login = switch (Map.get(loginClaims, Principal.compare, id), Map.get(derivationProblems, Principal.compare, id)) {
+				case (?c, _) ?{ canister_id = ?c.canister; state = ?c.state };
+				case (null, ?why) ?{ canister_id = null; state = ?#unreadable(why) };
+				case (null, null) null;
+			};
+			sign_in_canister = ?Set.contains(signInCanisters, Principal.compare, id);
 		};
+	};
+
+	/// Whether the files last written to `id` hold what the operator wants there now. A write in flight may carry names the
+	/// registry has dropped since it started.
+	func filesWritten(id : Principal) : Bool {
+		let s = Option.get(Map.get(domainFileSyncs, Principal.compare, id), DomainFiles.initSync());
+		s.writtenHash == ?DomainFiles.plannedHash(domainFileRecords, id, domainFileWants(id)(confirmedOf(id))) and domainFileWriting != ?id;
 	};
 
 	/// As the backend's `ManageCustomDomains`: owner, admins, platform admin.
@@ -769,7 +813,7 @@ shared actor class EngineOperator(
 		};
 		switch (CanisterRegistry.addOwnerDomain(canisterRegistry, canisterId, domain)) {
 			case (#ok(changed)) {
-				if (changed) queueDomainFiles<system>([canisterId]);
+				if (changed) queueDomainFiles<system>(withLogins([canisterId]));
 				#ok(());
 			};
 			case (#err(message)) #err(#BadRequest(message));
@@ -783,9 +827,12 @@ shared actor class EngineOperator(
 		let ?raw = args.domain else return #err(#BadRequest("domain is required"));
 		// The files of a protected canister stay as they are, so its registry must too.
 		if (protectedApi.contains(protectedCanisters, canisterId)) return protectedRefusal();
+		if (heldByProtectedLogin(canisterId, Text.toLower(raw))) {
+			return #err(#BadRequest(raw # " is in the list of a protected canister the app signs in through, which changes only through proposals"));
+		};
 		switch (CanisterRegistry.removeOwnerDomain(canisterRegistry, canisterId, Text.toLower(raw))) {
 			case (#ok(changed)) {
-				if (changed) queueDomainFiles<system>([canisterId]);
+				if (changed) queueDomainFiles<system>(withLogins([canisterId]));
 				#ok(());
 			};
 			case (#err(message)) #err(#BadRequest(message));
@@ -811,11 +858,56 @@ shared actor class EngineOperator(
 		let outcome = CanisterRegistry.setPlatformDomains(
 			canisterRegistry,
 			List.toArray(normalized),
-			func(id) = protectedApi.contains(protectedCanisters, id)
+			func(id) = protectedApi.contains(protectedCanisters, id) or Array.any<Text>(
+				CanisterRegistry.domainNamesOf(canisterRegistry, id),
+				func(d) = heldByProtectedLogin(id, d)
+			)
 		);
-		// A refused set may still have taken names away, and the files must follow.
-		queueDomainFiles<system>(outcome.changed);
+		// A refused set may still have taken names away, and the files must follow: the canisters that lost a name, and the lists
+		// they sign in through, first.
+		queueDomainFiles<system>(withLogins(outcome.changed));
 		if (outcome.refused.size() > 0) return #err(#BadRequest(Text.join(outcome.refused.values(), "; ")));
+		#ok(());
+	};
+
+	/// Mark `canister_id` as the canister the apps its own `ii-alternative-origins` names sign in through, or unmark it. An app that
+	/// serves no `ii-derivation-origin` then has its domains added to that list too; its own file, when it serves one, decides
+	/// instead. The list itself is the suite's consent: the operator adds only the domains of an app it already names. A canister
+	/// with domains is read the same way unmarked. Owner, admins, platform admin.
+	public shared ({ caller }) func setSignInCanister(args : Types.SetSignInCanisterArgs) : async Types.Result<()> {
+		if (not canManageCanisterDomains(caller)) return #err(#Unauthorized);
+		let ?canisterId = args.canister_id else return #err(#BadRequest("canister_id is required"));
+		let ?enabled = args.enabled else return #err(#BadRequest("enabled is required"));
+		if (canisterId == selfId) return #err(#BadRequest("the operator is not an app canister"));
+		if (not enabled) {
+			if (Set.contains(signInCanisters, Principal.compare, canisterId)) {
+				Set.remove(signInCanisters, Principal.compare, canisterId);
+				// Its standing changed: its next pass must not take the unchanged-files shortcut.
+				readAgain(canisterId);
+				// The apps linked through its list look again; one that names it in its own file stays.
+				for (m in claimantsOf(canisterId).values()) readAgain(m);
+				queueDomainFiles<system>(Array.concat(claimantsOf(canisterId), [canisterId]));
+			};
+			return #ok(());
+		};
+		if (protectedApi.contains(protectedCanisters, canisterId)) return protectedRefusal();
+		if (not CanisterRegistry.contains(canisterRegistry, canisterId)) {
+			switch (await EngineCallers.verify(engineCallers, canisterId, Prim.canisterSubnet())) {
+				case (#sameEngine) ();
+				case (#other) return #err(#BadRequest(Principal.toText(canisterId) # " is not a canister on this engine"));
+				case (#unknown(message)) return #err(#Internal("could not check the canister: " # message));
+			};
+			// Again: the role or the protection may have changed during the await.
+			if (not canManageCanisterDomains(caller)) return #err(#Unauthorized);
+			if (protectedApi.contains(protectedCanisters, canisterId)) return protectedRefusal();
+			switch (CanisterRegistry.ensure(canisterRegistry, canisterId)) {
+				case (#ok(_)) ();
+				case (#err(message)) return #err(#BadRequest(message));
+			};
+		};
+		Set.add(signInCanisters, Principal.compare, canisterId);
+		readAgain(canisterId);
+		queueDomainFiles<system>([canisterId]);
 		#ok(());
 	};
 
@@ -877,7 +969,7 @@ shared actor class EngineOperator(
 			#nanoseconds(0),
 			func() : async () {
 				// `finally` runs on a trap after an await too, so a pass that traps never blocks the next.
-				try { await* drainDomainFiles() } finally {
+				try { await* drainDomainFiles<system>() } finally {
 					domainFileDraining := false;
 					endDomainFilePass();
 				};
@@ -885,27 +977,401 @@ shared actor class EngineOperator(
 		);
 	};
 
+	// --- the canister an app signs in through ---------------------------------
+
+	/// The domains a canister address is spelled with: the gateway's, and an all-in-one engine's base domains.
+	func addressHosts() : [Text] = Array.concat(DomainFiles.GATEWAY_DOMAINS, domainsApi.list(baseDomains));
+
+	/// Where to read a canister's files through a gateway, in order: icp.net, then an all-in-one engine's base domains. Prod's
+	/// all-in-one engine serves its canisters at icp.net while `<canister-id>.<base domain>` answers 400.
+	func fetchHosts() : [Text] = Array.concat(["icp.net"], domainsApi.list(baseDomains));
+
+	/// The apps whose `ii-derivation-origin` names `id`.
+	func claimantsOf(id : Principal) : [Principal] {
+		Iter.toArray(Iter.map<(Principal, DomainFiles.Claim), Principal>(Iter.filter<(Principal, DomainFiles.Claim)>(Map.entries(loginClaims), func((_, c)) = c.canister == id), func((m, _)) = m));
+	};
+
+	/// The ones `id`'s own list took at its last pass.
+	func confirmedOf(id : Principal) : [Principal] {
+		Array.filter<Principal>(claimantsOf(id), func(m) = switch (Map.get(loginClaims, Principal.compare, m)) { case (?{ state = #confirmed }) true; case _ false });
+	};
+
+	/// The canisters whose files a change to `ids`' domains touches, in order: each, then the canister it signs in through.
+	func withLogins(ids : [Principal]) : [Principal] {
+		let out = List.empty<Principal>();
+		func add(id : Principal) {
+			if (not List.contains<Principal>(out, Principal.equal, id)) List.add(out, id);
+		};
+		for (id in ids.values()) {
+			add(id);
+			switch (Map.get(loginClaims, Principal.compare, id)) {
+				case (?c) add(c.canister);
+				case null ();
+			};
+		};
+		List.toArray(out);
+	};
+
+	/// Whether `id`'s own list is read for the apps it names: it serves domains, or an owner marked it.
+	func readsAppsFromList(id : Principal) : Bool {
+		Set.contains(signInCanisters, Principal.compare, id) or CanisterRegistry.domainNamesOf(canisterRegistry, id).size() > 0;
+	};
+
+	/// `l`'s own list as last read; `null` before the first read.
+	func listOf(l : Principal) : ?[Text] {
+		Option.map<DomainFiles.FileRecord, [Text]>(DomainFiles.recordOf(domainFileRecords, l, DomainFiles.ALTERNATIVE_ORIGINS_KEY), func(r) = r.shipped);
+	};
+
+	/// Whether `l`'s own list, as last read, names `m`'s canister address.
+	func listNames(l : Principal, m : Principal) : Bool {
+		switch (DomainFiles.recordOf(domainFileRecords, l, DomainFiles.ALTERNATIVE_ORIGINS_KEY)) {
+			case (?r) DomainFiles.namesCanister(r.shipped, m, addressHosts());
+			case null false;
+		};
+	};
+
+	/// The canisters whose own list names `m`: those it may sign in through when it serves no `ii-derivation-origin`.
+	func listedBy(m : Principal) : [Principal] {
+		Array.filter<Principal>(CanisterRegistry.ids(canisterRegistry), func(l) = l != m and readsAppsFromList(l) and listNames(l, m));
+	};
+
+	/// The other canisters whose list holds one of `names` as the operator added it there.
+	func listsHolding(id : Principal, names : [Text]) : [Principal] {
+		Array.filter<Principal>(
+			CanisterRegistry.ids(canisterRegistry),
+			func(p) = p != id and (
+				switch (DomainFiles.recordOf(domainFileRecords, p, DomainFiles.ALTERNATIVE_ORIGINS_KEY)) {
+					case (?r) Array.any<Text>(names, func(d) = Array.any<Text>(r.added, func(o) = o == "https://" # d));
+					case null false;
+				}
+			)
+		);
+	};
+
+	/// Whether another protected canister's list holds `domain`, as the operator added it there: that list changes only through
+	/// proposals, so the name must stay where it is, whatever the app it came from claims now.
+	func heldByProtectedLogin(id : Principal, domain : Text) : Bool {
+		Array.any<Principal>(
+			protectedApi.list(protectedCanisters),
+			func(p) = p != id and (
+				switch (DomainFiles.recordOf(domainFileRecords, p, DomainFiles.ALTERNATIVE_ORIGINS_KEY)) {
+					case (?r) Array.any<Text>(r.added, func(o) = o == "https://" # domain);
+					case null false;
+				}
+			)
+		);
+	};
+
+	/// A name the app's own entries may not keep: one the registry gives a canister outside `group`, or a platform name it gives
+	/// none. Kept, a name that moved would still sign in where it no longer points.
+	func foreignTo(group : [Principal]) : Text -> Bool {
+		func(host) {
+			switch (CanisterRegistry.holder(canisterRegistry, host)) {
+				case (?(holder, _)) not Array.any<Principal>(group, func(g) = g == holder);
+				case null CanisterRegistry.isPlatformName(host, domainsApi.list(domains));
+			};
+		};
+	};
+
+	/// What the operator wants in `id`'s files, given the apps its own list takes.
+	func domainFileWants(id : Principal) : [Principal] -> [DomainFiles.Want] {
+		let names = CanisterRegistry.domainNamesOf(canisterRegistry, id);
+		let base = domainsApi.list(baseDomains);
+		let hosts = addressHosts();
+		func(members) {
+			let group = Array.concat<Principal>([id], members);
+			let origins = Array.flatten<Text>(
+				Array.map<Principal, [Text]>(group, func(m) = DomainFiles.alternativeOrigins(CanisterRegistry.domainNamesOf(canisterRegistry, m), m, base))
+			);
+			[
+				{
+					kind = #icDomains;
+					entries = func(_ : [Text]) : [Text] = names;
+					foreign = foreignTo([id]);
+				},
+				{
+					kind = #alternativeOrigins;
+					entries = func(_ : [Text]) : [Text] = origins;
+					foreign = foreignTo(group);
+				},
+				{
+					kind = #authCallbacks;
+					entries = func(shipped : [Text]) : [Text] = DomainFiles.mirroredCallbacks(shipped, id, hosts, names);
+					foreign = foreignTo([id]);
+				}
+			];
+		};
+	};
+
+	/// A pass on `id` reads its files again, whatever its state hash says: it has an app to answer.
+	func readAgain(id : Principal) {
+		domainFileSync(id).writtenHash := null;
+	};
+
+	/// `id` no longer signs in through another canister, which drops its origins at its next pass.
+	func dropClaim<system>(id : Principal) {
+		Map.remove(derivationProblems, Principal.compare, id);
+		let ?c = Map.get(loginClaims, Principal.compare, id) else return;
+		Map.remove(loginClaims, Principal.compare, id);
+		holdRelease(id, c);
+		queueDomainFiles<system>([c.canister]);
+	};
+
+	/// `m`'s origins may still be in the list of the canister it signed in through until that one's next write. Not when the
+	/// operator writes no files there, or never added `m`'s origins: nothing would ever release the wait.
+	func holdRelease(m : Principal, c : DomainFiles.Claim) {
+		if (not CanisterRegistry.contains(canisterRegistry, c.canister)) return;
+		switch (c.state) {
+			case (#confirmed or #pending or #governed) ();
+			case _ return;
+		};
+		let held = Option.get(Map.get(loginReleases, Principal.compare, m), []);
+		if (not Array.any<Principal>(held, func(p) = p == c.canister)) Map.add(loginReleases, Principal.compare, m, Array.concat(held, [c.canister]));
+	};
+
+	/// The apps whose release waited on `l` stop waiting once `l`'s files are what the operator wants there.
+	func settleReleases(l : Principal) {
+		if (CanisterRegistry.contains(canisterRegistry, l) and not filesWritten(l)) return;
+		for ((m, held) in Iter.toArray(Map.entries(loginReleases)).values()) {
+			if (Array.any<Principal>(held, func(p) = p == l)) {
+				let rest = Array.filter<Principal>(held, func(p) = p != l);
+				if (rest.size() == 0) Map.remove(loginReleases, Principal.compare, m) else Map.add(loginReleases, Principal.compare, m, rest);
+			};
+		};
+	};
+
+	func setClaimState(m : Principal, l : Principal, state : Types.LoginState) {
+		switch (Map.get(loginClaims, Principal.compare, m)) {
+			case (?c) if (c.canister == l) Map.add(loginClaims, Principal.compare, m, { c with state });
+			case null ();
+		};
+	};
+
+	/// `m`'s `ii-derivation-origin` names `l`: the operator takes it only for a canister of this engine it may write to, and `l`'s
+	/// next pass says whether `l`'s own list takes `m`.
+	func claim<system>(m : Principal, l : Principal, via : DomainFiles.Via) : async* () {
+		Map.remove(derivationProblems, Principal.compare, m);
+		let before = Map.get(loginClaims, Principal.compare, m);
+		switch (before) {
+			// Known already: `l`'s passes keep its state.
+			case (?c) if (c.canister == l) switch (c.state) {
+				case (#refused(_)) ();
+				case _ {
+					if (c.via != via) Map.add(loginClaims, Principal.compare, m, { c with via });
+					return;
+				};
+			};
+			case _ ();
+		};
+		// A canister the registry holds was placed on this engine when it got there: by its owner's domain, or the platform admin.
+		let state : Types.LoginState = if (l == selfId) #refused("it names the engine's operator") else if (protectedApi.contains(protectedCanisters, l)) #governed else if (CanisterRegistry.contains(canisterRegistry, l)) #pending else switch (await EngineCallers.verify(engineCallers, l, Prim.canisterSubnet())) {
+			case (#sameEngine) switch (CanisterRegistry.ensure(canisterRegistry, l)) {
+				case (#ok(_)) #pending;
+				case (#err(message)) #refused(message);
+			};
+			case (#other) #refused(Principal.toText(l) # " is not a canister on this engine");
+			case (#unknown(message)) #refused("could not check " # Principal.toText(l) # ": " # message);
+		};
+		// After the await: another pass may have changed the claim.
+		switch (Map.get(loginClaims, Principal.compare, m)) {
+			case (?c) if (c.canister != l) {
+				holdRelease(m, c);
+				queueDomainFiles<system>([c.canister]);
+			};
+			case null ();
+		};
+		Map.add(loginClaims, Principal.compare, m, { canister = l; state; via });
+		if (state == #pending) {
+			readAgain(l);
+			queueDomainFiles<system>([l]);
+		};
+	};
+
+	/// What `m`'s own pass read of its `ii-derivation-origin`.
+	func applyDerivation<system>(m : Principal, derivation : DomainFiles.Derivation) : async* () {
+		switch (derivation) {
+			// No file: the canister whose own list names the app, if exactly one does.
+			case (#none) {
+				let lists = listedBy(m);
+				if (lists.size() == 1) {
+					await* claim<system>(m, lists[0], #list);
+				} else {
+					dropClaim<system>(m);
+					if (lists.size() > 1) {
+						let names = Text.join(Iter.map<Principal, Text>(lists.values(), Principal.toText), ", ");
+						Map.add(derivationProblems, Principal.compare, m, "the lists of " # names # " all name it; serve /.well-known/ii-derivation-origin to say which one it signs in through");
+					};
+				};
+			};
+			// A claim stands through a file the operator cannot read: dropping it would take the app's domains out of the list.
+			case (#unreadable(why)) if (not Map.containsKey(loginClaims, Principal.compare, m)) Map.add(derivationProblems, Principal.compare, m, why);
+			case (#origin(origin)) switch (DomainFiles.canisterOfOrigin(origin, addressHosts())) {
+				case (?l) if (l == m) dropClaim<system>(m) else await* claim<system>(m, l, #file);
+				case null {
+					dropClaim<system>(m);
+					Map.add(derivationProblems, Principal.compare, m, "it names " # origin # ", not a canister address");
+				};
+			};
+		};
+	};
+
+	/// Forget a canister that no longer exists. What signed in through it falls back to its own list, and reads its
+	/// `ii-derivation-origin` again at its next pass.
+	func forgetCanister<system>(id : Principal) {
+		// Its own link first: dropping it leaves a wait on that list, which counts below.
+		dropClaim<system>(id);
+		// Another list still naming one of its domains would let that name sign in wherever it goes next: the gone canister stays in
+		// the registry, its `current` false, so a release waits, until no list holds the names (a protected list's also pin them).
+		let names = Array.concat<Text>(
+			Option.get(Map.get(goneButPinned, Principal.compare, id), []),
+			CanisterRegistry.domainNamesOf(canisterRegistry, id)
+		);
+		let holding = listsHolding(id, names);
+		let waiting = Option.get(Map.get(loginReleases, Principal.compare, id), []);
+		if (holding.size() > 0 or waiting.size() > 0) {
+			Map.add(goneButPinned, Principal.compare, id, names);
+			queueDomainFiles<system>(Array.concat(holding, waiting));
+		} else {
+			ignore CanisterRegistry.remove(canisterRegistry, id);
+			Map.remove(goneButPinned, Principal.compare, id);
+		};
+		Map.remove(domainFileSyncs, Principal.compare, id);
+		DomainFiles.forget(domainFileRecords, id);
+		Set.remove(signInCanisters, Principal.compare, id);
+		for ((m, held) in Iter.toArray(Map.entries(loginReleases)).values()) {
+			if (Array.any<Principal>(held, func(p) = p == id)) Map.add(loginReleases, Principal.compare, m, Array.filter<Principal>(held, func(p) = p != id));
+		};
+		let claimants = claimantsOf(id);
+		for (m in claimants.values()) {
+			Map.remove(loginClaims, Principal.compare, m);
+			readAgain(m);
+		};
+		queueDomainFiles<system>(claimants);
+	};
+
+	/// A gone canister leaves the registry once no list holds its names and none it signed in through still may.
+	func releaseGone(id : Principal, names : [Text]) {
+		if (listsHolding(id, names).size() > 0) return;
+		if (Option.get(Map.get(loginReleases, Principal.compare, id), []).size() > 0) return;
+		ignore CanisterRegistry.remove(canisterRegistry, id);
+		Map.remove(goneButPinned, Principal.compare, id);
+		Map.remove(loginReleases, Principal.compare, id);
+	};
+
 	/// One canister at a time, in the order queued, until the queue is empty: a canister queued again waits at the back.
-	func drainDomainFiles() : async* () {
+	func drainDomainFiles<system>() : async* () {
 		label drain loop {
 			let ?id = Queue.popFront(domainFileQueue) else return;
 			Set.remove(domainFileQueued, Principal.compare, id);
 			let forced = Set.contains(domainFileForced, Principal.compare, id);
 			Set.remove(domainFileForced, Principal.compare, id);
 			if (not CanisterRegistry.contains(canisterRegistry, id)) continue drain;
+			switch (Map.get(goneButPinned, Principal.compare, id)) {
+				case (?names) {
+					releaseGone(id, names);
+					continue drain;
+				};
+				case null ();
+			};
 			let s = domainFileSync(id);
+			let claimants = claimantsOf(id);
 			if (protectedApi.contains(protectedCanisters, id)) {
 				s.status := #governed;
 				s.checkedAt := ?Time.now();
+				for (m in claimants.values()) setClaimState(m, id, #governed);
 				continue drain;
 			};
+			// An app still waiting for this canister's answer, or told it was governed, is read for whatever the state hash says.
+			let unsettled = Array.any<Principal>(
+				claimants,
+				func(m) = switch (Map.get(loginClaims, Principal.compare, m)) {
+					case (?{ state = #pending or #governed }) true;
+					case _ false;
+				}
+			);
+			if (unsettled) readAgain(id);
+			// Only an app with domains has any to add to another canister's list.
+			let hasDomains = CanisterRegistry.domainNamesOf(canisterRegistry, id).size() > 0;
+			if (not hasDomains) dropClaim<system>(id);
 			domainFileWriting := ?id;
 			if (forced) Map.add(domainFileForcedAt, Principal.compare, id, Time.now());
-			let outcome = await* DomainFiles.sync(id, selfId, proxyLocks, s, CanisterRegistry.domainNamesOf(canisterRegistry, id), domainsApi.list(baseDomains));
+			let names = CanisterRegistry.domainNamesOf(canisterRegistry, id);
+			let base = domainsApi.list(baseDomains);
+			let listBefore = listOf(id);
+			let eligibleBefore = Map.get(listEligible, Principal.compare, id);
+			let result = await* DomainFiles.sync(
+				id,
+				selfId,
+				proxyLocks,
+				s,
+				domainFileRecords,
+				{
+					readDerivation = hasDomains;
+					claimants;
+					confirmed = confirmedOf(id);
+					wants = domainFileWants(id);
+					legacy = func(kind) {
+						let atUpgrade = Option.get(Map.get(domainsAtUpgrade, Principal.compare, id), names);
+						let bodies = List.empty<Text>();
+						for (domainsThen in [names, atUpgrade].values()) {
+							switch (DomainFiles.legacyBody(kind, domainsThen, id, base)) {
+								case (?body) List.add(bodies, body);
+								case null ();
+							};
+						};
+						List.toArray(bodies);
+					};
+					fetchHosts = fetchHosts();
+					addressHosts = addressHosts();
+				}
+			);
 			endDomainFilePass();
-			if (outcome == #gone) {
-				ignore CanisterRegistry.remove(canisterRegistry, id);
-				Map.remove(domainFileSyncs, Principal.compare, id);
+			if (result.outcome == #gone) {
+				forgetCanister<system>(id);
+				continue drain;
+			};
+			switch (result.consented) {
+				case (?taken) {
+					for (m in claimants.values()) {
+						let took = Array.any<Principal>(taken, func(t) = t == m);
+						// A list that took the app and no longer does may still hold its domains until its write lands.
+						switch (Map.get(loginClaims, Principal.compare, m)) {
+							case (?c) if (not took and c.canister == id) holdRelease(m, c);
+							case _ ();
+						};
+						setClaimState(m, id, if took #confirmed else #notListed);
+					};
+					// Links found through lists follow the lists, so a list that changed reads again the apps with domains it names now
+					// or named before, unless their own file says where they sign in: one linked nowhere, through another list, or
+					// through this one. A list read unchanged moves nothing, so two apps can never keep requeuing each other.
+					let listAfter = listOf(id);
+					let eligibleNow = readsAppsFromList(id);
+					Map.add(listEligible, Principal.compare, id, eligibleNow);
+					if (listBefore != listAfter or eligibleBefore != ?eligibleNow) {
+						let relink = Array.filter<Principal>(
+							CanisterRegistry.ids(canisterRegistry),
+							func(m) {
+								if (m == id or CanisterRegistry.domainNamesOf(canisterRegistry, m).size() == 0) return false;
+								if (not (DomainFiles.namesCanister(Option.get(listBefore, []), m, addressHosts()) or listNames(id, m))) return false;
+								switch (Map.get(loginClaims, Principal.compare, m)) {
+									case (?{ via = #file }) false;
+									case _ true;
+								};
+							}
+						);
+						for (m in relink.values()) readAgain(m);
+						queueDomainFiles<system>(relink);
+					};
+				};
+				case null ();
+			};
+			if (s.status == #governed) for (m in claimants.values()) setClaimState(m, id, #governed);
+			settleReleases(id);
+			// A gone canister waits on lists only: once they dropped its names and its own waits settled, it can go.
+			for ((gone, names) in Iter.toArray(Map.entries(goneButPinned)).values()) releaseGone(gone, names);
+			switch (result.derivation) {
+				case (?d) await* applyDerivation<system>(id, d);
+				case null ();
 			};
 		};
 	};
@@ -2131,8 +2597,7 @@ shared actor class EngineOperator(
 		for (id in outcome.deleted.vals()) {
 			ignore protectedApi.remove(protectedCanisters, id);
 			Map.remove(canisterCreators, Principal.compare, id);
-			ignore CanisterRegistry.remove(canisterRegistry, id);
-			Map.remove(domainFileSyncs, Principal.compare, id);
+			forgetCanister<system>(id);
 		};
 		outcome.result;
 	};

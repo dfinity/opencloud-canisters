@@ -1,6 +1,6 @@
 /// JSON text for the operator's HTTP surfaces: writing a string, reading one
 /// field from a small answer, and adding one field to a request. `mo:core` has
-/// no JSON, and these three needs do not justify a parser.
+/// no JSON, and these needs do not justify a parser.
 
 import Array "mo:core/Array";
 import Char "mo:core/Char";
@@ -95,6 +95,37 @@ module {
 		if (i == chars.size() or chars[i] != '\"') return null;
 		let ?(value, _) = readString(chars, i) else return null;
 		if (value.contains(#char '\\')) null else ?value;
+	};
+
+	/// The strings of the field `name` of the top-level object in `json`, when
+	/// its value is an array of strings. `null` when there is no such field,
+	/// when the value is anything else, or when a string holds an escape: this
+	/// reads tokens that need none. It does not validate the rest of `json`.
+	public func plainStringArrayField(json : Text, name : Text) : ?[Text] {
+		let chars = Text.toArray(json);
+		let size = chars.size();
+		let ?start = findField(chars, func(key) = key == name) else return null;
+		var i = start;
+		func skipSpace() { while (i < size and isSpace(chars[i])) i += 1 };
+		skipSpace();
+		if (i == size or chars[i] != '[') return null;
+		i += 1;
+		var values : [Text] = [];
+		skipSpace();
+		if (i < size and chars[i] == ']') return ?values;
+		loop {
+			skipSpace();
+			if (i == size or chars[i] != '\"') return null;
+			let ?(value, next) = readString(chars, i) else return null;
+			if (value.contains(#char '\\')) return null;
+			values := Array.concat(values, [value]);
+			i := next;
+			skipSpace();
+			if (i == size) return null;
+			if (chars[i] == ']') return ?values;
+			if (chars[i] != ',') return null;
+			i += 1;
+		};
 	};
 
 	/// `json` with `"name": value` as the first field of its top-level object.

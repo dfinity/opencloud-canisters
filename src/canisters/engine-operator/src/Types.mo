@@ -323,15 +323,41 @@ module {
 		status : ?DomainFilesStatus;
 		written_at : ?Int;
 		checked_at : ?Int;
-		/// The files last written hold the domains of the record; false until the first write after an upgrade.
+		/// The files last written hold the domains of the record, and so does the list of the canister the app signs in through when
+		/// it takes the app; false until the first write after an upgrade.
 		current : ?Bool;
 	};
+
+	/// Whether an app's domains go into the list of the canister its `/.well-known/ii-derivation-origin` names, the one whose
+	/// `ii-alternative-origins` Internet Identity reads when the app signs in.
+	public type LoginState = {
+		/// That canister's next pass tells.
+		#pending;
+		/// Its own list names the app's canister address, so the app's domains are added to it.
+		#confirmed;
+		/// Its own list does not name the app's canister address: the engine adds nothing there.
+		#notListed;
+		/// It changes only through proposals.
+		#governed;
+		/// The engine writes no files there: not a canister on this engine, or the operator.
+		#refused : Text;
+		/// The app's `ii-derivation-origin` can't be read, or names no canister address.
+		#unreadable : Text;
+	};
+
+	public type LoginCanister = { canister_id : ?Principal; state : ?LoginState };
 
 	public type CanisterRecord = {
 		canister_id : ?Principal;
 		domains : ?[CanisterDomain];
 		domain_files : ?DomainFiles;
+		/// `null` while the app signs in as itself.
+		login : ?LoginCanister;
+		/// An owner marked it as the canister the apps its own list names sign in through (`setSignInCanister`).
+		sign_in_canister : ?Bool;
 	};
+
+	public type SetSignInCanisterArgs = { canister_id : ?Principal; enabled : ?Bool };
 
 	public type GetCanisterRegistryResult = { canisters : ?[CanisterRecord] };
 

@@ -510,6 +510,9 @@ module {
 		ip_address : Text;
 		/// The node's record carries a `chip_id`.
 		sev_enabled : Bool;
+		/// The node's public IPv4 address, off its registry
+		/// `public_ipv4_config`; `null` when it has none.
+		ipv4_address : ?Text;
 	};
 
 	public type AvailableNodes = {

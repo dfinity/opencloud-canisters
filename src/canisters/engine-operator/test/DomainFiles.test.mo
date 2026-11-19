@@ -1,7 +1,10 @@
-/// How often a refresh may force a pass, and what a canister's history says of the operator's controller write; run by `engine_operator_canister_domains_tests` through `moc -r`.
+/// How often a refresh may force a pass, what a canister's history says of the operator's controller write, and how the files the app
+/// ships are read and merged; run by `engine_operator_canister_domains_tests` through `moc -r`.
 
 import Debug "mo:core/Debug";
+import Map "mo:core/Map";
 import Principal "mo:core/Principal";
+import Text "mo:core/Text";
 
 import DomainFiles "../src/DomainFiles";
 import Management "../src/Management";
@@ -93,6 +96,125 @@ do {
 	assert DomainFiles.checkControllerWrite(info(30, [byOperator(written)]), 3, operator, written) == #unknown;
 	assert DomainFiles.checkControllerWrite(info(4, [byUser(written)]), 3, operator, written) == #unknown;
 	assert DomainFiles.checkControllerWrite(info(2, []), 3, operator, written) == #unknown;
+};
+
+// A principal only as its exact text: the checksum, the case and the dashes all count, and nothing traps.
+do {
+	assert DomainFiles.principalOfText("ryjl3-tyaaa-aaaaa-aaaba-cai") == ?operator;
+	assert DomainFiles.principalOfText("aaaaa-aa") == ?Principal.fromText("aaaaa-aa");
+	assert DomainFiles.principalOfText("ryjl3-tyaaa-aaaaa-aaaba-caa") == null;
+	assert DomainFiles.principalOfText("RYJL3-TYAAA-AAAAA-AAABA-CAI") == null;
+	assert DomainFiles.principalOfText("ryjl3tyaaaaaaaaaaabacai") == null;
+	assert DomainFiles.principalOfText("launchpad") == null;
+	assert DomainFiles.principalOfText("") == null;
+};
+
+let hosts = DomainFiles.GATEWAY_DOMAINS;
+let launchpad = owner;
+let app = member;
+
+// A canister address in any of the three gateway spellings, with or without the trailing slash of a derivation origin.
+do {
+	assert DomainFiles.canisterOfOrigin("https://ryjl3-tyaaa-aaaaa-aaaba-cai.icp.net", hosts) == ?operator;
+	assert DomainFiles.canisterOfOrigin("https://ryjl3-tyaaa-aaaaa-aaaba-cai.icp0.io", hosts) == ?operator;
+	assert DomainFiles.canisterOfOrigin("HTTPS://RYJL3-TYAAA-AAAAA-AAABA-CAI.IC0.APP", hosts) == ?operator;
+	assert DomainFiles.canisterOfOrigin("https://ryjl3-tyaaa-aaaaa-aaaba-cai.raw.icp0.io", hosts) == null;
+	assert DomainFiles.canisterOfOrigin("https://ryjl3-tyaaa-aaaaa-aaaba-cai.icp.net/reauth", hosts) == null;
+	assert DomainFiles.canisterOfOrigin("http://ryjl3-tyaaa-aaaaa-aaaba-cai.icp.net", hosts) == null;
+	assert DomainFiles.canisterOfOrigin("https://launchpad.example.com", hosts) == null;
+	assert DomainFiles.canisterOfOrigin("https://ryjl3-tyaaa-aaaaa-aaaba-cai.engine.example", ["engine.example"]) == ?operator;
+
+	assert DomainFiles.parseDerivationOrigin("https://ryjl3-tyaaa-aaaaa-aaaba-cai.icp.net\n") == ?"https://ryjl3-tyaaa-aaaaa-aaaba-cai.icp.net";
+	assert DomainFiles.parseDerivationOrigin("  https://Launchpad.Example.com/ ") == ?"https://launchpad.example.com";
+	assert DomainFiles.parseDerivationOrigin("https://a.icp.net\nhttps://b.icp.net") == null;
+	assert DomainFiles.parseDerivationOrigin("https://a.icp.net/app") == null;
+	assert DomainFiles.parseDerivationOrigin("<!doctype html><html></html>") == null;
+	assert DomainFiles.parseDerivationOrigin("") == null;
+};
+
+// The files as the gateway and Internet Identity read them; anything else is not the app's to merge into.
+do {
+	assert DomainFiles.entriesOf(#icDomains, "a.example.com\r\n\n  b.example.com \n") == ?["a.example.com", "b.example.com"];
+	assert DomainFiles.entriesOf(#alternativeOrigins, "{ \"alternativeOrigins\": [\"https://a.example.com\", \"https://b.example.com\"] }") == ?["https://a.example.com", "https://b.example.com"];
+	assert DomainFiles.entriesOf(#alternativeOrigins, "{\"alternativeOrigins\":[]}") == ?[];
+	assert DomainFiles.entriesOf(#alternativeOrigins, "<!doctype html>") == null;
+	assert DomainFiles.entriesOf(#alternativeOrigins, "{\"alternativeOrigins\":\"https://a.example.com\"}") == null;
+	assert DomainFiles.entriesOf(#authCallbacks, "{\"callbacks\":[\"https://a.example.com/reauth\"]}") == ?["https://a.example.com/reauth"];
+	assert DomainFiles.entriesOf(#authCallbacks, "{\"alternativeOrigins\":[]}") == null;
+	assert DomainFiles.hostOf(#authCallbacks, "https://A.example.com/reauth") == "a.example.com";
+	assert DomainFiles.hostOf(#icDomains, "A.example.com") == "a.example.com";
+};
+
+// The Launchpad's own list takes an app by its canister address, in any spelling; a custom domain or an unrelated id is no consent.
+do {
+	let shipped = ["https://rrkah-fqaaa-aaaaa-aaaaq-cai.icp0.io", "https://chat.example.com"];
+	assert DomainFiles.namesCanister(shipped, app, hosts);
+	assert not DomainFiles.namesCanister(shipped, launchpad, hosts);
+	assert not DomainFiles.namesCanister(["https://app.example.com"], app, hosts);
+};
+
+// Each callback on the app's own address comes back on each domain, once; one elsewhere does not.
+do {
+	let shipped = [
+		"https://rrkah-fqaaa-aaaaa-aaaaq-cai.icp.net/reauth",
+		"https://rrkah-fqaaa-aaaaa-aaaaq-cai.icp0.io/reauth",
+		"https://rrkah-fqaaa-aaaaa-aaaaq-cai.icp.net/auth/back",
+		"https://other.example.com/reauth"
+	];
+	assert DomainFiles.mirroredCallbacks(shipped, app, hosts, ["hr.example.com", "people.example.com"]) == [
+		"https://hr.example.com/reauth",
+		"https://people.example.com/reauth",
+		"https://hr.example.com/auth/back",
+		"https://people.example.com/auth/back"
+	];
+	assert DomainFiles.mirroredCallbacks(shipped, launchpad, hosts, ["hr.example.com"]) == [];
+	assert DomainFiles.mirroredCallbacks(shipped, app, hosts, []) == [];
+};
+
+// The app's entries keep their order and come first; the engine's follow, once.
+do {
+	assert DomainFiles.merge(["https://b.example.com", "https://a.example.com"], ["https://a.example.com", "https://c.example.com"]) == [
+		"https://b.example.com",
+		"https://a.example.com",
+		"https://c.example.com"
+	];
+	assert DomainFiles.merge([], []) == [];
+};
+
+// What the operator would write: the app's entries less the foreign ones, then the engine's, which may follow the app's.
+do {
+	let records : DomainFiles.Records = Map.empty();
+	let none = func(_ : Text) : Bool = false;
+	let alternative : DomainFiles.Want = {
+		kind = #alternativeOrigins;
+		entries = func(_) = ["https://hr.example.com"];
+		foreign = func(host) = host == "old.engine.example";
+	};
+	assert DomainFiles.plannedEntries(records, launchpad, alternative) == ["https://hr.example.com"];
+	let callbacks : DomainFiles.Want = {
+		kind = #authCallbacks;
+		entries = func(shipped) = DomainFiles.mirroredCallbacks(shipped, app, hosts, ["hr.example.com"]);
+		foreign = none;
+	};
+	assert DomainFiles.plannedEntries(records, app, callbacks) == [];
+	let before = DomainFiles.plannedHash(records, launchpad, [alternative]);
+	assert before == DomainFiles.plannedHash(records, launchpad, [alternative]);
+	assert before != DomainFiles.plannedHash(records, launchpad, [{ alternative with entries = func(_ : [Text]) : [Text] = [] }]);
+};
+
+// What the operator wrote before it kept the app's entries: the registry's names, at most ten origins, and never the callbacks.
+do {
+	let domains = ["a.example.com", "b.example.com", "c.example.com", "d.example.com", "e.example.com", "f.example.com", "g.example.com", "h.example.com", "i.example.com", "j.example.com", "k.example.com"];
+	assert DomainFiles.legacyBody(#icDomains, ["a.example.com"], app, []) == ?"a.example.com\n";
+	switch (DomainFiles.legacyBody(#alternativeOrigins, domains, app, [])) {
+		case (?body) {
+			assert Text.contains(body, #text "https://j.example.com");
+			assert not Text.contains(body, #text "https://k.example.com");
+		};
+		case null assert false;
+	};
+	assert DomainFiles.legacyBody(#authCallbacks, domains, app, []) == null;
+	assert DomainFiles.alternativeOrigins(domains, app, []).size() == 11;
 };
 
 Debug.print("DOMAIN FILES OK");

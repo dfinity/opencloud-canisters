@@ -69,16 +69,23 @@ let subnet = Principal.fromBlob("\04\01");
 let nodeKey = func(p : Principal) : Text = Registry.NODE_RECORD_KEY_PREFIX # Principal.toText(p);
 
 // `NodeRecord`: http 6 (`ConnectionEndpoint`: ip_addr 1, port 2),
-// node_operator_id 15, chip_id 16, node_reward_type 20 (type4.1 is 8,
-// type4.5 is 12, type4 is 7).
-func nodeRecord(rewardType : Nat64, ip : Text, sev : Bool) : Blob {
+// node_operator_id 15, chip_id 16, public_ipv4_config 18
+// (`IPv4InterfaceConfig`: ip_addr 1, gateway_ip_addr 2, prefix_length 3),
+// node_reward_type 20 (type4.1 is 8, type4.5 is 12, type4 is 7).
+func ipv4NodeRecord(rewardType : Nat64, ip : Text, sev : Bool, ipv4 : ?Text) : Blob {
 	message([
 		bytes(6, message([text(1, ip), varint(2, 8080)])),
 		principal(15, operator),
 		if (sev) bytes(16, "chip") else [],
+		switch (ipv4) {
+			case (?address) bytes(18, message([text(1, address), text(2, "192.0.2.1"), varint(3, 24)]));
+			case null [];
+		},
 		varint(20, rewardType)
 	]);
 };
+
+func nodeRecord(rewardType : Nat64, ip : Text, sev : Bool) : Blob = ipv4NodeRecord(rewardType, ip, sev, null);
 
 // --- keys ---
 
@@ -299,8 +306,9 @@ assert mirror.apply(
 			(Registry.SUBNET_RECORD_KEY_PREFIX # Principal.toText(subnet), #set({ value = subnetRecord([n1]); version = 2 })),
 			(Registry.NODE_OPERATOR_RECORD_KEY_PREFIX # Principal.toText(operator), #set({ value = operatorRecord; version = 3 })),
 			(nodeKey(n1), #set({ value = nodeRecord(8, "2001:db8::a", false); version = 4 })),
-			(nodeKey(n2), #set({ value = nodeRecord(8, "2001:db8::b", true); version = 5 })),
-			(nodeKey(n3), #set({ value = nodeRecord(12, "2001:db8::c", false); version = 6 })),
+			(nodeKey(n2), #set({ value = ipv4NodeRecord(8, "2001:db8::b", true, ?"192.0.2.2"); version = 5 })),
+			// A config without an address is no IPv4 address.
+			(nodeKey(n3), #set({ value = ipv4NodeRecord(12, "2001:db8::c", false, ?""); version = 6 })),
 			(nodeKey(n4), #set({ value = nodeRecord(7, "2001:db8::d", false); version = 7 })),
 			(nodeKey(n5), #set({ value = nodeRecord(8, "2001:db8::e", false); version = 8 }))
 		];
@@ -367,6 +375,7 @@ do {
 		dc = ?"zh1";
 		ip_address = "2001:db8::b";
 		sev_enabled = true;
+		ipv4_address = ?"192.0.2.2";
 	};
 	assert find(free, n3) == ?{
 		node_id = n3;
@@ -376,6 +385,7 @@ do {
 		dc = ?"zh1";
 		ip_address = "2001:db8::c";
 		sev_enabled = false;
+		ipv4_address = null;
 	};
 };
 
@@ -417,6 +427,7 @@ do {
 		dc = ?"zh1";
 		ip_address = "2001:db8::a";
 		sev_enabled = false;
+		ipv4_address = null;
 	}];
 	assert engineMirror.subnetNodes([]) == [];
 };
@@ -539,7 +550,7 @@ assert mirror.apply(
 		changes = [
 			("subnet_list", #set({ value = subnetList([subnet]); version = 38 })),
 			(Registry.SUBNET_RECORD_KEY_PREFIX # Principal.toText(subnet), #set({ value = message([principal(3, n2), text(9, "v1"), varint(15, 5), varint(17, 1), bytes(31, message([principal(1, operator)]))]); version = 38 })),
-			(nodeKey(n2), #set({ value = nodeRecord(8, "2001:db8::b", true); version = 38 })),
+			(nodeKey(n2), #set({ value = ipv4NodeRecord(8, "2001:db8::b", true, ?"192.0.2.2"); version = 38 })),
 			(nodeKey(n6), #set({ value = message([bytes(6, message([text(1, "2001:db8::f")])), principal(15, stranger), text(19, "n6.example.org"), varint(20, 99)]); version = 38 })),
 			("canister_ranges_00000000000000000101", #set({ value = message([routingEntry(c0, c1, subnet), routingEntry(c2, c3, otherSubnet)]); version = 38 })),
 			(Registry.DATA_CENTER_RECORD_KEY_PREFIX # "zh1", #set({ value = zh1; version = 38 })),
@@ -672,6 +683,7 @@ assert mirror.node(n2) == ?{
 	dc = ?"zh1";
 	ip_address = "2001:db8::b";
 	sev_enabled = true;
+	ipv4_address = ?"192.0.2.2";
 };
 switch (mirror.node(n4)) {
 	case (?node) assert node.node_type == #type4;

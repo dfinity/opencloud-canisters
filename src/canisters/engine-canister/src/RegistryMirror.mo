@@ -275,6 +275,10 @@ module {
 				dc = if (operator.dc_id == "") null else ?operator.dc_id;
 				ip_address = http.ip_addr;
 				sev_enabled = record.chip_id != null;
+				ipv4_address = switch (record.public_ipv4_config) {
+					case (?config) if (config.ip_addr == "") null else ?config.ip_addr;
+					case null null;
+				};
 			};
 		};
 

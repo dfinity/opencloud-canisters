@@ -22,7 +22,8 @@ module {
 
 	public type Registry = Map.Map<Principal, Entry>;
 
-	/// Internet Identity's limit on alternative origins.
+	/// A canister's own limit. The apps of a suite also share the origins of the list they sign in through, which Internet Identity
+	/// caps (`DomainFiles.MAX_ALTERNATIVE_ORIGINS`).
 	public let MAX_DOMAINS_PER_CANISTER : Nat = 10;
 
 	public let MAX_CANISTERS : Nat = 1_000;
@@ -139,6 +140,15 @@ module {
 			return #err("a canister holds at most " # Nat.toText(MAX_DOMAINS_PER_CANISTER) # " domains");
 		};
 		Map.add(entry.domains, Text.compare, domain, #owner);
+		#ok(true);
+	};
+
+	/// Hold `canisterId` with no domains: an app's domains go into the list of the canister it signs in through, which may serve
+	/// none of its own. `#ok(false)` if it is held already.
+	public func ensure(r : Registry, canisterId : Principal) : Outcome<Bool> {
+		if (Map.containsKey(r, Principal.compare, canisterId)) return #ok(false);
+		if (Map.size(r) >= MAX_CANISTERS) return #err("the engine holds domains for " # Nat.toText(MAX_CANISTERS) # " canisters already");
+		Map.add(r, Principal.compare, canisterId, { domains = Map.empty<Text, DomainSource>() });
 		#ok(true);
 	};
 

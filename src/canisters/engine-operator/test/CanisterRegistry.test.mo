@@ -182,8 +182,19 @@ do {
 	assert setPlatform(r, [(app, ["a.shop.example"])]) == [app];
 };
 
+// A canister an app signs in through is held without domains, once, within the cap.
+do {
+	let r = CanisterRegistry.empty();
+	assert ok(CanisterRegistry.ensure(r, app));
+	assert not ok(CanisterRegistry.ensure(r, app));
+	assert CanisterRegistry.contains(r, app) and CanisterRegistry.domainNamesOf(r, app) == [];
+	assert ok(CanisterRegistry.addOwnerDomain(r, app, "app.example.com"));
+	assert not ok(CanisterRegistry.ensure(r, app));
+	assert CanisterRegistry.domainNamesOf(r, app) == ["app.example.com"];
+};
+
 // The files: one domain per line; the origins as JSON, the engine's
-// `<canister-id>.<base domain>` after the domains, at most ten.
+// `<canister-id>.<base domain>` after the domains, with no cap of their own.
 do {
 	assert DomainFiles.icDomainsBody([]) == "";
 	assert DomainFiles.icDomainsBody(["a.example.com", "b.example.com"]) == "a.example.com\nb.example.com\n";
@@ -192,18 +203,11 @@ do {
 	assert DomainFiles.alternativeOriginsBody(DomainFiles.alternativeOrigins(["a.example.com"], app, ["shop--ab1.opencloud.me"])) == "{\"alternativeOrigins\":[\"https://a.example.com\",\"https://ryjl3-tyaaa-aaaaa-aaaba-cai.shop--ab1.opencloud.me\"]}\n";
 
 	let ten = ["d0.x", "d1.x", "d2.x", "d3.x", "d4.x", "d5.x", "d6.x", "d7.x", "d8.x", "d9.x"];
-	let capped = DomainFiles.alternativeOrigins(ten, app, ["base.example"]);
-	assert capped.size() == CanisterRegistry.MAX_DOMAINS_PER_CANISTER;
-	assert capped[9] == "https://d9.x";
+	let all = DomainFiles.alternativeOrigins(ten, app, ["base.example"]);
+	assert all.size() == 11;
+	assert all[10] == "https://ryjl3-tyaaa-aaaaa-aaaba-cai.base.example";
 
-	let files = DomainFiles.uploads(["a.example.com"], app, []);
-	assert files[0].key == "/.well-known/ic-domains" and files[0].content_type == "text/plain" and files[0].headers == [];
-	assert files[1].key == "/.well-known/ii-alternative-origins" and files[1].content_type == "application/json";
-	assert files[1].headers == [("Access-Control-Allow-Origin", "*")];
-
-	// The content hash follows the content.
-	assert DomainFiles.contentHash(files) == DomainFiles.contentHash(DomainFiles.uploads(["a.example.com"], app, []));
-	assert DomainFiles.contentHash(files) != DomainFiles.contentHash(DomainFiles.uploads(["b.example.com"], app, []));
+	assert DomainFiles.bodyOf(#authCallbacks, ["https://a.example.com/reauth"]) == "{\"callbacks\":[\"https://a.example.com/reauth\"]}\n";
 };
 
 // Only certified-assets 0.4.3 and newer take uploads.

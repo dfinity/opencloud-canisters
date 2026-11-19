@@ -56,9 +56,10 @@ The operator has grown past the original skeleton. Today it hosts:
 13. **Console redirect** (`Http.mo`) — `/` opens the engine's console page,
     or the engine list while the operator does not know its engine id.
 14. **Canister registry** (`CanisterRegistry.mo` / `DomainFiles.mo`) — per
-    canister, the domains it is served from, written into the canister as
-    `/.well-known/ic-domains` and `/.well-known/ii-alternative-origins`. See
-    "Canister registry and domain files" below.
+    canister, the domains it is served from, added to the canister's
+    `/.well-known/ic-domains`, `/.well-known/ii-alternative-origins` and
+    `/.well-known/ii-auth-callbacks`, and to the list of the canister it signs
+    in through. See "Canister registry and domain files" below.
 15. **OQL** (`Oql.mo`) — `schema` and `execute`, the queries an agent on
     ICP MCP reads the engine's data through. See "OQL" below.
 
@@ -89,46 +90,79 @@ is served from beyond its default URL, each with a source.
   domains, the operator itself, a protected canister and a canister the NNS
   registry does not place on this subnet.
 
-A domain belongs to one canister on the engine, and a canister holds at most
-10 (Internet Identity's limit on alternative origins). Names are lowercased,
-plain FQDNs. An entry outlives its last domain (its files stay, empty) and goes
-with the canister. `getCanisterRegistry` (any member) lists every entry with
-its domains and how writing its files went.
+A domain belongs to one canister on the engine, and a canister holds at most 10. Names are lowercased, plain FQDNs. An entry outlives its last domain (its
+files keep only the app's own entries) and goes with the canister. A canister
+an app signs in through gets an entry with no domains (`CanisterRegistry.ensure`).
+`getCanisterRegistry` (any member) lists every entry with its domains, how
+writing its files went, and the canister it signs in through (`login`).
 
 ### What the operator writes
 
-Two files, with certified-assets' `upload_asset` (`DomainFiles.mo`), replacing
-whatever the app's bundle ships:
+Three files, with certified-assets' `upload_asset` (`DomainFiles.mo`). The
+operator adds its entries after the ones the app's bundle ships and removes
+only its own: it reads the file first, and writes nothing over a file it cannot
+read.
 
-- `/.well-known/ic-domains` (`text/plain`): the domains, sorted, one per line;
-  the HTTP gateway checks a domain against it.
+- `/.well-known/ic-domains` (`text/plain`): the domains, one per line; the
+  HTTP gateway checks a domain against it.
 - `/.well-known/ii-alternative-origins` (`application/json`,
   `Access-Control-Allow-Origin: *`): the domains as `https://` origins, then on
-  an all-in-one engine `https://<canister-id>.<base domain>` per base domain,
-  at most 10. Internet Identity reads it at the app's derivation origin,
-  `https://<canister-id>.icp.net` (on an all-in-one engine, one of the
-  base-domain origins).
+  an all-in-one engine `https://<canister-id>.<base domain>` per base domain;
+  and the same for each app that signs in through this canister (below).
+  Internet Identity refuses a list of more than 100 origins, and with it every
+  origin it names, so a write that would go over is `#failed` and not made.
+- `/.well-known/ii-auth-callbacks` (`application/json`), only when the app
+  ships it: for each callback on the app's own address
+  (`https://<canister-id>.icp.net/reauth`), the same path on each domain. A
+  redirect sign-in comes back only to a callback its origin declares, and a
+  build cannot know the domains.
 
-`upload_asset` (certified-assets 0.4.3+) is open to the canister's controllers
-and its `authorize` list, both checked with `ic0.is_controller`, which counts
-only the `controllers` list, not the operator's subnet-admin rights. So when
-the canister refuses it as unauthorized, the operator adds itself to the
-controllers (`canister_info`, then `update_settings` with the same list plus
-itself, holding the canister in `Proxy.Locks` so a relayed `update_settings`
-can't land in between; `#busy` while a `proxy` call holds it) and writes again.
-A change made straight on the management canister can still land between the
-read and the write, so the operator then reads the canister's history: if
-another controller change came in between, its write undid it, and it puts
-that list back (unless the controllers changed again since) and stops at
-`#failed` until the next sweep. It stays one: a reinstall wipes the files and the `authorize` list but keeps
-the controllers. A canister that deploys by proposal (`governance()` names an
-approver) changes its controllers only by proposal, so there the operator stops
-at `#governed`.
+Certified-assets gives a canister only hashes of a file (`get_asset_details`),
+not its content: a canister-to-canister `http_request` traps for want of a
+data certificate. So the operator reads a file the app shipped from the
+gateway, with a non-replicated outcall to `https://<canister-id>.icp.net`
+(then `<canister-id>.<base domain>` on an all-in-one engine), and trusts the
+body only when its sha256 is the one the canister reports. It keeps, per canister and file
+(`domainFileRecords`, stable since the `AddDomainFileRecords` migration), the
+app's entries, the sha256 of the version they came from and of its own last
+write, and the entries it added, so a deploy of the same build needs no fetch.
+With no record yet (an operator upgraded from one that replaced the files), a
+file byte for byte as that operator wrote it is all the operator's. A name the
+app's own entries hold that the registry gives a canister outside the group, or
+a platform name it gives none, is dropped, so a name that moved does not keep
+signing in where it no longer points. Between the read and the write the canister's `state_hash` must not
+change: all zeros, or a change, is `#busy`, and the next pass reads again.
 
-Nor does the operator write into a protected canister: it is reported
-`#governed`, and `protectCanisters` refuses a canister whose files are being
-written at that moment, or were while it checked the controllers. A canister that no longer exists (a
-`destination_invalid` reject) is forgotten, entry and all.
+### The canister an app signs in through
+
+Apps of a suite sign in through one canister: they pass its address as Internet
+Identity's `derivationOrigin`, and Internet Identity reads only that canister's
+`ii-alternative-origins`. When that canister's own list (what its bundle ships,
+not what the operator added) names an app's canister address, the operator
+adds the app's origins to it too. That entry is the suite's consent: only
+whoever builds the suite can put it there, and a domain serving the app's
+canister grants nothing the address did not.
+
+Which canister that is, for an app with domains:
+
+- the one its `/.well-known/ii-derivation-origin` names (one
+  `https://<canister-id>.icp.net` line, the same value its code passes), when
+  it serves one; a file naming the app itself means it signs in as itself;
+- otherwise, the one canister whose own list names it, among the canisters the
+  operator reads lists of: those with domains, and those an owner, an admin or
+  the platform admin marked with `setSignInCanister` (`signInCanisters`), so a
+  suite's launchpad needs no domain of its own. Several such lists leave the
+  app unlinked, and its `login` says so.
+
+`loginClaims` keeps, per app, the canister found and its `login.state`:
+`#pending` until that canister's next pass, `#confirmed`, `#notListed`,
+`#governed` (protected, or deploys by proposal), `#refused` (the operator, or
+not a canister on this engine), `#unreadable` (the file can't be read, or
+names no canister address). A record's `domain_files.current` also waits on
+that canister's files. A platform name in the list of a protected canister
+stays where it is, as the protected canister's own do. When a canister's list
+is read, the apps with domains it names that are linked nowhere are read again,
+so a launchpad marked or redeployed finds its apps without waiting for theirs.
 
 ### When
 
@@ -898,7 +932,10 @@ enhanced-migration chain in `src/migrations/` (built with
   `canisterRegistry`, see "Canister registry and domain files"; its type is
   spelled out in the migration so a later change to the entry arrives as a
   migration of its own) → `20261113_153605_AddCanisterCreators` (adds
-  `canisterCreators`, see "Who created a canister").
+  `canisterCreators`, see "Who created a canister") →
+  `20261118_120000_AddDomainFileRecords` (adds `domainFileRecords`,
+  `loginClaims` and `signInCanisters`, see "Canister registry and domain
+  files").
 - The migration chain only mints/evolves stable fields. Governance's
   heap⇄stored conversion additionally uses a `system func preupgrade`
   (serialize heap → stored) plus an actor-body rebuild (stored → heap);

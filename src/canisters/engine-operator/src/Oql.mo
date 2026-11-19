@@ -67,6 +67,9 @@ module {
 		domain_files_error : ?Text;
 		domain_files_written_at : ?Int;
 		domain_files_checked_at : ?Int;
+		/// The canister the app's `ii-derivation-origin` names, whose list its domains go into.
+		login_canister : ?Principal;
+		login_state : ?Text;
 	};
 
 	/// A domain the registry serves a canister from. A domain belongs to one
@@ -146,7 +149,9 @@ module {
 				domain_files_error = ?"";
 				domain_files_written_at = ?0;
 				domain_files_checked_at = ?0;
-			}).domain("domain_files", texts(DOMAIN_FILES)).build(),
+				login_canister = ?anyone;
+				login_state = ?"";
+			}).domain("domain_files", texts(DOMAIN_FILES)).domain("login_state", texts(LOGIN_STATES)).build(),
 			Entity.new<CanisterDomain>("canister_domain", func() = canisterDomains(s).values(), "CanisterDomain", "domain").sample({
 				domain = "";
 				canister_id = anyone;
@@ -223,6 +228,7 @@ module {
 
 	let ROLES : [Text] = ["PlatformAdmin", "EngineOwner", "EngineAdmin", "EngineDeveloper"];
 	let DOMAIN_FILES : [Text] = ["pending", "synced", "unsupported", "busy", "governed", "failed"];
+	let LOGIN_STATES : [Text] = ["pending", "confirmed", "not_listed", "governed", "refused", "unreadable"];
 	let STATUSES : [Text] = ["open", "adopted", "executed", "failed", "rejected", "expired", "cancelled"];
 
 	func texts(values : [Text]) : [OqlTypes.Value] = Array.map<Text, OqlTypes.Value>(values, func(v) = #text(v));
@@ -233,6 +239,17 @@ module {
 			case (#EngineOwner) "EngineOwner";
 			case (#EngineAdmin) "EngineAdmin";
 			case (#EngineDeveloper) "EngineDeveloper";
+		};
+	};
+
+	func loginStateText(s : Types.LoginState) : Text {
+		switch (s) {
+			case (#pending) "pending";
+			case (#confirmed) "confirmed";
+			case (#notListed) "not_listed";
+			case (#governed) "governed";
+			case (#refused(_)) "refused";
+			case (#unreadable(_)) "unreadable";
 		};
 	};
 
@@ -273,6 +290,8 @@ module {
 							};
 							domain_files_written_at = Option.chain<Types.DomainFiles, Int>(files, func(f) = f.written_at);
 							domain_files_checked_at = Option.chain<Types.DomainFiles, Int>(files, func(f) = f.checked_at);
+							login_canister = Option.chain<Types.LoginCanister, Principal>(record.login, func(l) = l.canister_id);
+							login_state = Option.map<Types.LoginState, Text>(Option.chain<Types.LoginCanister, Types.LoginState>(record.login, func(l) = l.state), loginStateText);
 						}
 					);
 				};
@@ -290,6 +309,8 @@ module {
 						domain_files_error = null;
 						domain_files_written_at = null;
 						domain_files_checked_at = null;
+						login_canister = null;
+						login_state = null;
 					}
 				);
 			};
