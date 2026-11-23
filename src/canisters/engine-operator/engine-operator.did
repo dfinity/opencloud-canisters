@@ -558,6 +558,26 @@ type CanisterMetricsResponse = variant {
 	err : Error;
 };
 
+// canisterLogs argument. A null canister_id is a bad request.
+type CanisterLogsArgs = record { canister_id : opt principal };
+
+// One log entry (mirrors the management canister's canister_log_record).
+// content is the raw bytes the canister printed, usually UTF-8.
+type CanisterLogRecord = record {
+	idx : opt nat64;
+	timestamp_nanos : opt nat64;
+	content : opt blob;
+};
+
+// canisterLogs result: the newest log entries that fit the reply size limit,
+// oldest first.
+type CanisterLogsResult = record { records : opt vec CanisterLogRecord };
+
+type CanisterLogsResponse = variant {
+	ok : CanisterLogsResult;
+	err : Error;
+};
+
 type GetCaffeineSettingsResult = record { settings : opt CaffeineSettings };
 
 // --- Caffeine integration ---
@@ -1149,6 +1169,10 @@ service : (opt InitArgs) -> {
 	// Any engine member; a non-member gets err = Unauthorized, a null
 	// canister_id gets err = BadRequest.
 	canisterMetrics : (CanisterMetricsArgs) -> (CanisterMetricsResponse) composite_query;
+	// Any engine member; a non-member gets err = Unauthorized, a null
+	// canister_id gets err = BadRequest. The operator reads the log as a
+	// subnet admin, so the canister's log_visibility does not apply.
+	canisterLogs : (CanisterLogsArgs) -> (CanisterLogsResponse) composite_query;
 
 	// Protected canisters: mark / unmark canisters whose sole controller is
 	// this operator. Both are governed actions — an EngineAdmin caller must

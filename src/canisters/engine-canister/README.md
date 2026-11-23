@@ -1902,8 +1902,8 @@ while the engine still names the operator that gave it.
 
 Gating on this canister's ACL instead would be wrong, and the reason
 is worth recording. That ACL doubles as the engine's **subnet-admin
-set** — owner plus whoever was added through
-`PATCH /v1/engines/{id}/subnet-admins` — which is a different and more
+set** — owner plus the engine's operator and whoever a platform admin
+adds with `updateSubnetAdmins` — which is a different and more
 privileged population than the console's team admins. Nothing syncs
 the two. So an ACL gate would grant renaming to subnet admins who are
 not team members and withhold it from team admins who are not subnet

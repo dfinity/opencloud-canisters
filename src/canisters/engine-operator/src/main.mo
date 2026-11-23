@@ -2503,6 +2503,41 @@ shared actor class EngineOperator(
 		};
 	};
 
+	/// Report the newest entries of a canister's log that fit the reply size
+	/// limit, oldest entry first. Any engine member may
+	/// call it; a non-member gets `#err(#Unauthorized)`, and a `null`
+	/// `canister_id` or the operator's own id is a `#BadRequest`. The
+	/// operator reads the log as a subnet admin, so the canister's
+	/// `log_visibility` does not apply.
+	public shared composite query ({ caller }) func canisterLogs(args : Types.CanisterLogsArgs) : async Types.Result<Types.CanisterLogsResult> {
+		if (not acl.isMember(members, caller)) {
+			return #err(#Unauthorized);
+		};
+		switch (args.canister_id) {
+			case null #err(#BadRequest("canister_id is required"));
+			case (?canisterId) {
+				if (canisterId == selfId) return #err(#BadRequest("the operator is not an app canister"));
+				try {
+					let logs = await Management.managementQuery.fetch_canister_logs({
+						canister_id = canisterId;
+					});
+					#ok({
+						records = ?Array.map<Management.CanisterLogRecord, Types.CanisterLogRecord>(
+							logs.canister_log_records,
+							func(r) = {
+								idx = ?r.idx;
+								timestamp_nanos = ?r.timestamp_nanos;
+								content = ?r.content;
+							}
+						);
+					});
+				} catch (e) {
+					#err(#Internal(Error.message(e)));
+				};
+			};
+		};
+	};
+
 	// --- protected canisters --------------------------------------------
 	//
 	// A protected canister is one whose SOLE controller is this operator.

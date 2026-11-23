@@ -102,6 +102,24 @@ module {
 
 	public type CanisterMetricsResult = { cycles_consumed : CyclesConsumed };
 
+	// --- fetch_canister_logs -----------------------------------------------
+	//
+	// The optional `filter` is not declared: the replica reads its absence
+	// as no filter and returns the newest entries that fit its reply size
+	// limit.
+
+	public type FetchCanisterLogsArgs = { canister_id : Principal };
+
+	public type CanisterLogRecord = {
+		idx : Nat64;
+		timestamp_nanos : Nat64;
+		content : Blob;
+	};
+
+	public type FetchCanisterLogsResult = {
+		canister_log_records : [CanisterLogRecord];
+	};
+
 	// --- stop_canister / delete_canister -----------------------------------
 	//
 	// Backing the `delete_canisters` governed action. A canister must be
@@ -245,6 +263,7 @@ module {
 		list_canisters : composite query () -> async ListCanistersResult;
 		canister_status : composite query CanisterStatusArgs -> async CanisterStatusResult;
 		canister_metrics : composite query CanisterMetricsArgs -> async CanisterMetricsResult;
+		fetch_canister_logs : composite query FetchCanisterLogsArgs -> async FetchCanisterLogsResult;
 	};
 
 	public let managementQuery : ManagementQuery = actor ("aaaaa-aa");

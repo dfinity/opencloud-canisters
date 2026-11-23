@@ -578,6 +578,22 @@ module {
 	/// the wrapper convention; the operator populates them all.
 	public type CanisterMetricsResult = { cycles_consumed : ?CyclesConsumed };
 
+	/// `canisterLogs` argument — the canister whose logs to read.
+	public type CanisterLogsArgs = { canister_id : ?Principal };
+
+	/// One entry of a canister's log (mirrors the management canister's
+	/// `canister_log_record`). `content` is the raw bytes the canister
+	/// printed, usually UTF-8.
+	public type CanisterLogRecord = {
+		idx : ?Nat64;
+		timestamp_nanos : ?Nat64;
+		content : ?Blob;
+	};
+
+	/// `canisterLogs` result — the newest log entries that fit the reply
+	/// size limit, oldest first.
+	public type CanisterLogsResult = { records : ?[CanisterLogRecord] };
+
 	// --- protected canisters ---------------------------------------------
 	//
 	// A protected canister is one whose SOLE controller is this operator.

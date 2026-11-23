@@ -38,7 +38,7 @@ wasm it built, the bytes OpenCloud deploys.
 ## Checking the wasm
 
 The build is reproducible: these folders build to the released wasm, byte for
-byte. On x86_64 Linux with Node.js, rustup, curl and jq:
+byte. On x86_64 Linux with Node.js, rustup, curl, jq and GNU gzip:
 
 ```bash
 scripts/install-tools.sh     # icp-cli, ic-wasm and mops, at the release build's versions
@@ -55,6 +55,13 @@ under Cargo's home, which the release build has at `/opt/rust/cargo`:
 `scripts/verify.sh` maps yours onto it with `--remap-path-prefix`, which a
 plain `icp build proxy-canister` does not, so that build differs in those
 strings.
+
+The engine-operator's wasm is gzipped (`compress` in [`icp.yaml`](icp.yaml)),
+to fit the one message the engine canister takes it in. Its hash in
+`release.json` is the gzipped file's, as `getOperatorWasmHash` and each
+operator's module hash are. The release build gzips with GNU gzip, as Ubuntu
+ships it; another gzip (BusyBox, pigz, macOS) may write different bytes for
+the same module.
 
 `scripts/test.sh` runs the Motoko unit tests and the proxy canister's Rust unit
 tests. The integration tests, which run the canisters on PocketIC, stay in the

@@ -588,6 +588,17 @@ the reply is not certified. A composite query can only inspect canisters
 hosted on the operator's own subnet, which is exactly the fleet these
 methods target.
 
+### Canister logs
+
+`canisterLogs` forwards to the management canister's `fetch_canister_logs`
+the same way, with the same authorization. On a cloud engine a subnet admin
+can read the log of every canister, so the canister's `log_visibility` does
+not apply: every engine member can read every canister's log, except the
+operator's own log, which is a `#BadRequest`. The reply is
+the newest entries that fit the replica's reply size limit, oldest entry
+first, so older entries the canister still keeps can be missing. Each
+`content` is the raw bytes the canister printed, usually UTF-8.
+
 ### Who created a canister
 
 `canisterStatus` also returns `created_by`: the caller of the
@@ -1017,7 +1028,10 @@ gate (`./local-env/manage.sh tool lint`):
 
 There is one operator per live engine. The engine canister's roll-out
 upgrades them to the wasm it holds, which each release's deploy uploads, on
-dev and on mainnet. See
+dev and on mainnet. That wasm is gzipped by the build (`compress` in
+`icp.yaml`), so that the one message that uploads it and the one call that
+installs it can carry it: an operator's module hash is the gzipped file's.
+See
 [`docs/ai/backend/canister-deploy.md`](../../../docs/ai/backend/canister-deploy.md#upgrading-the-engine-operator-fleet).
 
 ## License

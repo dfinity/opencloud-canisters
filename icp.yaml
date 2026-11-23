@@ -22,6 +22,9 @@ canisters:
         main: src/canisters/engine-operator/src/main.mo
         args: '--default-persistent-actors --enhanced-migration src/canisters/engine-operator/src/migrations'
         shrink: true
+        # Gzipped: the engine canister takes this wasm in one message, which
+        # carries 2 MiB. The released wasm is the gzipped file.
+        compress: true
         candid: ./src/canisters/engine-operator/engine-operator.did
         metadata:
           - name: 'motoko:version'
