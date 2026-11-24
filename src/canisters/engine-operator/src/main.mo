@@ -12,6 +12,7 @@ import Iter "mo:core/Iter";
 import InternetComputer "mo:core/InternetComputer";
 import List "mo:core/List";
 import Map "mo:core/Map";
+import Nat "mo:core/Nat";
 import Nat64 "mo:core/Nat64";
 import Option "mo:core/Option";
 import Principal "mo:core/Principal";
@@ -29,6 +30,7 @@ import Prim "mo:⛔";
 
 import Acl "./Acl";
 import Acme "./Acme";
+import AppRecords "./AppRecords";
 import ApiDoc "./ApiDoc";
 import Actions "./Actions";
 import Caffeine "./Caffeine";
@@ -129,6 +131,12 @@ shared actor class EngineOperator(
 	// A name for each principal, member or not, from the `AddPrincipalNames`
 	// migration (see `Names.mo`). Kept when the principal leaves the team.
 	let principalNames : Names.Names;
+
+	// Which canisters form an app and how the console shows it, from the
+	// `AddAppRecords` migration (see `AppRecords.mo`). Only the operator
+	// writes it, after checking the caller, where the `__META_*` variables
+	// it replaces are whatever a canister's controllers set.
+	let appRecords : AppRecords.State;
 
 	// All-in-one node config — what a node needs to run its `ic-gateway` and
 	// terminate TLS for the engine. Added by the `AddNodeConfig` migration.
@@ -519,6 +527,377 @@ shared actor class EngineOperator(
 	/// badge, which a name could copy.
 	func nameable(p : Principal) : Bool {
 		not Principal.isAnonymous(p) and p != selfId and p != Principal.fromActor(Management.management) and ?p != engineCanister;
+	};
+
+	// --- app records ---
+	//
+	// Which canisters form an app, its name, main canister, links and icon
+	// (see `AppRecords.mo`). The operator writes them after checking the
+	// caller, so the console takes them as they are. It used to read them
+	// from `__META_*` variables that whoever controls a canister can set, and
+	// had to compare controllers to decide whether to believe them.
+
+	func creatorOf(id : Principal) : ?Principal = Map.get(canisterCreators, Principal.compare, id);
+
+	func nowNat64() : Nat64 = Nat64.fromIntWrap(Time.now());
+
+	/// The canisters whose rights a write on `keys` and `canisters` needs:
+	/// each canister, and the main canister of each app (every canister of an
+	/// app with none).
+	func rightsNeeded(keys : [Text], canisters : [Principal]) : [Principal] {
+		let needed = Set.empty<Principal>();
+		for (c in canisters.vals()) Set.add(needed, Principal.compare, c);
+		for (key in keys.vals()) {
+			switch (Map.get(appRecords.apps, Text.compare, key)) {
+				case (?app) switch (app.main_canister) {
+					case (?m) Set.add(needed, Principal.compare, m);
+					case null for (c in AppRecords.membersOf(appRecords, key).vals()) Set.add(needed, Principal.compare, c);
+				};
+				case null ();
+			};
+		};
+		Iter.toArray(Set.values(needed));
+	};
+
+	/// Why `caller` may not write the apps `keys` and put `canisters` into
+	/// one, or `null` when it may. The owner, admins and the platform admin
+	/// may always. Another member, or Caffeine, may when it controls each
+	/// canister and the main canister of each app (every canister of one
+	/// without a main): what it could change anyway. Caffeine needs no
+	/// controller read for a canister it created through this operator. The
+	/// awaits let the role and the apps change, so both are checked again
+	/// after them.
+	func appWriteRefusal(caller : Principal, keys : [Text], canisters : [Principal]) : async* ?Types.Result<()> {
+		if (canManageCanisterDomains(caller)) return null;
+		let caffeine = Caffeine.isAuthorized(caller);
+		if (not caffeine and not acl.isMember(members, caller)) return ?#err(#Unauthorized);
+		let needed = rightsNeeded(keys, canisters);
+		for (c in needed.vals()) {
+			if (not (caffeine and creatorOf(c) == ?caller)) {
+				switch (await Management.controllersOf(c)) {
+					case (#ok(controllers)) {
+						if (not Array.any<Principal>(controllers, func(p) = p == caller)) return ?#err(#Unauthorized);
+					};
+					case (#err(e)) return ?#err(#Internal("could not read the controllers of " # Principal.toText(c) # ": " # Types.errorText(e)));
+				};
+			};
+		};
+		if (not caffeine and not acl.isMember(members, caller)) return ?#err(#Unauthorized);
+		for (c in rightsNeeded(keys, canisters).vals()) {
+			if (not Array.any<Principal>(needed, func(p) = p == c)) {
+				return ?#err(#BadRequest("the app changed while the operator checked it; try again"));
+			};
+		};
+		null;
+	};
+
+	/// Why one of `canisters` cannot be in an app, or `null`: the operator
+	/// itself, or a canister not on this engine. A record proves nothing
+	/// here: a canister can migrate off the engine after it was recorded.
+	/// `EngineCallers` caches each yes for an hour.
+	func appCanisterRefusal(canisters : [Principal]) : async* ?Types.Result<()> {
+		for (c in canisters.vals()) {
+			if (c == selfId) return ?#err(#BadRequest("the operator is not an app canister"));
+			switch (await EngineCallers.verify(engineCallers, c, Prim.canisterSubnet())) {
+				case (#sameEngine) ();
+				case (#other) return ?#err(#BadRequest(Principal.toText(c) # " is not a canister on this engine"));
+				case (#unknown(message)) return ?#err(#Internal("could not check " # Principal.toText(c) # ": " # message));
+			};
+		};
+		null;
+	};
+
+	/// The apps a write listing `canisters` under `key` touches: `key`, and the
+	/// apps those canisters leave.
+	func appsTouched(key : Text, canisters : [Principal]) : [Text] {
+		let keys = List.singleton<Text>(key);
+		for (id in canisters.vals()) {
+			switch (AppRecords.appOf(appRecords, id)) {
+				case (?other) if (other != key and not List.contains(keys, Text.equal, other)) List.add(keys, other);
+				case null ();
+			};
+		};
+		List.toArray(keys);
+	};
+
+	/// Every app on the engine, the canisters named outside any app, and the
+	/// requests waiting for an owner or admin. Members and Caffeine.
+	public shared query ({ caller }) func getApps() : async Types.Result<Types.GetAppsResult> {
+		if (not acl.isMember(members, caller) and not Caffeine.isAuthorized(caller)) return #err(#Unauthorized);
+		#ok(AppRecords.view(appRecords));
+	};
+
+	/// Write the app `key` as given: its fields, its whole list of canisters
+	/// and its main canister. The canisters' `__META_*` variables are ignored
+	/// for it from then on. See `appWriteRefusal` for who may.
+	public shared ({ caller }) func setApp(args : Types.SetAppArgs) : async Types.Result<()> {
+		// Before the engine check below, which costs the operator a call.
+		if (not acl.isMember(members, caller) and not Caffeine.isAuthorized(caller)) return #err(#Unauthorized);
+		let key = switch (AppRecords.cleanText(args.key, "key", AppRecords.MAX_KEY_CHARS)) {
+			case (#ok(?k)) k;
+			case (#ok(null)) return #err(#BadRequest("key is required"));
+			case (#err(m)) return #err(#BadRequest(m));
+		};
+		let listed = Option.get(args.canisters, []);
+		if (listed.size() > AppRecords.MAX_CANISTERS_PER_APP) {
+			return #err(#BadRequest("an app holds at most " # Nat.toText(AppRecords.MAX_CANISTERS_PER_APP) # " canisters"));
+		};
+		let appMembers = List.empty<AppRecords.Member>();
+		for (m in listed.vals()) {
+			let ?id = m.canister_id else return #err(#BadRequest("every canister needs a canister_id"));
+			List.add(appMembers, { canister = id; name = m.name });
+		};
+		let ids = Array.map<AppRecords.Member, Principal>(List.toArray(appMembers), func(m) = m.canister);
+		switch (await* appCanisterRefusal(ids)) {
+			case (?refusal) return refusal;
+			case null ();
+		};
+		// The apps the canisters leave need the same right as the one they join.
+		let keys = appsTouched(key, ids);
+		switch (await* appWriteRefusal(caller, keys, ids)) {
+			case (?refusal) return refusal;
+			case null ();
+		};
+		// The awaits let a listed canister move into another app, which was not checked.
+		for (k in appsTouched(key, ids).vals()) {
+			if (not Array.any<Text>(keys, func(c) = c == k)) {
+				return #err(#BadRequest("the apps changed while the operator checked them; try again"));
+			};
+		};
+		let fields : AppRecords.Fields = {
+			name = args.name;
+			base_url = args.base_url;
+			open_url = args.open_url;
+			icon_path = args.icon_path;
+			site_protection_secret_path = args.site_protection_secret_path;
+			caffeine_chat_url = args.caffeine_chat_url;
+			description = args.description;
+		};
+		switch (AppRecords.setApp(appRecords, key, fields, List.toArray(appMembers), args.main_canister, creatorOf, caller, nowNat64())) {
+			case (#ok(())) #ok(());
+			case (#err(m)) #err(#BadRequest(m));
+		};
+	};
+
+	/// Drop the app `key`; its canisters belong to no app afterwards. The
+	/// same right as `setApp` on it.
+	public shared ({ caller }) func removeApp(args : Types.RemoveAppArgs) : async Types.Result<()> {
+		let key = switch (AppRecords.cleanText(args.key, "key", AppRecords.MAX_KEY_CHARS)) {
+			case (#ok(?k)) k;
+			case (#ok(null)) return #err(#BadRequest("key is required"));
+			case (#err(m)) return #err(#BadRequest(m));
+		};
+		if (not Map.containsKey(appRecords.apps, Text.compare, key)) return #err(#NotFound);
+		switch (await* appWriteRefusal(caller, [key], [])) {
+			case (?refusal) return refusal;
+			case null ();
+		};
+		ignore AppRecords.removeApp(appRecords, key);
+		#ok(());
+	};
+
+	/// Take canisters out of their apps and forget their records and
+	/// requests: a reclaimed draft, a canister moved elsewhere. Whoever
+	/// controls each canister (Caffeine: or created it here), the owner,
+	/// admins and the platform admin.
+	public shared ({ caller }) func releaseCanisters(args : Types.ReleaseCanistersArgs) : async Types.Result<()> {
+		let ?ids = args.canister_ids else return #err(#BadRequest("canister_ids is required"));
+		if (ids.size() > AppRecords.MAX_IMPORT_BATCH) {
+			return #err(#BadRequest("at most " # Nat.toText(AppRecords.MAX_IMPORT_BATCH) # " canisters per call"));
+		};
+		switch (await* appWriteRefusal(caller, [], ids)) {
+			case (?refusal) return refusal;
+			case null ();
+		};
+		AppRecords.release(appRecords, ids, creatorOf, caller, nowNat64());
+		#ok(());
+	};
+
+	/// Import what the canisters' `__META_*` variables ask for, while `icp
+	/// deploy` and Caffeine still write them: the operator reads them itself
+	/// and accepts them when the app's canisters agree, the rule the console
+	/// used to apply (`AppRecords.disagreement`). The rest waits as requests
+	/// for an owner or admin (`resolveAppRequest`). Any member.
+	public shared ({ caller }) func importAppRecords(args : Types.ImportAppRecordsArgs) : async Types.Result<Types.ImportAppRecordsResult> {
+		if (not acl.isMember(members, caller)) return #err(#Unauthorized);
+		let ?ids = args.canister_ids else return #err(#BadRequest("canister_ids is required"));
+		if (ids.size() > AppRecords.MAX_IMPORT_BATCH) {
+			return #err(#BadRequest("at most " # Nat.toText(AppRecords.MAX_IMPORT_BATCH) # " canisters per call"));
+		};
+		let observed = Map.empty<Principal, AppRecords.Observation>();
+		let failures = List.empty<Types.ImportFailure>();
+		// Only canisters on this engine: the operator can read the status of a canister elsewhere that lists it as a controller.
+		let onEngine = await* canistersOnEngine(ids, failures);
+		await* observeCanisters(onEngine, observed, failures);
+		// The rule weighs every canister of an app a newcomer asks to join, and of an imported app an observed member belongs to.
+		let others = List.empty<Principal>();
+		let addMembers = func(k : Text) {
+			for (c in AppRecords.membersOf(appRecords, k).vals()) {
+				if (not Map.containsKey(observed, Principal.compare, c) and not List.contains(others, Principal.equal, c) and List.size(others) < AppRecords.MAX_IMPORT_MEMBER_READS) List.add(others, c);
+			};
+		};
+		for (o in Map.values(observed)) {
+			switch (AppRecords.appOf(appRecords, o.canister)) {
+				case (?k) addMembers(k);
+				case null ();
+			};
+			switch (o.seen) {
+				case (#status(s)) switch (AppRecords.claimOf(s.vars)) {
+					case (?{ key = ?k }) addMembers(k);
+					case _ ();
+				};
+				case (#gone) ();
+			};
+		};
+		// The same engine check as the canisters asked about: a member that moved off the engine, or one refused above, is not read.
+		// Left unread, it holds any change to its app as a request for an owner or admin. Its check is not the caller's failure.
+		if (List.size(others) > 0) {
+			let membersHere = await* canistersOnEngine(List.toArray(others), List.empty<Types.ImportFailure>());
+			await* observeCanisters(membersHere, observed, failures);
+		};
+		// The awaits let the role change.
+		if (not acl.isMember(members, caller)) return #err(#Unauthorized);
+		let outcome = AppRecords.applyImport(appRecords, Iter.toArray(Map.values(observed)), selfId, creatorOf, caller, nowNat64());
+		for ((c, reason) in outcome.failed.vals()) List.add(failures, { canister_id = c; reason });
+		#ok({
+			accepted = ?outcome.accepted;
+			pending = ?outcome.pending;
+			released = ?outcome.released;
+			failed = ?List.toArray(failures);
+		});
+	};
+
+	/// The canisters of `ids` on this engine, the checks out together. The rest
+	/// go to `failures`.
+	func canistersOnEngine(ids : [Principal], failures : List.List<Types.ImportFailure>) : async* [Principal] {
+		let checks = List.empty<(Principal, async EngineCallers.Verdict)>();
+		for (id in ids.vals()) {
+			if (id != selfId) List.add(checks, (id, EngineCallers.verify(engineCallers, id, Prim.canisterSubnet())));
+		};
+		let here = List.empty<Principal>();
+		for ((id, check) in List.values(checks)) {
+			switch (await check) {
+				case (#sameEngine) List.add(here, id);
+				case (#other) List.add(failures, { canister_id = id; reason = "not a canister on this engine" });
+				case (#unknown(message)) List.add(failures, { canister_id = id; reason = "could not check it: " # message });
+			};
+		};
+		List.toArray(here);
+	};
+
+	/// Read each canister's variables and controllers into `into`, the calls
+	/// out together. A canister the management canister does not know is
+	/// `#gone`; another failure is reported and the canister left out.
+	func observeCanisters(
+		ids : [Principal],
+		into : Map.Map<Principal, AppRecords.Observation>,
+		failures : List.List<Types.ImportFailure>
+	) : async* () {
+		let scheduled = Set.empty<Principal>();
+		let calls = List.empty<(Principal, async Management.CanisterStatusResult)>();
+		for (id in ids.vals()) {
+			if (id != selfId and not Map.containsKey(into, Principal.compare, id) and not Set.contains(scheduled, Principal.compare, id)) {
+				Set.add(scheduled, Principal.compare, id);
+				List.add(calls, (id, Management.management.canister_status({ canister_id = id })));
+			};
+		};
+		for ((id, call) in List.values(calls)) {
+			try {
+				let s = await call;
+				Map.add(
+					into,
+					Principal.compare,
+					id,
+					{
+						canister = id;
+						seen = #status({
+							vars = s.settings.environment_variables;
+							controllers = s.settings.controllers;
+						});
+					}
+				);
+			} catch (e) {
+				let message = Error.message(e);
+				if (Text.contains(Text.toLower(message), #text "not found")) {
+					Map.add(into, Principal.compare, id, { canister = id; seen = #gone });
+				} else {
+					List.add(failures, { canister_id = id; reason = message });
+				};
+			};
+		};
+	};
+
+	/// Write the suite `key`: its name, its whole list of apps and its links.
+	/// The same right as `setApp` on every app it lists and every app it held.
+	public shared ({ caller }) func setSuite(args : Types.SetSuiteArgs) : async Types.Result<()> {
+		if (not acl.isMember(members, caller) and not Caffeine.isAuthorized(caller)) return #err(#Unauthorized);
+		let key = switch (AppRecords.cleanText(args.key, "key", AppRecords.MAX_KEY_CHARS)) {
+			case (#ok(?k)) k;
+			case (#ok(null)) return #err(#BadRequest("key is required"));
+			case (#err(m)) return #err(#BadRequest(m));
+		};
+		let apps = Option.get(args.apps, []);
+		if (apps.size() > AppRecords.MAX_APPS_PER_SUITE) {
+			return #err(#BadRequest("a suite holds at most " # Nat.toText(AppRecords.MAX_APPS_PER_SUITE) # " apps"));
+		};
+		let keys = suiteKeys(key, apps);
+		switch (await* appWriteRefusal(caller, keys, [])) {
+			case (?refusal) return refusal;
+			case null ();
+		};
+		if (suiteChanged(key, apps, keys)) return #err(#BadRequest("the suite changed while the operator checked it; try again"));
+		switch (AppRecords.setSuite(appRecords, key, args.name, apps, args.base_url, args.icon_path, caller, nowNat64())) {
+			case (#ok(())) #ok(());
+			case (#err(m)) #err(#BadRequest(m));
+		};
+	};
+
+	/// Drop the suite `key`; its apps stay. The same right as `setSuite`.
+	public shared ({ caller }) func removeSuite(args : Types.RemoveSuiteArgs) : async Types.Result<()> {
+		if (not acl.isMember(members, caller) and not Caffeine.isAuthorized(caller)) return #err(#Unauthorized);
+		// Cleaned as `setSuite` cleans it, so the key it wrote finds the suite.
+		let key = switch (AppRecords.cleanText(args.key, "key", AppRecords.MAX_KEY_CHARS)) {
+			case (#ok(?k)) k;
+			case (#ok(null)) return #err(#BadRequest("key is required"));
+			case (#err(m)) return #err(#BadRequest(m));
+		};
+		if (not Map.containsKey(appRecords.suites, Text.compare, key)) return #err(#NotFound);
+		let keys = suiteKeys(key, []);
+		switch (await* appWriteRefusal(caller, keys, [])) {
+			case (?refusal) return refusal;
+			case null ();
+		};
+		if (suiteChanged(key, [], keys)) return #err(#BadRequest("the suite changed while the operator checked it; try again"));
+		ignore AppRecords.removeSuite(appRecords, key);
+		#ok(());
+	};
+
+	/// The apps a write on the suite `key` touches: `apps`, and the ones it holds now.
+	func suiteKeys(key : Text, apps : [Text]) : [Text] {
+		let current = switch (Map.get(appRecords.suites, Text.compare, key)) {
+			case (?suite) suite.apps;
+			case null [];
+		};
+		Array.concat<Text>(apps, Array.filter<Text>(current, func(a) = not Array.any<Text>(apps, func(b) = a == b)));
+	};
+
+	/// Whether the suite `key` took in an app outside `checked` while the
+	/// operator awaited the controller reads: that app's right was not checked.
+	func suiteChanged(key : Text, apps : [Text], checked : [Text]) : Bool {
+		Array.any<Text>(suiteKeys(key, apps), func(k) = not Array.any<Text>(checked, func(c) = c == k));
+	};
+
+	/// Accept or deny the requests that ask to join the app `key`. Accepted,
+	/// those canisters join it; denied, they stay denied until their
+	/// variables change. Owner, admins, platform admin.
+	public shared ({ caller }) func resolveAppRequest(args : Types.ResolveAppRequestArgs) : async Types.Result<()> {
+		if (not canManageCanisterDomains(caller)) return #err(#Unauthorized);
+		let ?key = args.key else return #err(#BadRequest("key is required"));
+		let ?accept = args.accept else return #err(#BadRequest("accept is required"));
+		switch (AppRecords.resolve(appRecords, key, accept, creatorOf, caller, nowNat64())) {
+			case (#ok(_)) #ok(());
+			case (#err(m)) #err(#BadRequest(m));
+		};
 	};
 
 	// --- permission reads ---
@@ -2684,6 +3063,7 @@ shared actor class EngineOperator(
 		for (id in outcome.deleted.vals()) {
 			ignore protectedApi.remove(protectedCanisters, id);
 			Map.remove(canisterCreators, Principal.compare, id);
+			AppRecords.release(appRecords, [id], creatorOf, selfId, nowNat64());
 			forgetCanister<system>(id);
 		};
 		outcome.result;

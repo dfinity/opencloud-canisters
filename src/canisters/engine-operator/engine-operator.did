@@ -222,6 +222,121 @@ type SetSignInCanisterArgs = record {
 type GetCanisterRegistryResult = record { canisters : opt vec CanisterRecord };
 type GetCanisterRegistryResponse = variant { ok : GetCanisterRegistryResult; err : Error };
 
+// --- App records ---
+// Which canisters form an app, its name, main canister, links and icon: what
+// the console used to read from each canister's __META_* variables. Only the
+// operator writes them, after checking the caller.
+
+// direct: written with setApp; the canisters' variables are ignored from then
+// on. imported: built from the variables by importAppRecords.
+type AppSource = variant { direct; imported };
+
+// A canister of an app and its own name ("Frontend").
+type AppCanister = record { canister_id : opt principal; name : opt text };
+
+// The whole record: canisters replaces the app's list, a field left out
+// clears it. main_canister must be one of canisters.
+type SetAppArgs = record {
+	key : opt text;
+	name : opt text;
+	canisters : opt vec AppCanister;
+	main_canister : opt principal;
+	base_url : opt text;
+	open_url : opt text;
+	icon_path : opt text;
+	site_protection_secret_path : opt text;
+	caffeine_chat_url : opt text;
+	description : opt text;
+};
+
+type App = record {
+	key : opt text;
+	name : opt text;
+	canisters : opt vec AppCanister;
+	main_canister : opt principal;
+	base_url : opt text;
+	open_url : opt text;
+	icon_path : opt text;
+	site_protection_secret_path : opt text;
+	caffeine_chat_url : opt text;
+	description : opt text;
+	source : opt AppSource;
+	updated_by : opt principal;
+	updated_at : opt nat64;
+};
+
+// What a canister's variables ask for when the import could not accept it:
+// key is the app it asks to join, name that app's name, canister_name its own.
+type AppRequest = record {
+	canister_id : opt principal;
+	key : opt text;
+	name : opt text;
+	canister_name : opt text;
+	main : opt bool;
+	base_url : opt text;
+	open_url : opt text;
+	icon_path : opt text;
+	site_protection_secret_path : opt text;
+	caffeine_chat_url : opt text;
+	description : opt text;
+	reason : opt text;
+	denied : opt bool;
+	seen_at : opt nat64;
+};
+
+// Apps shown together under one name. apps holds app keys; an app belongs to
+// one suite at most.
+type AppSuite = record {
+	key : opt text;
+	name : opt text;
+	apps : opt vec text;
+	base_url : opt text;
+	icon_path : opt text;
+	updated_by : opt principal;
+	updated_at : opt nat64;
+};
+
+// The whole suite: apps replaces its list, a field left out clears it.
+type SetSuiteArgs = record {
+	key : opt text;
+	name : opt text;
+	apps : opt vec text;
+	base_url : opt text;
+	icon_path : opt text;
+};
+
+type RemoveSuiteArgs = record { key : opt text };
+
+// canisters: the canisters outside any app the operator keeps an entry for:
+// named alone, waiting, or taken out of an app with setApp.
+type GetAppsResult = record {
+	apps : opt vec App;
+	canisters : opt vec AppCanister;
+	requests : opt vec AppRequest;
+	suites : opt vec AppSuite;
+};
+
+type GetAppsResponse = variant { ok : GetAppsResult; err : Error };
+
+type RemoveAppArgs = record { key : opt text };
+
+type ReleaseCanistersArgs = record { canister_ids : opt vec principal };
+
+type ImportAppRecordsArgs = record { canister_ids : opt vec principal };
+
+type ImportFailure = record { canister_id : principal; reason : text };
+
+type ImportAppRecordsResult = record {
+	accepted : opt vec principal;
+	pending : opt vec principal;
+	released : opt vec principal;
+	failed : opt vec ImportFailure;
+};
+
+type ImportAppRecordsResponse = variant { ok : ImportAppRecordsResult; err : Error };
+
+type ResolveAppRequestArgs = record { key : opt text; accept : opt bool };
+
 // --- All-in-one node config ---
 // What an all-in-one node needs to run its ic-gateway and terminate TLS for
 // the engine: the base domains it serves, a DNS provider API (used for the
@@ -1058,6 +1173,25 @@ service : (opt InitArgs) -> {
 	// names sign in through: an app serving no ii-derivation-origin has its
 	// domains added to that list too. Owner, admins, platform admin.
 	setSignInCanister : (SetSignInCanisterArgs) -> (UnitResult);
+
+	// App records. getApps: members and Caffeine. setApp, removeApp: the owner,
+	// admins and the platform admin; another member, or Caffeine, that controls
+	// each canister and the app's main canister (Caffeine: or created it here).
+	// releaseCanisters: whoever controls each canister (Caffeine: or created
+	// it here), and the owner, admins and platform admin. importAppRecords (any member)
+	// reads the canisters' __META_* variables and accepts them when the app's
+	// canisters agree; the rest waits for resolveAppRequest (owner, admins,
+	// platform admin).
+	getApps : () -> (GetAppsResponse) query;
+	setApp : (SetAppArgs) -> (UnitResult);
+	removeApp : (RemoveAppArgs) -> (UnitResult);
+	releaseCanisters : (ReleaseCanistersArgs) -> (UnitResult);
+	importAppRecords : (ImportAppRecordsArgs) -> (ImportAppRecordsResponse);
+	resolveAppRequest : (ResolveAppRequestArgs) -> (UnitResult);
+	// Suites: apps shown together. setSuite, removeSuite: the same right as
+	// setApp on every app the suite lists or held.
+	setSuite : (SetSuiteArgs) -> (UnitResult);
+	removeSuite : (RemoveSuiteArgs) -> (UnitResult);
 
 	// All-in-one node config: what a node needs to run its ic-gateway and
 	// terminate TLS. None of this touches the certified

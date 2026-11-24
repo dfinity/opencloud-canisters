@@ -381,6 +381,121 @@ module {
 
 	public type GetCanisterRegistryResult = { canisters : ?[CanisterRecord] };
 
+	// --- app records ------------------------------------------------------
+	//
+	// Which canisters form an app, its name, main canister, links and icon:
+	// what the console used to read from each canister's `__META_*`
+	// variables (see `AppRecords.mo`).
+
+	/// `#direct`: written with `setApp`, and the canisters' variables are
+	/// ignored from then on. `#imported`: built from the variables, and
+	/// rebuilt when they change.
+	public type AppSource = { #direct; #imported };
+
+	/// A canister of an app and its own name ("Frontend").
+	public type AppCanister = { canister_id : ?Principal; name : ?Text };
+
+	/// The whole record: `canisters` replaces the app's list, and a field
+	/// left out clears it.
+	public type SetAppArgs = {
+		key : ?Text;
+		name : ?Text;
+		canisters : ?[AppCanister];
+		main_canister : ?Principal;
+		base_url : ?Text;
+		open_url : ?Text;
+		icon_path : ?Text;
+		site_protection_secret_path : ?Text;
+		caffeine_chat_url : ?Text;
+		description : ?Text;
+	};
+
+	public type App = {
+		key : ?Text;
+		name : ?Text;
+		canisters : ?[AppCanister];
+		main_canister : ?Principal;
+		base_url : ?Text;
+		open_url : ?Text;
+		icon_path : ?Text;
+		site_protection_secret_path : ?Text;
+		caffeine_chat_url : ?Text;
+		description : ?Text;
+		source : ?AppSource;
+		updated_by : ?Principal;
+		updated_at : ?Nat64;
+	};
+
+	/// What a canister's variables ask for, when the import could not
+	/// accept it: `key` is the app it asks to join, `name` that app's name
+	/// and `canister_name` its own.
+	public type AppRequest = {
+		canister_id : ?Principal;
+		key : ?Text;
+		name : ?Text;
+		canister_name : ?Text;
+		main : ?Bool;
+		base_url : ?Text;
+		open_url : ?Text;
+		icon_path : ?Text;
+		site_protection_secret_path : ?Text;
+		caffeine_chat_url : ?Text;
+		description : ?Text;
+		reason : ?Text;
+		denied : ?Bool;
+		seen_at : ?Nat64;
+	};
+
+	/// Apps shown together under one name. `apps` holds app keys; an app
+	/// belongs to one suite at most.
+	public type AppSuite = {
+		key : ?Text;
+		name : ?Text;
+		apps : ?[Text];
+		base_url : ?Text;
+		icon_path : ?Text;
+		updated_by : ?Principal;
+		updated_at : ?Nat64;
+	};
+
+	/// The whole suite: `apps` replaces its list, and a field left out
+	/// clears it.
+	public type SetSuiteArgs = {
+		key : ?Text;
+		name : ?Text;
+		apps : ?[Text];
+		base_url : ?Text;
+		icon_path : ?Text;
+	};
+
+	public type RemoveSuiteArgs = { key : ?Text };
+
+	/// `canisters`: the canisters outside any app the operator keeps an entry
+	/// for: named alone, waiting, or taken out of an app with `setApp`.
+	public type GetAppsResult = {
+		apps : ?[App];
+		canisters : ?[AppCanister];
+		requests : ?[AppRequest];
+		suites : ?[AppSuite];
+	};
+
+	public type RemoveAppArgs = { key : ?Text };
+
+	public type ReleaseCanistersArgs = { canister_ids : ?[Principal] };
+
+	public type ImportAppRecordsArgs = { canister_ids : ?[Principal] };
+
+	public type ImportFailure = { canister_id : Principal; reason : Text };
+
+	public type ImportAppRecordsResult = {
+		accepted : ?[Principal];
+		pending : ?[Principal];
+		released : ?[Principal];
+		failed : ?[ImportFailure];
+	};
+
+	public type ResolveAppRequestArgs = { key : ?Text; accept : ?Bool };
+
 	// --- all-in-one node config ------------------------------------------
 	//
 	// What an all-in-one engine node needs to run its `ic-gateway` and
