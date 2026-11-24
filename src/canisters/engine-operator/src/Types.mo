@@ -396,7 +396,9 @@ module {
 	public type AppCanister = { canister_id : ?Principal; name : ?Text };
 
 	/// The whole record: `canisters` replaces the app's list, and a field
-	/// left out clears it.
+	/// left out clears it. `icon` is a picture for the operator to serve at
+	/// `/icons/<its SHA-256 in hex>`, which `icon_path` must then end with; a
+	/// call without one keeps the icons already served.
 	public type SetAppArgs = {
 		key : ?Text;
 		name : ?Text;
@@ -405,10 +407,16 @@ module {
 		base_url : ?Text;
 		open_url : ?Text;
 		icon_path : ?Text;
+		icon : ?Blob;
 		site_protection_secret_path : ?Text;
 		caffeine_chat_url : ?Text;
 		description : ?Text;
 	};
+
+	/// A picture an app's writer gave the operator to serve as its icon.
+	/// `sha256` is the hash of `data`, kept so certifying it again after an
+	/// upgrade costs no hashing.
+	public type AppIcon = { content_type : Text; data : Blob; sha256 : Blob };
 
 	public type App = {
 		key : ?Text;

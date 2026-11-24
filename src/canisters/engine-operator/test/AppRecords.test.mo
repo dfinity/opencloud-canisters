@@ -11,6 +11,7 @@ import Map "mo:core/Map";
 import Nat8 "mo:core/Nat8";
 import Principal "mo:core/Principal";
 import Runtime "mo:core/Runtime";
+import Set "mo:core/Set";
 import Text "mo:core/Text";
 
 import AppRecords "../src/AppRecords";
@@ -520,6 +521,50 @@ do {
 	assert AppRecords.removeSuite(state, "mine");
 	assert not AppRecords.removeSuite(state, "mine");
 	assert state.apps.size() == 2;
+};
+
+// --- icons ----------------------------------------------------------------------------------------------------------------
+
+do {
+	// The picture types the operator serves, told by their first bytes, not by what the writer says.
+	let png : Blob = "\89PNG\0d\0a\1a\0a\00\00\00\0dIHDR";
+	assert AppRecords.iconType(png) == ?"image/png";
+	assert AppRecords.iconType("\ff\d8\ff\e0\00\10JFIF") == ?"image/jpeg";
+	assert AppRecords.iconType("RIFF\24\00\00\00WEBPVP8 ") == ?"image/webp";
+	// SVG could run a script on the operator's origin; a RIFF that is not WebP, a cut PNG and nothing at all are not pictures.
+	assert AppRecords.iconType("<svg xmlns=\"http://www.w3.org/2000/svg\"><script>alert(1)</script></svg>") == null;
+	assert AppRecords.iconType("RIFF\24\00\00\00WAVEfmt ") == null;
+	assert AppRecords.iconType("\89PNG") == null;
+	assert AppRecords.iconType("") == null;
+
+	assert AppRecords.hexOf("\00\0f\a5\ff") == "000fa5ff";
+	assert AppRecords.hexOf("") == "";
+
+	let hash = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+	assert AppRecords.iconHashIn("https://op.icp.net/icons/" # hash) == ?hash;
+	assert AppRecords.iconHashIn("http://op.localhost:8000/icons/" # hash) == ?hash;
+	// Not an operator icon: the app's own path, a short or uppercase hash, more after it.
+	assert AppRecords.iconHashIn("/favicon.svg") == null;
+	assert AppRecords.iconHashIn("https://op.icp.net/icons/abc") == null;
+	assert AppRecords.iconHashIn("https://op.icp.net/icons/" # hash.toUpper()) == null;
+	assert AppRecords.iconHashIn("https://op.icp.net/icons/" # hash # "/x") == null;
+	assert AppRecords.iconHashIn("https://op.icp.net/icons/" # hash # "?v=1") == null;
+
+	// The icons an app or a suite shows are the ones kept.
+	let other = "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210";
+	let state = AppRecords.empty();
+	let withIcon = func(path : Text) : AppRecords.Fields = {
+		noFieldsFor("HR") with icon_path = ?path
+	};
+	assert AppRecords.setApp(state, "HR", withIcon("https://op.icp.net/icons/" # hash), [{ canister = frontend; name = null }], ?frontend, noCreator, alice, 1) == #ok(());
+	assert AppRecords.setApp(state, "Mail", withIcon("/favicon.svg"), [{ canister = solo; name = null }], ?solo, noCreator, alice, 1) == #ok(());
+	assert AppRecords.setSuite(state, "suite", null, ["Mail"], null, ?("https://op.icp.net/icons/" # other), alice, 2) == #ok(());
+	let named = AppRecords.iconsNamed(state);
+	assert named.size() == 2;
+	assert named.contains(hash);
+	assert named.contains(other);
+	assert AppRecords.removeApp(state, "HR");
+	assert not AppRecords.iconsNamed(state).contains(hash);
 };
 
 Debug.print("APP RECORDS OK");

@@ -25,6 +25,7 @@ import Timer "mo:core/Timer";
 
 import CertTree "mo:ic-certification/CertTree";
 import HttpTypes "mo:http-types";
+import Sha256 "mo:sha2/Sha256";
 
 import Prim "mo:⛔";
 
@@ -137,6 +138,11 @@ shared actor class EngineOperator(
 	// writes it, after checking the caller, where the `__META_*` variables
 	// it replaces are whatever a canister's controllers set.
 	let appRecords : AppRecords.State;
+
+	// The pictures apps' writers gave as icons, by the hex of their SHA-256,
+	// from the `AddAppIcons` migration: served at `/icons/<hash>` while an app
+	// or a suite shows one (see `settleIcons`).
+	let appIcons : Map.Map<Text, Types.AppIcon>;
 
 	// All-in-one node config — what a node needs to run its `ic-gateway` and
 	// terminate TLS for the engine. Added by the `AddNodeConfig` migration.
@@ -313,8 +319,13 @@ shared actor class EngineOperator(
 	func allInOne() : Bool = domainsApi.list(baseDomains).size() > 0;
 
 	/// Re-certify what `http_request` serves (see `Http.mo`). Call after any
-	/// change to its inputs: the domains, base domains or engine id.
-	func certifyHttp() = http.setCertifiedDomainData(ct, domainsApi.list(domains), selfId, allInOne(), engineId);
+	/// change to its inputs: the domains, base domains or engine id. Icons are
+	/// certified as they come and go (`setApp`, `settleIcons`); this puts them
+	/// all back after an upgrade.
+	func certifyHttp() {
+		for ((hash, icon) in Map.entries(appIcons)) http.certifyIcon(ct, hash, icon);
+		http.setCertifiedDomainData(ct, domainsApi.list(domains), selfId, allInOne(), engineId);
+	};
 
 	// On every install AND upgrade: certified data does not survive an
 	// upgrade, so the first `http_request` after one would be unverifiable.
@@ -647,6 +658,13 @@ shared actor class EngineOperator(
 			let ?id = m.canister_id else return #err(#BadRequest("every canister needs a canister_id"));
 			List.add(appMembers, { canister = id; name = m.name });
 		};
+		let icon = switch (args.icon) {
+			case (?data) switch (iconOf(data, args.icon_path)) {
+				case (#ok(i)) ?i;
+				case (#err(m)) return #err(#BadRequest(m));
+			};
+			case null null;
+		};
 		let ids = Array.map<AppRecords.Member, Principal>(List.toArray(appMembers), func(m) = m.canister);
 		switch (await* appCanisterRefusal(ids)) {
 			case (?refusal) return refusal;
@@ -674,9 +692,54 @@ shared actor class EngineOperator(
 			description = args.description;
 		};
 		switch (AppRecords.setApp(appRecords, key, fields, List.toArray(appMembers), args.main_canister, creatorOf, caller, nowNat64())) {
-			case (#ok(())) #ok(());
+			case (#ok(())) {
+				switch (icon) {
+					case (?(hash, i)) {
+						Map.add(appIcons, Text.compare, hash, i);
+						http.certifyIcon(ct, hash, i);
+						ct.setCertifiedData();
+					};
+					case null ();
+				};
+				settleIcons();
+				#ok(());
+			};
 			case (#err(m)) #err(#BadRequest(m));
 		};
+	};
+
+	/// The icon `setApp` serves for `data`, by its hash, when `data` is a
+	/// picture it takes and `iconPath` names it.
+	func iconOf(data : Blob, iconPath : ?Text) : { #ok : (Text, Types.AppIcon); #err : Text } {
+		if (data.size() > AppRecords.MAX_ICON_BYTES) {
+			return #err("the icon is larger than " # Nat.toText(AppRecords.MAX_ICON_BYTES / 1024) # " KB");
+		};
+		let ?contentType = AppRecords.iconType(data) else return #err("the icon must be a PNG, JPEG or WebP picture");
+		let sha256 = Sha256.fromBlob(#sha256, data);
+		let hash = AppRecords.hexOf(sha256);
+		let named = switch (iconPath) {
+			case (?p) AppRecords.iconHashIn(p);
+			case null null;
+		};
+		if (named != ?hash) return #err("icon_path must end with " # AppRecords.ICONS_PATH # hash);
+		#ok((hash, { content_type = contentType; data; sha256 }));
+	};
+
+	/// Stop serving the icons no app or suite shows any more. Every app-record
+	/// write ends with it, so the operator keeps at most one icon per app and
+	/// suite, and those of the apps dropped since the last write.
+	func settleIcons() {
+		if (Map.size(appIcons) == 0) return;
+		let named = AppRecords.iconsNamed(appRecords);
+		var dropped = false;
+		for ((hash, icon) in Iter.toArray(Map.entries(appIcons)).vals()) {
+			if (not Set.contains(named, Text.compare, hash)) {
+				Map.remove(appIcons, Text.compare, hash);
+				http.uncertifyIcon(ct, hash, icon);
+				dropped := true;
+			};
+		};
+		if (dropped) ct.setCertifiedData();
 	};
 
 	/// Drop the app `key`; its canisters belong to no app afterwards. The
@@ -693,6 +756,7 @@ shared actor class EngineOperator(
 			case null ();
 		};
 		ignore AppRecords.removeApp(appRecords, key);
+		settleIcons();
 		#ok(());
 	};
 
@@ -710,6 +774,7 @@ shared actor class EngineOperator(
 			case null ();
 		};
 		AppRecords.release(appRecords, ids, creatorOf, caller, nowNat64());
+		settleIcons();
 		#ok(());
 	};
 
@@ -758,6 +823,7 @@ shared actor class EngineOperator(
 		// The awaits let the role change.
 		if (not acl.isMember(members, caller)) return #err(#Unauthorized);
 		let outcome = AppRecords.applyImport(appRecords, Iter.toArray(Map.values(observed)), selfId, creatorOf, caller, nowNat64());
+		settleIcons();
 		for ((c, reason) in outcome.failed.vals()) List.add(failures, { canister_id = c; reason });
 		#ok({
 			accepted = ?outcome.accepted;
@@ -847,7 +913,10 @@ shared actor class EngineOperator(
 		};
 		if (suiteChanged(key, apps, keys)) return #err(#BadRequest("the suite changed while the operator checked it; try again"));
 		switch (AppRecords.setSuite(appRecords, key, args.name, apps, args.base_url, args.icon_path, caller, nowNat64())) {
-			case (#ok(())) #ok(());
+			case (#ok(())) {
+				settleIcons();
+				#ok(());
+			};
 			case (#err(m)) #err(#BadRequest(m));
 		};
 	};
@@ -869,6 +938,7 @@ shared actor class EngineOperator(
 		};
 		if (suiteChanged(key, [], keys)) return #err(#BadRequest("the suite changed while the operator checked it; try again"));
 		ignore AppRecords.removeSuite(appRecords, key);
+		settleIcons();
 		#ok(());
 	};
 
@@ -895,7 +965,10 @@ shared actor class EngineOperator(
 		let ?key = args.key else return #err(#BadRequest("key is required"));
 		let ?accept = args.accept else return #err(#BadRequest("accept is required"));
 		switch (AppRecords.resolve(appRecords, key, accept, creatorOf, caller, nowNat64())) {
-			case (#ok(_)) #ok(());
+			case (#ok(_)) {
+				settleIcons();
+				#ok(());
+			};
 			case (#err(m)) #err(#BadRequest(m));
 		};
 	};
@@ -3066,6 +3139,7 @@ shared actor class EngineOperator(
 			AppRecords.release(appRecords, [id], creatorOf, selfId, nowNat64());
 			forgetCanister<system>(id);
 		};
+		settleIcons();
 		outcome.result;
 	};
 
@@ -3745,7 +3819,7 @@ shared actor class EngineOperator(
 	/// return content; responses are certified so they validate at the HTTP
 	/// Gateway. Read-only and callable by anyone.
 	public query func http_request(req : HttpTypes.Request) : async HttpTypes.Response {
-		http.handle(ct, req, domainsApi.list(domains), selfId, allInOne(), engineId);
+		http.handle(ct, req, domainsApi.list(domains), selfId, allInOne(), engineId, func(hash) = Map.get(appIcons, Text.compare, hash));
 	};
 
 	// --- governance timers ------------------------------------------------

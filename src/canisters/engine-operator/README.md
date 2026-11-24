@@ -65,6 +65,14 @@ The operator has grown past the original skeleton. Today it hosts:
 16. **Principal names** (`Names.mo`) — one name for each principal, member
     or not, so the console can show a name instead of a raw principal. See
     "Principal names" below.
+17. **App records** (`AppRecords.mo`): which canisters form an app, its
+    name, main canister, links and icon, and the suites that show apps
+    together (`getApps`, `setApp`, `setSuite`, `importAppRecords`,
+    `resolveAppRequest`). A picture `setApp` takes as an app's icon is
+    served certified at `/icons/<its SHA-256 in hex>` while an app or suite
+    shows it. Only PNG, JPEG and WebP, at most 64 KB: the operator's origin
+    is the one agents sign in through, so it serves nothing that could run a
+    script.
 
 Everything else is future work: add methods to `main.mo` and mirror
 them in `engine-operator.did` as needs appear.

@@ -244,6 +244,9 @@ type SetAppArgs = record {
 	base_url : opt text;
 	open_url : opt text;
 	icon_path : opt text;
+	// A PNG, JPEG or WebP picture of at most 64 KB for the operator to serve
+	// at /icons/<its SHA-256 in hex>, which icon_path must then end with.
+	icon : opt blob;
 	site_protection_secret_path : opt text;
 	caffeine_chat_url : opt text;
 	description : opt text;

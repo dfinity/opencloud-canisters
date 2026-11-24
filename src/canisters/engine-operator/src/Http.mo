@@ -15,20 +15,30 @@
 /// - `/.well-known/ii-derivation-origin` — the Internet Identity origin
 ///   agents derive a user's principal for: this operator's own host
 ///   `https://<canister-id>.icp.net`, which no rename or zone move changes.
+/// - `/icons/<hash>`: a picture an app's writer gave as its icon (see
+///   `AppRecords.iconType`), at the hex of its SHA-256. Certified with v2, its
+///   headers included: the bytes are a member's, and a node that could serve
+///   them as a page would run them on the origin agents sign in through.
 
+import Array "mo:core/Array";
 import Blob "mo:core/Blob";
 import CertifiedData "mo:core/CertifiedData";
 import Char "mo:core/Char";
+import List "mo:core/List";
 import Nat "mo:core/Nat";
+import Nat8 "mo:core/Nat8";
 import Principal "mo:core/Principal";
 import Text "mo:core/Text";
 
 import Base64 "mo:base64";
 import CertTree "mo:ic-certification/CertTree";
+import ReqData "mo:ic-certification/ReqData";
 import Sha256 "mo:sha2/Sha256";
 import HttpTypes "mo:http-types";
 
+import AppRecords "./AppRecords";
 import Json "./Json";
+import Types "./Types";
 
 module {
 
@@ -52,6 +62,13 @@ module {
 
 	let NOT_FOUND_BODY : Text = "Not Found";
 
+	// An icon's headers, every one certified (see `iconTreePath`).
+	let ICON_CACHE_CONTROL : Text = "public, max-age=31536000, immutable";
+	let ICON_CSP : Text = "default-src 'none'; sandbox";
+	let ICON_EXPRESSION_HEADER : Text = "IC-CertificateExpression";
+	/// Response certification v2: no request certification, these response headers.
+	let ICON_EXPRESSION : Text = "default_certification(ValidationArgs{certification:Certification{no_request_certification:Empty{},response_certification:ResponseCertification{certified_response_headers:ResponseHeaderList{headers:[\"content-type\",\"cache-control\",\"x-content-type-options\",\"content-security-policy\"]}}}})";
+
 	public class Api() {
 
 		/// Top-level label under which asset hashes live in the merkle
@@ -65,12 +82,13 @@ module {
 		// --- request handling --------------------------------------------
 
 		/// Route an HTTP request to a certified response. Only `GET` of `/`,
-		/// `/.well-known/ic-domains`, `/.well-known/ic-architecture` and
-		/// `/.well-known/ii-derivation-origin` return content; everything
-		/// else is an uncertified 404. `self` is this operator's
-		/// canister id; `allInOne` whether the engine serves its own zones
-		/// (see `icArchitectureBody`); `engineId` the engine `/` links to.
-		public func handle(ct : CertTree.Ops, req : HttpTypes.Request, domains : [Text], self : Principal, allInOne : Bool, engineId : ?Text) : HttpTypes.Response {
+		/// `/.well-known/ic-domains`, `/.well-known/ic-architecture`,
+		/// `/.well-known/ii-derivation-origin` and an icon `iconOf` holds
+		/// return content; everything else is an uncertified 404. `self` is
+		/// this operator's canister id; `allInOne` whether the engine serves
+		/// its own zones (see `icArchitectureBody`); `engineId` the engine `/`
+		/// links to.
+		public func handle(ct : CertTree.Ops, req : HttpTypes.Request, domains : [Text], self : Principal, allInOne : Bool, engineId : ?Text, iconOf : Text -> ?Types.AppIcon) : HttpTypes.Response {
 			// The gateway sends a relative URL that may carry a query
 			// string; route on the path only.
 			let path = requestPath(req.url);
@@ -82,6 +100,14 @@ module {
 				respondCertified(ct, IC_ARCHITECTURE_PATH, 200, "application/json", icArchitectureBody(domains, self, allInOne));
 			} else if (req.method == "GET" and path == II_DERIVATION_ORIGIN_PATH) {
 				respondCertified(ct, II_DERIVATION_ORIGIN_PATH, 200, "text/plain; charset=utf-8", iiDerivationOriginBody(self));
+			} else if (req.method == "GET" and path.startsWith(#text(AppRecords.ICONS_PATH))) {
+				switch (path.stripStart(#text(AppRecords.ICONS_PATH))) {
+					case (?hash) switch (iconOf(hash)) {
+						case (?icon) respondIcon(ct, hash, icon);
+						case null notFound();
+					};
+					case null notFound();
+				};
 			} else {
 				notFound();
 			};
@@ -100,6 +126,47 @@ module {
 			ct.put([HTTP_ASSETS_LABEL, Text.encodeUtf8(IC_ARCHITECTURE_PATH)], assetHash(icArchitectureBody(domains, self, allInOne)));
 			ct.put([HTTP_ASSETS_LABEL, Text.encodeUtf8(II_DERIVATION_ORIGIN_PATH)], assetHash(iiDerivationOriginBody(self)));
 			ct.setCertifiedData();
+		};
+
+		/// Certify the icon at `/icons/<hash>`. The caller publishes the
+		/// tree's root (`setCertifiedDomainData` or `ct.setCertifiedData`).
+		public func certifyIcon(ct : CertTree.Ops, hash : Text, icon : Types.AppIcon) {
+			ct.put(iconTreePath(hash, icon), "");
+		};
+
+		/// Stop certifying the icon at `/icons/<hash>`; see `certifyIcon`.
+		public func uncertifyIcon(ct : CertTree.Ops, hash : Text, icon : Types.AppIcon) {
+			ct.delete(iconTreePath(hash, icon));
+		};
+
+		/// The headers an icon is served with, all of them certified.
+		func iconHeaders(icon : Types.AppIcon) : [(Text, Text)] = [
+			("content-type", icon.content_type),
+			("cache-control", ICON_CACHE_CONTROL),
+			("x-content-type-options", "nosniff"),
+			("content-security-policy", ICON_CSP),
+			(ICON_EXPRESSION_HEADER, ICON_EXPRESSION)
+		];
+
+		/// The v2 expression path of the icon `hash`: an exact match on
+		/// `/icons/<hash>`.
+		func iconExprPath(hash : Text) : [Text] = ["http_expr", "icons", hash, "<$>"];
+
+		/// Where the icon sits in the certified tree (response verification
+		/// v2): its expression path, the expression's hash, no request hash,
+		/// then the hash of the response, its certified headers and status
+		/// included.
+		func iconTreePath(hash : Text, icon : Types.AppIcon) : [Blob] {
+			let headers = List.empty<(Text, ReqData.V)>();
+			for ((name, value) in iconHeaders(icon).values()) headers.add((name.toLower(), #string(value)));
+			headers.add((":ic-cert-status", #nat(200)));
+			let headersHash = ReqData.hash(headers.toArray());
+			let responseHash = Sha256.fromBlob(#sha256, Array.concat(headersHash.toArray(), icon.sha256.toArray()).toBlob());
+			let path = List.fromArray<Blob>(iconExprPath(hash).map(Text.encodeUtf8));
+			path.add(Sha256.fromBlob(#sha256, Text.encodeUtf8(ICON_EXPRESSION)));
+			path.add(("" : Blob));
+			path.add(responseHash);
+			path.toArray();
 		};
 
 		// --- body --------------------------------------------------------
@@ -200,6 +267,54 @@ module {
 			};
 		};
 
+		/// A certified icon. Its path names its content, so it may be cached
+		/// for good. `nosniff` and a sandbox keep it a picture: it is served
+		/// on the origin agents sign in through.
+		func respondIcon(ct : CertTree.Ops, hash : Text, icon : Types.AppIcon) : HttpTypes.Response {
+			let witness = ct.encodeWitness(ct.reveal(iconTreePath(hash, icon)));
+			{
+				status_code = 200;
+				headers = Array.concat(
+					iconHeaders(icon),
+					[
+						("content-length", Nat.toText(icon.data.size())),
+						(
+							"ic-certificate",
+							"certificate=:" # b64(systemCertificate()) # ":, tree=:" # b64(witness) # ":, expr_path=:" # b64(cborTexts(iconExprPath(hash))) # ":, version=2"
+						)
+					]
+				);
+				body = icon.data;
+				streaming_strategy = null;
+				upgrade = null;
+			};
+		};
+
+		/// `texts` as a CBOR array of text strings, self-described.
+		func cborTexts(texts : [Text]) : Blob {
+			let out = List.fromArray<Nat8>([0xD9, 0xD9, 0xF7]);
+			let head = func(major : Nat, n : Nat) {
+				let m = major * 32;
+				if (n < 24) {
+					out.add((m + n).toNat8());
+				} else if (n < 256) {
+					out.add((m + 24).toNat8());
+					out.add(n.toNat8());
+				} else {
+					out.add((m + 25).toNat8());
+					out.add((n / 256).toNat8());
+					out.add((n % 256).toNat8());
+				};
+			};
+			head(4, texts.size());
+			for (t in texts.values()) {
+				let bytes = Text.encodeUtf8(t);
+				head(3, bytes.size());
+				for (b in bytes.values()) out.add(b);
+			};
+			out.toArray().toBlob();
+		};
+
 		/// Escape `t` for HTML text and quoted attributes.
 		func htmlEscape(t : Text) : Text {
 			var out = "";
@@ -237,14 +352,19 @@ module {
 		func certificateHeader(ct : CertTree.Ops, url : Text) : HttpTypes.Header {
 			let witness = ct.reveal([HTTP_ASSETS_LABEL, Text.encodeUtf8(url)]);
 			let encoded = ct.encodeWitness(witness);
-			let cert : Blob = switch (CertifiedData.getCertificate()) {
+			(
+				"ic-certificate",
+				"certificate=:" # b64(systemCertificate()) # ":, tree=:" # b64(encoded) # ":"
+			);
+		};
+
+		/// The system certificate over the canister's certified data. Only a
+		/// query call gets one.
+		func systemCertificate() : Blob {
+			switch (CertifiedData.getCertificate()) {
 				case (?c) c;
 				case null Text.encodeUtf8("getCertificate failed — call as a query");
 			};
-			(
-				"ic-certificate",
-				"certificate=:" # b64(cert) # ":, tree=:" # b64(encoded) # ":"
-			);
 		};
 
 		func assetHash(bodyText : Text) : Blob {

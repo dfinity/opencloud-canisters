@@ -21,6 +21,7 @@ import Iter "mo:core/Iter";
 import List "mo:core/List";
 import Map "mo:core/Map";
 import Nat "mo:core/Nat";
+import Nat8 "mo:core/Nat8";
 import Principal "mo:core/Principal";
 import Set "mo:core/Set";
 import Text "mo:core/Text";
@@ -50,6 +51,11 @@ module {
 	public let MAX_DESCRIPTION_CHARS : Nat = 500;
 	public let MAX_URL_CHARS : Nat = 2_048;
 	public let MAX_PATH_CHARS : Nat = 512;
+
+	/// The largest picture `setApp` takes as an app's icon.
+	public let MAX_ICON_BYTES : Nat = 65_536;
+	/// Where the operator serves the icons it holds: this, then the hex of the picture's SHA-256.
+	public let ICONS_PATH : Text = "/icons/";
 
 	public type Source = Types.AppSource;
 
@@ -298,6 +304,70 @@ module {
 		};
 		if (candidates.any(func c = c.main)) return null;
 		if (eligible.size() > 0) ?eligible[0].canister else null;
+	};
+
+	// --- icons --------------------------------------------------------------------------------------------------------------
+
+	/// The picture type `data` starts with: PNG, JPEG or WebP. Nothing else, SVG included: the operator serves icons on its own
+	/// origin, which agents sign in through, so it serves nothing a browser could run a script from.
+	public func iconType(data : Blob) : ?Text {
+		let head = List.empty<Nat8>();
+		label reading for (b in data.values()) {
+			if (head.size() == 12) break reading;
+			head.add(b);
+		};
+		let h = head.toArray();
+		let starts = func(bytes : [Nat8], at : Nat) : Bool {
+			if (h.size() < at + bytes.size()) return false;
+			for (i in bytes.keys()) if (h[at + i] != bytes[i]) return false;
+			true;
+		};
+		if (starts([0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A], 0)) return ?"image/png";
+		if (starts([0xFF, 0xD8, 0xFF], 0)) return ?"image/jpeg";
+		// "RIFF", the chunk size, then "WEBP".
+		if (starts([0x52, 0x49, 0x46, 0x46], 0) and starts([0x57, 0x45, 0x42, 0x50], 8)) return ?"image/webp";
+		null;
+	};
+
+	/// `bytes` in lowercase hex.
+	public func hexOf(bytes : Blob) : Text {
+		let digits = "0123456789abcdef".chars().toArray();
+		var out = "";
+		for (b in bytes.values()) {
+			let n = b.toNat();
+			out #= digits[n / 16].toText() # digits[n % 16].toText();
+		};
+		out;
+	};
+
+	/// The hash of the operator icon `path` names: the 64 lowercase hex digits it ends with after `/icons/`. `null` for any other
+	/// path, such as an icon on the app's own address.
+	public func iconHashIn(path : Text) : ?Text {
+		let parts = path.split(#text ICONS_PATH).toArray();
+		if (parts.size() < 2) return null;
+		let hash = parts[parts.size() - 1];
+		if (hash.size() != 64) return null;
+		for (c in hash.chars()) {
+			if (not ((c >= '0' and c <= '9') or (c >= 'a' and c <= 'f'))) return null;
+		};
+		?hash;
+	};
+
+	/// The operator icons an app or a suite shows: the ones the operator keeps.
+	public func iconsNamed(state : State) : Set.Set<Text> {
+		let named = Set.empty<Text>();
+		let note = func(path : ?Text) {
+			switch (path) {
+				case (?p) switch (iconHashIn(p)) {
+					case (?hash) named.add(hash);
+					case null ();
+				};
+				case null ();
+			};
+		};
+		for (app in state.apps.values()) note(app.icon_path);
+		for (suite in state.suites.values()) note(suite.icon_path);
+		named;
 	};
 
 	// --- reading ------------------------------------------------------------------------------------------------------------
