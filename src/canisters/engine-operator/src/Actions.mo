@@ -219,10 +219,9 @@ module {
 			// admin's approval is the default.
 			#Approvals({ count = ?1 });
 		} else if (kind == KIND_PROTECT_CANISTERS) {
-			// Protecting hands control TO the operator — a strengthening, low-risk
-			// move — so it needs no approvals by default (a submitted proposal
-			// auto-executes and is recorded).
-			#None;
+			// Protecting removes every other controller, so one admin must not
+			// lock the others out alone: one other admin's approval by default.
+			#Approvals({ count = ?1 });
 		} else if (kind == KIND_UNPROTECT_CANISTERS) {
 			// Unprotecting hands control BACK to a principal — a weakening move —
 			// so it needs one other admin's approval by default.
@@ -291,10 +290,25 @@ module {
 				};
 			};
 			// Protect / unprotect: structural preflight only (non-null,
-			// non-empty). The sole-controller precheck (protect) and the
-			// protected-set membership (unprotect) are world-state checks that
-			// run in the executor (see `main.mo`).
-			case (#ProtectCanisters(args) or #UnprotectCanisters(args)) {
+			// non-empty; protect also not-self). The controller change
+			// (protect) and the protected-set membership (unprotect) are
+			// world-state steps that run in the executor (see `main.mo`).
+			case (#ProtectCanisters(args)) {
+				switch (args.canister_ids) {
+					case (?ids) {
+						if (ids.size() == 0) return #err(#BadRequest("canister_ids must not be empty"));
+						// Protecting the operator would replace its own controllers.
+						for (id in ids.vals()) {
+							if (Principal.equal(id, selfId)) {
+								return #err(#BadRequest("refusing to protect the operator's own canister"));
+							};
+						};
+						#ok(());
+					};
+					case null #err(#BadRequest("canister_ids is required"));
+				};
+			};
+			case (#UnprotectCanisters(args)) {
 				switch (args.canister_ids) {
 					case (?ids) {
 						if (ids.size() == 0) return #err(#BadRequest("canister_ids must not be empty"));

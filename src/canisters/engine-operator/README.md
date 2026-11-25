@@ -394,8 +394,8 @@ member:
 - `create_canister` adds the caller to the requested controllers, never the
   operator: it becomes one only when the caller lists it. Without it, `proxy`
   can relay nothing more for that canister. With it, the canister is also
-  open to `deleteCanisters` (owner, platform admin, engine admins) and
-  `canisterStatus` (any member), which do not check who controls it.
+  open to `canisterStatus` (any member), which does not check who controls
+  it.
 - Every other method acts only on canisters that list the caller as a
   controller (for `install_chunked_code`, the chunk store too). The operator
   reads the controllers with `canister_status`, then checks the permission and
@@ -428,17 +428,30 @@ owner / platform admin / engine admin); the read is open to any member.
 
 Both mutations are **governed actions** (see "Governance"), so an
 `#EngineAdmin` caller goes through `submitProposal` while super users keep
-the direct bypass. Default policies: `protect_canisters` is `#None` (its
-proposal auto-executes and is recorded — protecting only strengthens
-control), `unprotect_canisters` is `1 approval` (handing control back
-weakens it). Both are per-engine-overridable via `setActionPolicy`.
+the direct bypass. Both `protect_canisters` (it removes every other
+controller) and `unprotect_canisters` (it hands control back) default to
+`1 approval`. Both are per-engine-overridable via `setActionPolicy`.
 
-- **`protectCanisters`** — all-or-nothing and effect-free on controllers:
-  the operator must _already_ be the sole controller of every listed
-  canister. If any still has a non-operator controller, **nothing** is
-  protected and the call returns `#failed` with a per-canister list of the
-  `controllers_to_remove` (the current controllers minus the operator), so
-  the frontend can render a "remove these, then retry" command. Via a
+- **`protectCanisters`** — makes the operator the sole controller of every
+  listed canister, then protects the batch. On a cloud engine the operator
+  is a subnet admin, and the management canister lets a subnet admin
+  manage every canister on the engine as if it were a controller
+  (dfinity/ic#11835), so it can replace the controllers of a canister it
+  does not control. So that protect cannot seize a canister, the caller
+  (or the proposer, via a proposal) must be one of its controllers, unless
+  they are a super user (a subnet admin already) or the operator is its
+  only controller. It refuses the operator's own canister, at submission
+  and in the executor. It holds the proxy locks on the batch until the
+  batch is in the set, so no relayed `update_settings` can put a controller
+  back in between; a busy canister fails the call with a retry. It reads
+  every controller list first. Nothing changes if a read fails, the caller
+  may not protect a canister, or a domain-file pass touched one since the
+  reads. If a controller change is rejected (for example on a replica
+  without that rule), **nothing** is protected, the operator puts back the
+  controllers it read on the canisters it already changed, and the call
+  returns `#failed` with a per-canister list of the `controllers_to_remove`
+  (the current controllers minus the operator). A domain-file pass during
+  the changes puts them back too and fails the call with a retry. Via a
   proposal the executor reports only ok/err, so that report collapses to a
   `#failed` proposal whose `failure_reason` lists the same canisters.
 - **`unprotectCanisters`** — for each currently-protected id, adds a
@@ -449,10 +462,26 @@ weakens it). Both are per-engine-overridable via `setActionPolicy`.
   back.
 - **`listProtectedCanisters`** — the current protected id set.
 
+> **Subnet admins bypass protection.** The same rule lets every subnet admin
+> of the engine call `install_code`, `update_settings` and the snapshot
+> methods on a protected canister directly. Protection stops controllers
+> that are not subnet admins; it does not hold the subnet admins to the
+> `upgrade_canister` approval. The subnet admins are the owner, the operator,
+> the developer principal if one was set at engine creation, and any
+> principal a platform admin adds with the engine canister's
+> `updateSubnetAdmins`. The operator's engine admins and developers are not
+> subnet admins.
+
 Deleting canisters has two paths. The direct `deleteCanisters` endpoint
 (the `#DeleteCanisters` permission — owner / platform admin / admin) deletes
 **non-protected** canisters with no proposal, and rejects the whole batch if
-any target is protected. Protected canisters are deleted via the
+any target is protected. The operator is a subnet admin, so it can delete a
+canister it does not control. The owner and the platform admin may use that
+reach directly. An engine admin must be a controller of every target: the
+operator reads each target's controllers first, and deletes nothing if a
+read fails or the admin does not control one. To delete any other canister,
+an engine admin submits a `delete_canisters` proposal. Protected canisters
+are deleted via the
 `delete_canisters` governed action, which may mix protected and
 non-protected targets — going through governance is what authorizes removing
 a protected one. Either way a deleted canister is dropped from the protected

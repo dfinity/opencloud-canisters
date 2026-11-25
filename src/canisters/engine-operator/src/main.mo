@@ -1101,9 +1101,9 @@ shared actor class EngineOperator(
 				case null return #Err(#CallFailed({ reason = "cannot decode the create_canister args" }));
 			};
 			// Never the operator unasked: as a controller it would expose the
-			// canister to `deleteCanisters` and `canisterStatus`, which do not
-			// check who controls it. Without it `proxy` cannot reach the
-			// canister again, so a caller who wants that lists the operator.
+			// canister to `canisterStatus`, which does not check who controls
+			// it. Without it `proxy` cannot reach the canister again, so a
+			// caller who wants that lists the operator.
 			let settings = Proxy.withControllers(createArgs.settings, [caller]);
 			try {
 				let reply = await Proxy.management.create_canister({
@@ -2998,9 +2998,8 @@ shared actor class EngineOperator(
 	// any member. `update` methods — they fan out to the management canister.
 
 	// Both mutations are governed actions (see `Actions.mo`): an
-	// `#EngineAdmin` caller must go through `submitProposal` (protect's
-	// default policy is `#None`, so its proposal auto-executes; unprotect's
-	// is `1 approval`). Super users keep the direct bypass. The effect logic
+	// `#EngineAdmin` caller must go through `submitProposal` (both default
+	// to `1 approval`). Super users keep the direct bypass. The effect logic
 	// lives in `doProtect` / `doUnprotect` so the direct endpoints and the
 	// governance executor (`runAction`) share one implementation.
 
@@ -3010,41 +3009,92 @@ shared actor class EngineOperator(
 		Array.filter<Principal>(controllers, func(c) = not Principal.equal(c, selfId));
 	};
 
-	/// Mark a batch of canisters protected. All-or-nothing and effect-free
-	/// on controllers: the operator must ALREADY be the sole controller of
-	/// every listed canister. If any has a non-operator controller, NOTHING
-	/// is protected and `#failed` reports, per failing canister, the
-	/// controllers that must be removed first. Shared by the direct endpoint
-	/// and the governance executor; the caller has already authorized and
-	/// structurally validated `ids`.
-	func doProtect(ids : [Principal]) : async Types.ProtectCanistersResponse {
+	/// Mark a batch of canisters protected, first making the operator the
+	/// sole controller of each. On a cloud engine the operator is a subnet
+	/// admin, so the management canister lets it replace the controllers of
+	/// any canister on the engine. So that protect cannot seize a canister,
+	/// `requester` must be one of its controllers, unless it is a super user
+	/// (a subnet admin already) or the operator is the only controller.
+	/// Holds the proxy locks on the batch until it is in the set, so no
+	/// relayed controller change lands in between. Nothing changes if a read
+	/// fails, a canister is busy, the requester may not protect one, or a
+	/// domain-file pass touched one since the reads. If a controller change
+	/// is rejected, or a domain-file pass touches a canister during the
+	/// changes, NOTHING is protected and the operator puts back the
+	/// controllers it read; `#failed` reports, per rejected canister, the
+	/// controllers still to remove. Refuses the operator's own canister.
+	/// Shared by the direct endpoint (requester = caller) and the governance
+	/// executor (requester = proposer); the caller has already authorized
+	/// and structurally validated `ids`.
+	func doProtect(ids : [Principal], requester : Principal) : async Types.ProtectCanistersResponse {
 		let selfId = Principal.fromActor(self);
-		let failures = List.empty<Types.ProtectFailure>();
+		for (id in ids.vals()) {
+			if (Principal.equal(id, selfId)) {
+				return #err(#BadRequest("refusing to protect the operator's own canister"));
+			};
+		};
+		switch (proxyLocks.hold(ids, true)) {
+			case (?busy) return #err(#BadRequest("another call on " # Principal.toText(busy) # " is in flight; retry shortly"));
+			case null ();
+		};
+		try { await* protectHeld(ids, requester, selfId) } finally {
+			proxyLocks.release(ids);
+		};
+	};
+
+	/// Whether a domain-file pass is writing to `id`, or ended on it since
+	/// `passesBefore`: either may have changed the controllers read before.
+	func domainFilesTouched(id : Principal, passesBefore : Nat) : Bool {
+		let endedSince = switch (Map.get(domainFilePassEnded, Principal.compare, id)) {
+			case (?n) n > passesBefore;
+			case null false;
+		};
+		domainFileWriting == ?id or endedSince;
+	};
+
+	func domainFilesBusy(id : Principal) : Types.Error = #BadRequest("domain files are being written to " # Principal.toText(id) # "; retry shortly");
+
+	/// The rest of `doProtect`, the batch held.
+	func protectHeld(ids : [Principal], requester : Principal, selfId : Principal) : async* Types.ProtectCanistersResponse {
 		let passesBefore = domainFilePassesEnded;
-		// Precheck every canister first; only flip the set if all pass.
+		let pending = List.empty<{ canisterId : Principal; controllers : [Principal]; extra : [Principal] }>();
 		for (id in ids.vals()) {
 			switch (await Management.controllersOf(id)) {
 				case (#err(e)) return #err(e);
 				case (#ok(controllers)) {
 					let extra = extraControllers(controllers, selfId);
-					if (extra.size() > 0 or not contains(controllers, selfId)) {
-						List.add(failures, { canister_id = id; controllers_to_remove = extra });
+					let operatorOnly = extra.size() == 0 and contains(controllers, selfId);
+					if (not operatorOnly and not contains(controllers, requester) and not isSuperUser(requester)) {
+						return #err(#BadRequest("only a controller of " # Principal.toText(id) # " may protect it"));
+					};
+					if (not operatorOnly) {
+						List.add(pending, { canisterId = id; controllers; extra });
 					};
 				};
 			};
 		};
-		if (List.size(failures) > 0) {
-			return #failed({ failures = ?List.toArray(failures) });
+		for (id in ids.vals()) {
+			if (domainFilesTouched(id, passesBefore)) return #err(domainFilesBusy(id));
+		};
+		let changed = List.empty<{ canisterId : Principal; controllers : [Principal] }>();
+		let failures = List.empty<Types.ProtectFailure>();
+		for (change in List.values(pending)) {
+			switch (await* Management.setControllers(change.canisterId, [selfId])) {
+				case (#ok(())) List.add(changed, { canisterId = change.canisterId; controllers = change.controllers });
+				case (#err(_)) List.add(failures, { canister_id = change.canisterId; controllers_to_remove = change.extra });
+			};
 		};
 		// After the awaits, with none before the flip: a write that lands after the protect would bypass the proposals, and a pass that
-		// ended since the checks may have changed the controllers they read.
-		for (id in ids.vals()) {
-			let endedSince = switch (Map.get(domainFilePassEnded, Principal.compare, id)) {
-				case (?n) n > passesBefore;
-				case null false;
+		// ended since the reads may have put back the controllers that the change removed.
+		let touched = Array.find<Principal>(ids, func(id) = domainFilesTouched(id, passesBefore));
+		if (List.size(failures) > 0 or touched != null) {
+			// Best effort: a canister whose list cannot be put back keeps the operator as its sole controller.
+			for (c in List.values(changed)) {
+				ignore await* Management.setControllers(c.canisterId, c.controllers);
 			};
-			if (domainFileWriting == ?id or endedSince) {
-				return #err(#BadRequest("domain files are being written to " # Principal.toText(id) # "; retry shortly"));
+			switch (touched) {
+				case (?id) return #err(domainFilesBusy(id));
+				case null return #failed({ failures = ?List.toArray(failures) });
 			};
 		};
 		for (id in ids.vals()) {
@@ -3099,7 +3149,7 @@ shared actor class EngineOperator(
 			case null return #err(#BadRequest("canister_ids is required"));
 		};
 		if (ids.size() == 0) return #err(#BadRequest("canister_ids must not be empty"));
-		await doProtect(ids);
+		await doProtect(ids, caller);
 	};
 
 	public shared ({ caller }) func unprotectCanisters(args : Types.ProtectCanistersArgs) : async Types.Result<Types.UnprotectCanistersResult> {
@@ -3122,7 +3172,8 @@ shared actor class EngineOperator(
 	//   * `deleteCanisters` (direct) deletes NON-protected canisters. Needs
 	//     the `#DeleteCanisters` permission (owner / platform admin / admin),
 	//     no proposal. Rejects the whole batch if ANY target is protected —
-	//     a protected canister can only be removed via a proposal.
+	//     a protected canister can only be removed via a proposal. An admin
+	//     must also control every target; super users need not.
 	//   * `#DeleteCanisters` (governed action) may delete ANY canisters,
 	//     protected or not; going through governance is what authorizes
 	//     removing protected ones. See `runAction`.
@@ -3288,29 +3339,85 @@ shared actor class EngineOperator(
 
 	/// Delete a batch of NON-protected canisters directly (no proposal).
 	/// Owner / platform admin / engine admin (the `#DeleteCanisters`
-	/// permission). All-or-nothing on the protected precondition: if ANY
-	/// target is protected, the whole call is rejected and nothing is
-	/// deleted — protected canisters can only be removed via the
-	/// `#DeleteCanisters` governed proposal. The operator refuses to delete
-	/// itself (rejected up front, mirroring `Actions.validate`).
+	/// permission). All-or-nothing: if ANY target is protected, or an
+	/// engine admin does not control ANY target, nothing is deleted and the
+	/// caller must use a `#DeleteCanisters` proposal. The operator refuses
+	/// to delete itself (rejected up front, mirroring `Actions.validate`).
 	public shared ({ caller }) func deleteCanisters(args : Types.ProtectCanistersArgs) : async Types.Result<()> {
-		if (not acl.hasPermission(members, caller, #DeleteCanisters)) return #err(#Unauthorized);
 		let ids = switch (args.canister_ids) {
 			case (?ids) ids;
 			case null return #err(#BadRequest("canister_ids is required"));
 		};
 		if (ids.size() == 0) return #err(#BadRequest("canister_ids must not be empty"));
+		switch (directDeleteRefusal(caller, ids)) {
+			case (?e) return #err(e);
+			case null ();
+		};
+		// The operator is a subnet admin, so it can delete canisters it does
+		// not control. Only a super user may use that reach; anyone else must
+		// already control every target.
+		if (isSuperUser(caller)) return await doDelete(ids);
+		// Checked before the hold as well, so a caller who does not control a
+		// canister can never hold it. `deleteHeld` checks again under the
+		// hold, where no relayed `update_settings` can remove the caller.
+		switch (await* deleteControlRefusal(caller, ids)) {
+			case (?e) return #err(e);
+			case null ();
+		};
+		switch (proxyLocks.hold(ids, false)) {
+			case (?busy) return #err(#BadRequest("another call on " # Principal.toText(busy) # " is in flight; retry once it completes"));
+			case null ();
+		};
+		try { await* deleteHeld(caller, ids) } finally {
+			proxyLocks.release(ids);
+		};
+	};
+
+	/// Why `caller` may not delete `ids` directly, if a controller read fails
+	/// or `caller` does not control one of them.
+	func deleteControlRefusal(caller : Principal, ids : [Principal]) : async* ?Types.Error {
+		for (id in ids.vals()) {
+			let controllers = switch (await Management.controllersOf(id)) {
+				case (#ok(cs)) cs;
+				case (#err(e)) return ?#Internal("cannot read the controllers of " # Principal.toText(id) # ", so nothing was deleted; retry, or use a delete proposal: " # Types.errorText(e));
+			};
+			if (not contains(controllers, caller)) {
+				return ?#BadRequest("caller is not a controller of " # Principal.toText(id) # "; use a delete proposal");
+			};
+		};
+		null;
+	};
+
+	/// The rest of a direct delete, its `ids` held: check the caller
+	/// controls each, then delete.
+	func deleteHeld(caller : Principal, ids : [Principal]) : async* Types.Result<()> {
+		switch (await* deleteControlRefusal(caller, ids)) {
+			case (?e) return #err(e);
+			case null ();
+		};
+		// The awaits above let the member list and the protected set change.
+		switch (directDeleteRefusal(caller, ids)) {
+			case (?e) return #err(e);
+			case null ();
+		};
+		await doDelete(ids);
+	};
+
+	/// Why `caller` may not delete `ids` directly, before any controller
+	/// check: the permission, a self-delete, or a protected target.
+	func directDeleteRefusal(caller : Principal, ids : [Principal]) : ?Types.Error {
+		if (not acl.hasPermission(members, caller, #DeleteCanisters)) return ?#Unauthorized;
 		// Refuse a self-delete up front (a client error), instead of letting
 		// `Management.deleteCanisters` surface it as an `#Internal` failure
 		// after possibly deleting other targets in the batch.
 		if (contains(ids, Principal.fromActor(self))) {
-			return #err(#BadRequest("refusing to delete the operator's own canister"));
+			return ?#BadRequest("refusing to delete the operator's own canister");
 		};
 		let protectedHits = protectedSubset(ids);
 		if (protectedHits.size() > 0) {
-			return #err(#BadRequest("cannot delete protected canisters directly — use a delete proposal:" # joinPrincipals(protectedHits)));
+			return ?#BadRequest("cannot delete protected canisters directly — use a delete proposal:" # joinPrincipals(protectedHits));
 		};
-		await doDelete(ids);
+		null;
 	};
 
 	/// The engine's protected canister ids. Restricted to engine members.
@@ -3442,8 +3549,8 @@ shared actor class EngineOperator(
 					case (?ids) {
 						// A proposal executor reports only ok/err, so the rich
 						// `#failed` report collapses to a `#BadRequest` listing the
-						// canisters that must be handed to the operator first.
-						switch (await doProtect(ids)) {
+						// canisters whose controllers the operator could not replace.
+						switch (await doProtect(ids, proposer)) {
 							case (#ok(_)) #ok(());
 							case (#err(e)) #err(e);
 							case (#failed(f)) #err(#BadRequest(protectFailureText(f.failures)));
@@ -3469,11 +3576,11 @@ shared actor class EngineOperator(
 		};
 	};
 
-	/// Render a protect-precheck failure report as a single human-readable
-	/// line for a failed proposal's `failure_reason`.
+	/// Render a protect failure report as a single human-readable line for a
+	/// failed proposal's `failure_reason`.
 	func protectFailureText(failures : ?[Types.ProtectFailure]) : Text {
 		let items = switch (failures) { case (?f) f; case null [] };
-		var msg = "cannot protect: the operator must be the sole controller first;";
+		var msg = "cannot protect: the operator could not become the sole controller;";
 		for (f in items.vals()) {
 			msg #= " " # Principal.toText(f.canister_id) # " (remove:";
 			for (c in f.controllers_to_remove.vals()) {

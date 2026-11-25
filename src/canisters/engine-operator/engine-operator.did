@@ -801,8 +801,8 @@ type ProxyResult = variant {
 // canister_ids is a bad request.
 type ProtectCanistersArgs = record { canister_ids : opt vec principal };
 
-// A canister that failed the sole-controller precheck, with the
-// controllers to remove (the current set minus the operator).
+// A canister whose controllers the operator could not replace, with the
+// controllers still to remove (the current set minus the operator).
 type ProtectFailure = record {
 	canister_id : principal;
 	controllers_to_remove : vec principal;
@@ -811,7 +811,7 @@ type ProtectFailure = record {
 type ProtectCanistersResult = record { protected : opt vec principal };
 
 // protectCanisters response: ok (all protected), failed (per-canister
-// controller-removal report; nothing protected), or err.
+// report of rejected controller changes; nothing protected), or err.
 type ProtectCanistersResponse = variant {
 	ok : ProtectCanistersResult;
 	failed : record { failures : opt vec ProtectFailure };
@@ -918,11 +918,11 @@ type UpgradeCanisterArgs = record {
 // ProtectCanistersArgs. DeleteCanisters may delete any canisters (protected
 // or not) and defaults to 1 approval — governance is what authorizes
 // deleting protected ones; deleting NON-protected canisters can also use the
-// direct deleteCanisters endpoint. ProtectCanisters defaults to the None
-// policy (its proposal auto-executes); UnprotectCanisters defaults to 1
-// approval and hands control back to the proposer. UpgradeCanister replaces
-// the code of a single PROTECTED canister and defaults to 1 approval; it has
-// no direct endpoint (the operator is the canister's sole controller).
+// direct deleteCanisters endpoint. ProtectCanisters and UnprotectCanisters
+// default to 1 approval; unprotect hands control back to the proposer.
+// UpgradeCanister replaces the code of a single PROTECTED canister and
+// defaults to 1 approval; it has no direct endpoint (the operator is the
+// canister's sole controller).
 type ProposalAction = variant {
 	AddMember : AddMemberArgs;
 	RemoveMember : RemoveMemberArgs;

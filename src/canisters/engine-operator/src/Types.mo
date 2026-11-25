@@ -726,8 +726,8 @@ module {
 	/// `canister_ids` is a bad request.
 	public type ProtectCanistersArgs = { canister_ids : ?[Principal] };
 
-	/// A canister that failed the sole-controller precheck, with the
-	/// controllers to remove (the current set minus the operator).
+	/// A canister whose controllers the operator could not replace, with the
+	/// controllers still to remove (the current set minus the operator).
 	public type ProtectFailure = {
 		canister_id : Principal;
 		controllers_to_remove : [Principal];
@@ -737,7 +737,8 @@ module {
 	public type ProtectCanistersResult = { protected : ?[Principal] };
 
 	/// `protectCanisters` response: `#ok` (all protected), `#failed` (the
-	/// per-canister controller-removal report; nothing protected), or `#err`.
+	/// per-canister report of rejected controller changes; nothing
+	/// protected), or `#err`.
 	public type ProtectCanistersResponse = {
 		#ok : ProtectCanistersResult;
 		#failed : { failures : ?[ProtectFailure] };
