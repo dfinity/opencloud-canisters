@@ -46,6 +46,7 @@ import Http "./Http";
 import Iig "./Iig";
 import Inference "./Inference";
 import Management "./Management";
+import MemberInvites "./MemberInvites";
 import MemberReports "./MemberReports";
 import Names "./Names";
 import Nodes "./Nodes";
@@ -132,6 +133,10 @@ shared actor class EngineOperator(
 	// A name for each principal, member or not, from the `AddPrincipalNames`
 	// migration (see `Names.mo`). Kept when the principal leaves the team.
 	let principalNames : Names.Names;
+
+	// The invites that let a person join with their own principal, from the
+	// `AddMemberInvites` migration (see `MemberInvites.mo`).
+	let memberInvites : MemberInvites.State;
 
 	// Which canisters form an app and how the console shows it, from the
 	// `AddAppRecords` migration (see `AppRecords.mo`). Only the operator
@@ -414,7 +419,7 @@ shared actor class EngineOperator(
 	};
 
 	/// Grant `role` to `principal_id`. A `null` `principal_id`/`role` is a
-	/// `#BadRequest`.
+	/// `#BadRequest`, as is a `name` that `checkAddName` refuses.
 	///
 	/// GOVERNANCE: `add_member` is a governed action, so an
 	/// `#EngineAdmin` caller must go through `submitProposal` — the direct
@@ -426,9 +431,51 @@ shared actor class EngineOperator(
 			case null ();
 		};
 		switch (args.principal_id, args.role) {
-			case (?target, ?role) afterRosterChange<system>(manageToResult(acl.addMember(members, caller, target, role)));
+			case (?target, ?role) {
+				// Only a super user adds directly; the name check reads names a
+				// non-member may not see.
+				if (args.name != null and not isSuperUser(caller)) return #err(#Unauthorized);
+				// The add's own refusal comes before any refusal of its name.
+				if (args.name != null and acl.isMember(members, target)) return #err(#BadRequest("principal already has a role"));
+				let name = switch (checkAddName(caller, target, args.name)) {
+					case (#err(e)) return #err(e);
+					case (#ok(n)) n;
+				};
+				let result = afterRosterChange<system>(manageToResult(acl.addMember(members, caller, target, role)));
+				switch (result) {
+					case (#ok(())) nameAddedMember(target, name, caller);
+					case (#err(_)) ();
+				};
+				result;
+			};
 			case (null, _) #err(#BadRequest("principal_id is required"));
 			case (_, null) #err(#BadRequest("role is required"));
+		};
+	};
+
+	/// The name an add carries, checked as `setPrincipalName` checks one, or
+	/// `null` for no name. The right to add `target` is the right to name it,
+	/// so `Acl.canName` does not apply; the platform admin still names nobody.
+	func checkAddName(by : Principal, target : Principal, raw : ?Text) : Types.Result<?Text> {
+		if (raw == null) return #ok(null);
+		if (acl.roleOf(members, by) == ?#PlatformAdmin) return #err(#BadRequest("the platform admin names nobody"));
+		if (not nameable(target)) return #err(#BadRequest("this principal cannot have a name"));
+		let now = Time.now();
+		settleInvites(now);
+		switch (Names.check(principalNames, ?target, raw, MemberInvites.countHolding(memberInvites, now))) {
+			case (#badRequest(reason)) #err(#BadRequest(reason));
+			case (#clear) #ok(null);
+			case (#name(name)) {
+				if (MemberInvites.nameHeld(memberInvites, name, now)) return #err(#BadRequest("name is held by an invite"));
+				#ok(?name);
+			};
+		};
+	};
+
+	func nameAddedMember(target : Principal, name : ?Text, by : Principal) {
+		switch (name) {
+			case (?n) ignore Names.set(principalNames, target, ?n, by, Nat64.fromIntWrap(Time.now()));
+			case null ();
 		};
 	};
 
@@ -461,6 +508,7 @@ shared actor class EngineOperator(
 				for (p in governance.listOpen(govState).vals()) {
 					if (Principal.equal(p.proposer, target)) ignore governance.cancel(p);
 				};
+				MemberInvites.removeOpenBy(memberInvites, target, Time.now());
 			};
 			case (#err(_)) ();
 		};
@@ -528,7 +576,14 @@ shared actor class EngineOperator(
 			return #err(#Unauthorized);
 		};
 		if (not nameable(target)) return #err(#BadRequest("this principal cannot have a name"));
-		switch (Names.set(principalNames, target, args.name, caller, Nat64.fromIntWrap(Time.now()))) {
+		let now = Time.now();
+		settleInvites(now);
+		switch (Names.check(principalNames, ?target, args.name, MemberInvites.countHolding(memberInvites, now))) {
+			case (#badRequest(reason)) return #err(#BadRequest(reason));
+			case (#name(name)) if (MemberInvites.nameHeld(memberInvites, name, now)) return #err(#BadRequest("name is held by an invite"));
+			case (#clear) ();
+		};
+		switch (Names.set(principalNames, target, args.name, caller, Nat64.fromIntWrap(now))) {
 			case (#ok) #ok(());
 			case (#badRequest(reason)) #err(#BadRequest(reason));
 		};
@@ -538,6 +593,261 @@ shared actor class EngineOperator(
 	/// badge, which a name could copy.
 	func nameable(p : Principal) : Bool {
 		not Principal.isAnonymous(p) and p != selfId and p != Principal.fromActor(Management.management) and ?p != engineCanister;
+	};
+
+	// --- member invites ---
+	//
+	// A link that lets a person join with their own principal (see
+	// `MemberInvites.mo`). Creating one grants nothing yet, so it is a direct
+	// call. An admin's invite still goes through governance: its redeem
+	// submits an `#AddMember` proposal with the admin as the proposer, so the
+	// voters approve the principal that redeemed it, as they do for an add
+	// by principal. Its name is written only when that proposal executes: a
+	// name written before the vote is one the proposer chose for a principal
+	// nobody has checked yet.
+
+	/// Whether a member with `creatorRole` may invite to `role`. The owner
+	/// invites admins and developers, an admin developers only. The platform
+	/// admin names nobody (`Acl.canName`), so it does not invite.
+	func canInvite(creatorRole : ?Types.Role, role : Types.Role) : Bool {
+		switch (creatorRole, role) {
+			case (?#EngineOwner, #EngineAdmin or #EngineDeveloper) true;
+			case (?#EngineAdmin, #EngineDeveloper) true;
+			case _ false;
+		};
+	};
+
+	/// `raw` as an invite's name at `now`: required, under the `Names.mo`
+	/// rules, and not held by a principal or by another invite.
+	func inviteName(raw : ?Text, now : Int) : Types.Result<Text> {
+		switch (Names.check(principalNames, null, raw, MemberInvites.countHolding(memberInvites, now))) {
+			case (#badRequest(reason)) #err(#BadRequest(reason));
+			case (#clear) #err(#BadRequest("name is required"));
+			case (#name(name)) {
+				if (MemberInvites.nameHeld(memberInvites, name, now)) return #err(#BadRequest("name is held by an invite"));
+				#ok(name);
+			};
+		};
+	};
+
+	/// Create an invite for `name` as `role`, valid for 7 days. The token is
+	/// in this result only. `#Unauthorized` unless `canInvite`; `#BadRequest`
+	/// for a missing role, a refused name, 20 open invites, or a role whose
+	/// members and the invites that hold one of its slots reach its cap.
+	public shared ({ caller }) func createMemberInvite(args : Types.CreateMemberInviteArgs) : async Types.Result<Types.CreateMemberInviteResult> {
+		let ?role = args.role else return #err(#BadRequest("role is required"));
+		if (not canInvite(acl.roleOf(members, caller), role)) return #err(#Unauthorized);
+		let engineName = switch (MemberInvites.engineNameOf(args.engine_name)) {
+			case (#ok(n)) n;
+			case (#badRequest(reason)) return #err(#BadRequest(reason));
+		};
+		let entropy = switch (await Management.rawRand()) {
+			case (#ok(bytes)) bytes;
+			case (#err(e)) return #err(e);
+		};
+		let ?token = MemberInvites.tokenFromEntropy(entropy) else return #err(#Internal("raw_rand returned too few bytes"));
+		// Other calls ran during the await: check everything on the state as it is now.
+		if (not canInvite(acl.roleOf(members, caller), role)) return #err(#Unauthorized);
+		let now = Time.now();
+		settleInvites(now);
+		let name = switch (inviteName(args.name, now)) {
+			case (#ok(n)) n;
+			case (#err(e)) return #err(e);
+		};
+		if (MemberInvites.countOpen(memberInvites, now) >= MemberInvites.MAX_OPEN_INVITES) {
+			return #err(#BadRequest("the engine has 20 open invites already"));
+		};
+		if (acl.countRole(members, role) + MemberInvites.countHoldingOfRole(memberInvites, role, now) >= acl.capFor(role)) {
+			return #err(#BadRequest("role member limit reached"));
+		};
+		// Last: it removes settled invites, which a refused create must keep.
+		if (not MemberInvites.makeRoom(memberInvites)) {
+			return #err(#BadRequest("the engine has too many invites waiting for a vote"));
+		};
+		let id = MemberInvites.add(memberInvites, token, name, role, engineName, caller, now);
+		#ok({
+			invite_id = ?id;
+			token = ?token;
+			expires_at = ?(now + MemberInvites.INVITE_TTL_NS);
+		});
+	};
+
+	/// The open invites. The owner and admins only, else `#Unauthorized`.
+	public shared query ({ caller }) func listMemberInvites() : async Types.Result<Types.ListMemberInvitesResult> {
+		switch (acl.roleOf(members, caller)) {
+			case (?#EngineOwner or ?#EngineAdmin) ();
+			case _ return #err(#Unauthorized);
+		};
+		let invites = Array.map<(Nat, MemberInvites.Invite), Types.MemberInvite>(
+			MemberInvites.open(memberInvites, Time.now()),
+			func((id, i)) = {
+				invite_id = ?id;
+				name = ?i.name;
+				role = ?i.role;
+				created_by = ?i.createdBy;
+				created_at = ?i.createdAt;
+				expires_at = ?i.expiresAt;
+			}
+		);
+		#ok({ invites = ?invites });
+	};
+
+	/// Revoke an open invite: its token stops working at once. The owner
+	/// revokes any, an admin developer invites only. `#NotFound` for an
+	/// invite that is not open.
+	public shared ({ caller }) func revokeMemberInvite(args : Types.RevokeMemberInviteArgs) : async Types.Result<()> {
+		let ?id = args.invite_id else return #err(#BadRequest("invite_id is required"));
+		let callerRole = acl.roleOf(members, caller);
+		switch (callerRole) {
+			case (?#EngineOwner or ?#EngineAdmin) ();
+			case _ return #err(#Unauthorized);
+		};
+		let now = Time.now();
+		let ?invite = MemberInvites.get(memberInvites, id) else return #err(#NotFound);
+		if (not MemberInvites.isOpen(invite, now)) return #err(#NotFound);
+		if (not canInvite(callerRole, invite.role)) return #err(#Unauthorized);
+		MemberInvites.remove(memberInvites, id);
+		#ok(());
+	};
+
+	/// Where `invite` stands for `caller`: `null` when another principal
+	/// redeemed it, so the token tells that caller nothing.
+	func inviteStateFor(invite : MemberInvites.Invite, caller : Principal) : ?Types.MemberInviteState {
+		let ?r = invite.redeemed else return ?#open;
+		if (not Principal.equal(r.by, caller)) return null;
+		if (acl.isMember(members, caller)) return ?#joined;
+		let ?proposalId = r.proposalId else return ?#declined;
+		if (inviteProposalPending(proposalId, Time.now())) ?#awaiting_approval({
+			proposal_id = ?proposalId;
+		}) else ?#declined;
+	};
+
+	/// Whether proposal `id` may still add an invite's redeemer at `now`: open
+	/// until its deadline, which governance still adopts at (the hourly sweep
+	/// may not have expired it yet), or adopted and running.
+	func inviteProposalPending(id : Nat, now : Int) : Bool {
+		switch (governance.get(govState, id)) {
+			case (?p) {
+				switch (p.status) {
+					case (#open) now <= p.deadline_ns;
+					case (#adopted) true;
+					case _ false;
+				};
+			};
+			case null false;
+		};
+	};
+
+	/// Release the names and role slots of the redeemed invites whose proposal
+	/// settled without adding the redeemer, then remove the expired invites
+	/// that no pending proposal needs.
+	func settleInvites(now : Int) {
+		MemberInvites.releaseSettled(memberInvites, func(id) = inviteProposalPending(id, now), now + MemberInvites.INVITE_TTL_NS);
+		MemberInvites.purge(memberInvites, now);
+	};
+
+	/// What the link shows before and after its redeem. Any caller, the
+	/// anonymous principal too: the token is the access. `#NotFound` for an
+	/// unknown, expired or revoked token, and for a token another principal
+	/// redeemed.
+	public shared query ({ caller }) func getMemberInvite(args : Types.MemberInviteTokenArgs) : async Types.Result<Types.MemberInvitePreview> {
+		let ?token = args.token else return #err(#BadRequest("token is required"));
+		let ?(_, invite) = MemberInvites.findByToken(memberInvites, token, Time.now()) else return #err(#NotFound);
+		let ?state = inviteStateFor(invite, caller) else return #err(#NotFound);
+		#ok({
+			engine_id = engineId;
+			engine_name = invite.engineName;
+			name = ?invite.name;
+			role = ?invite.role;
+			invited_by = ?invite.createdBy;
+			invited_by_name = switch (Map.get(principalNames, Principal.compare, invite.createdBy)) {
+				case (?e) ?e.name;
+				case null null;
+			};
+			expires_at = ?invite.expiresAt;
+			state = ?state;
+			caller_role = acl.roleOf(members, caller);
+		});
+	};
+
+	/// Redeem an invite as the caller. An owner's invite adds the caller at
+	/// once and writes the invite's name for them. An admin's submits an
+	/// `#AddMember` proposal with the admin as the proposer, which runs at once
+	/// under a `#None` policy; the name is written when it executes
+	/// (`nameInvitedMember`). Either name is authored by the invite's creator.
+	/// A second call by the same caller returns where it stands.
+	///
+	/// `#Unauthorized` for the anonymous caller; `#NotFound` for an unknown,
+	/// expired or revoked token, a token another principal redeemed, and an
+	/// invite whose creator may no longer make it; `#BadRequest` for a caller
+	/// that is already a member, or a full proposal queue (the invite stays
+	/// open).
+	public shared ({ caller }) func acceptMemberInvite(args : Types.MemberInviteTokenArgs) : async Types.Result<Types.AcceptMemberInviteResult> {
+		let ?token = args.token else return #err(#BadRequest("token is required"));
+		if (Principal.isAnonymous(caller)) return #err(#Unauthorized);
+		if (not nameable(caller)) return #err(#BadRequest("this principal cannot join by invite"));
+		let now = Time.now();
+		settleInvites(now);
+		let ?(id, invite) = MemberInvites.findByToken(memberInvites, token, now) else return #err(#NotFound);
+		if (invite.redeemed != null) {
+			let ?state = inviteStateFor(invite, caller) else return #err(#NotFound);
+			return #ok({ state = ?state });
+		};
+		if (acl.isMember(members, caller)) return #err(#BadRequest("principal already has a role"));
+		let creatorRole = acl.roleOf(members, invite.createdBy);
+		if (not canInvite(creatorRole, invite.role)) {
+			MemberInvites.remove(memberInvites, id);
+			return #err(#NotFound);
+		};
+
+		if (creatorRole == ?#EngineOwner) {
+			// The invite held its name, so only the cap can refuse it now; the
+			// invite itself stops holding it here.
+			let held : Nat = MemberInvites.countHolding(memberInvites, now) - 1;
+			switch (Names.check(principalNames, ?caller, ?invite.name, held)) {
+				case (#badRequest(reason)) return #err(#BadRequest(reason));
+				case (#name(_) or #clear) ();
+			};
+			switch (manageToResult(acl.addMember(members, invite.createdBy, caller, invite.role))) {
+				case (#err(e)) return #err(e);
+				case (#ok(())) ();
+			};
+			ignore Names.set(principalNames, caller, ?invite.name, invite.createdBy, Nat64.fromIntWrap(now));
+			MemberInvites.setRedeemed(memberInvites, id, ?{ by = caller; at = now; proposalId = null }, now);
+			armMembersReport<system>();
+			return #ok({ state = ?#joined });
+		};
+
+		// A full role fails the add when the vote runs: refuse now, and the
+		// invite stays open.
+		if (acl.countRole(members, invite.role) >= acl.capFor(invite.role)) {
+			return #err(#BadRequest("role member limit reached"));
+		};
+		let action : Types.ProposalAction = #AddMember({
+			principal_id = ?caller;
+			role = ?invite.role;
+			name = null;
+		});
+		switch (Actions.validate(action, selfId)) {
+			case (#err(e)) return #err(e);
+			case (#ok(())) ();
+		};
+		let summary = "Redeemed the invite link for " # invite.name # ". The name is written once this proposal executes.";
+		let p = switch (governance.submit(govState, invite.createdBy, action, summary)) {
+			case (#ok(p)) p;
+			case (#err(e)) return #err(e);
+		};
+		MemberInvites.setRedeemed(memberInvites, id, ?{ by = caller; at = now; proposalId = ?p.id }, p.deadline_ns);
+		if (p.policy == #None) {
+			ignore governance.forceAdopt(p);
+			await executeAdopted(p);
+		};
+		governance.prune(govState);
+		let state = switch (MemberInvites.get(memberInvites, id)) {
+			case (?redeemed) inviteStateFor(redeemed, caller);
+			case null if (acl.isMember(members, caller)) ?#joined else ?#declined;
+		};
+		#ok({ state });
 	};
 
 	// --- app records ---
@@ -3502,9 +3812,29 @@ shared actor class EngineOperator(
 		try {
 			let result = await runAction(action, p.proposer);
 			governance.recordExecution(p, result);
+			switch (action, result) {
+				case (#AddMember(_), #ok(())) nameInvitedMember(p.id);
+				case _ ();
+			};
 		} catch (e) {
 			governance.recordExecution(p, #err(#Internal(Error.message(e))));
 		};
+	};
+
+	/// Write the name of the invite whose redeem submitted proposal
+	/// `proposalId`, for the principal that redeemed it, authored by the
+	/// invite's creator. The invite then stops holding the name.
+	func nameInvitedMember(proposalId : Nat) {
+		let ?(id, invite) = MemberInvites.findByProposal(memberInvites, proposalId) else return;
+		let ?redeemed = invite.redeemed else return;
+		let now = Time.now();
+		// The creator writes it, so it follows the creator's naming rights as
+		// they are now.
+		let mayName = acl.canName(acl.roleOf(members, invite.createdBy), acl.roleOf(members, redeemed.by));
+		if (acl.isMember(members, redeemed.by) and mayName) {
+			ignore Names.set(principalNames, redeemed.by, ?invite.name, invite.createdBy, Nat64.fromIntWrap(now));
+		};
+		MemberInvites.setRedeemed(memberInvites, id, ?{ redeemed with proposalId = null }, now);
 	};
 
 	/// Run a governed action's effect. An adopted proposal carries
@@ -3523,7 +3853,16 @@ shared actor class EngineOperator(
 		switch (action) {
 			case (#AddMember(args)) {
 				switch (args.principal_id, args.role) {
-					case (?target, ?role) afterRosterChange<system>(manageToResult(acl.addMember(members, ownerAuthority, target, role)));
+					case (?target, ?role) {
+						let result = afterRosterChange<system>(manageToResult(acl.addMember(members, ownerAuthority, target, role)));
+						// The vote covered the name. One taken since the
+						// submission is dropped; the add stays.
+						switch (result, checkAddName(proposer, target, args.name)) {
+							case (#ok(()), #ok(name)) nameAddedMember(target, name, proposer);
+							case _ ();
+						};
+						result;
+					};
 					case (null, _) #err(#BadRequest("principal_id is required"));
 					case (_, null) #err(#BadRequest("role is required"));
 				};
@@ -3609,20 +3948,38 @@ shared actor class EngineOperator(
 	/// user or a `#None` policy — auto-adopts and executes in the same call.
 	/// Otherwise the proposal waits for votes.
 	///
-	/// The `summary` is free-form text supplied by the proposer (the
-	/// operator never generates it): callers write whatever human-readable
+	/// The `summary` is free-form text supplied by the proposer (the operator
+	/// writes it only for an invite redeem, see `acceptMemberInvite`): callers
+	/// write whatever human-readable
 	/// description they like, capped at `MAX_SUMMARY_BYTES`. A missing
 	/// `summary` is treated as the empty string.
 	public shared ({ caller }) func submitProposal(args : Types.SubmitProposalArgs) : async Types.Result<Types.SubmitProposalResult> {
 		if (not canPropose(caller)) return #err(#Unauthorized);
-		let action = switch (args.action) {
+		let proposed = switch (args.action) {
 			case (?a) a;
 			case null return #err(#BadRequest("action is required"));
 		};
 		// Structural validation (registry preflight).
-		switch (Actions.validate(action, Principal.fromActor(self))) {
+		switch (Actions.validate(proposed, Principal.fromActor(self))) {
 			case (#err(e)) return #err(e);
 			case (#ok(())) ();
+		};
+		// A name the add would refuse is refused before the vote, and the
+		// proposal stores the checked name, not the raw text.
+		let action : Types.ProposalAction = switch (proposed) {
+			case (#AddMember(add)) {
+				switch (add.principal_id) {
+					case (?target) {
+						if (add.name != null and acl.isMember(members, target)) return #err(#BadRequest("principal already has a role"));
+						switch (checkAddName(caller, target, add.name)) {
+							case (#err(e)) return #err(e);
+							case (#ok(name)) #AddMember({ add with name });
+						};
+					};
+					case null proposed;
+				};
+			};
+			case _ proposed;
 		};
 		// The proposer supplies the summary verbatim; enforce a max size so a
 		// caller can't bloat stable memory with an oversized description.

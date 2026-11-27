@@ -663,11 +663,13 @@ module {
 			var toDrop : Int = total - MAX_PROPOSAL_HISTORY;
 
 			// Settled proposals sorted by id ascending (id is monotonic, so
-			// ascending id == oldest first).
+			// ascending id == oldest first). An adopted one is still running:
+			// its execution records the outcome on it, and a member invite
+			// finds its name by it.
 			let settled = Iter.toArray(
 				Iter.filter<(ProposalId, Proposal)>(
 					Map.entries(state.proposals),
-					func((_, p)) = not isOpen(p)
+					func((_, p)) = not isOpen(p) and p.status != #adopted
 				)
 			);
 			// Map.entries yields ascending keys, so `settled` is already

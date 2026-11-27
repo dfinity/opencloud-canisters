@@ -64,10 +64,12 @@ type RoleResult = record { role : opt Role };
 
 // --- User management ---
 
-// A null principal_id or role is a bad request.
+// A null principal_id or role is a bad request. name is the new member's
+// name, written when the add runs; null or blank adds no name.
 type AddMemberArgs = record {
 	principal_id : opt principal;
 	role : opt Role;
+	name : opt text;
 };
 
 // A null principal_id is a bad request.

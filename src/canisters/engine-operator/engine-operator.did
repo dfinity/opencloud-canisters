@@ -85,10 +85,12 @@ type RoleResult = record { role : opt Role };
 
 // --- User management ---
 
-// A null principal_id or role is a bad request.
+// A null principal_id or role is a bad request. name is the new member's
+// name, written when the add runs; null or blank adds no name.
 type AddMemberArgs = record {
 	principal_id : opt principal;
 	role : opt Role;
+	name : opt text;
 };
 
 // A null principal_id is a bad request.
@@ -125,6 +127,68 @@ type ListPrincipalNamesResult = record { names : opt vec PrincipalName };
 
 // listPrincipalNames is restricted to engine members; a non-member gets err = Unauthorized.
 type ListPrincipalNamesResponse = variant { ok : ListPrincipalNamesResult; err : Error };
+
+// createMemberInvite argument. engine_name is what the page that opens the
+// link shows (a person who is not a member cannot read the engine). A null
+// role is a bad request.
+type CreateMemberInviteArgs = record {
+	name : opt text;
+	role : opt Role;
+	engine_name : opt text;
+};
+
+// The token is in this result only: the operator keeps its SHA-256.
+type CreateMemberInviteResult = record {
+	invite_id : opt nat;
+	token : opt text;
+	expires_at : opt int;
+};
+
+type CreateMemberInviteResponse = variant { ok : CreateMemberInviteResult; err : Error };
+
+// An open invite (nanosecond times).
+type MemberInvite = record {
+	invite_id : opt nat;
+	name : opt text;
+	role : opt Role;
+	created_by : opt principal;
+	created_at : opt int;
+	expires_at : opt int;
+};
+
+type ListMemberInvitesResult = record { invites : opt vec MemberInvite };
+type ListMemberInvitesResponse = variant { ok : ListMemberInvitesResult; err : Error };
+
+type RevokeMemberInviteArgs = record { invite_id : opt nat };
+
+type MemberInviteTokenArgs = record { token : opt text };
+
+// Where an invite stands for the caller. declined: the caller redeemed it,
+// is not a member, and no proposal to add them is open.
+type MemberInviteState = variant {
+	open;
+	awaiting_approval : record { proposal_id : opt nat };
+	joined;
+	declined;
+};
+
+// What the link shows. caller_role is the caller's role on the engine.
+type MemberInvitePreview = record {
+	engine_id : opt text;
+	engine_name : opt text;
+	name : opt text;
+	role : opt Role;
+	invited_by : opt principal;
+	invited_by_name : opt text;
+	expires_at : opt int;
+	state : opt MemberInviteState;
+	caller_role : opt Role;
+};
+
+type GetMemberInviteResponse = variant { ok : MemberInvitePreview; err : Error };
+
+type AcceptMemberInviteResult = record { state : opt MemberInviteState };
+type AcceptMemberInviteResponse = variant { ok : AcceptMemberInviteResult; err : Error };
 
 type GetEngineOwnerResult = record { engine_owner : opt principal };
 type GetPlatformAdminResult = record { platform_admin : opt principal };
@@ -1129,6 +1193,22 @@ service : (opt InitArgs) -> {
 	// characters, unique on the engine.
 	listPrincipalNames : () -> (ListPrincipalNamesResponse) query;
 	setPrincipalName : (SetPrincipalNameArgs) -> (UnitResult);
+
+	// Member invites: a link that lets a person join with their own
+	// principal, for 7 days, once. The owner invites admins and developers,
+	// an admin developers only. createMemberInvite returns the token once;
+	// the operator keeps its SHA-256. The invite holds its name while it is
+	// open and while the vote its redeem started is pending. listMemberInvites (open ones) and revokeMemberInvite: the
+	// owner and admins (an admin revokes developer invites). getMemberInvite:
+	// any caller with the token. acceptMemberInvite adds the caller for an
+	// owner's invite; for an admin's it submits an AddMember proposal with
+	// the admin as the proposer. The invite's name is written once the caller
+	// is a member.
+	createMemberInvite : (CreateMemberInviteArgs) -> (CreateMemberInviteResponse);
+	listMemberInvites : () -> (ListMemberInvitesResponse) query;
+	revokeMemberInvite : (RevokeMemberInviteArgs) -> (UnitResult);
+	getMemberInvite : (MemberInviteTokenArgs) -> (GetMemberInviteResponse) query;
+	acceptMemberInvite : (MemberInviteTokenArgs) -> (AcceptMemberInviteResponse);
 
 	// Permission reads (role -> many permissions)
 	getPermissions : (GetPermissionsArgs) -> (GetPermissionsResult) query;

@@ -95,11 +95,35 @@ module {
 	/// blank. A name equal to the stored one changes nothing, so its last
 	/// write stays. The caller checks who may write.
 	public func set(names : Names, target : Principal, raw : ?Text, by : Principal, now : Nat64) : SetResult {
-		let ?name = normalize(switch (raw) { case (?t) t; case null "" }) else return #badRequest("name must be printable ASCII");
-		if (name == "") {
-			Map.remove(names, Principal.compare, target);
-			return #ok;
+		switch (check(names, ?target, raw, 0)) {
+			case (#badRequest(reason)) #badRequest(reason);
+			case (#clear) {
+				Map.remove(names, Principal.compare, target);
+				#ok;
+			};
+			case (#name(name)) {
+				switch (Map.get(names, Principal.compare, target)) {
+					case (?entry) if (entry.name == name) return #ok;
+					case null ();
+				};
+				Map.add(names, Principal.compare, target, { name; updated_by = by; updated_at = now });
+				#ok;
+			};
 		};
+	};
+
+	/// What `check` found: a clear, the name as it would be stored, or why it is refused.
+	public type CheckResult = {
+		#clear;
+		#name : Text;
+		#badRequest : Text;
+	};
+
+	/// The rules `set` applies, without the write. `target` is `null` for a name that no principal holds yet. `held` counts the
+	/// names kept for principals not known yet (open member invites) toward the cap.
+	public func check(names : Names, target : ?Principal, raw : ?Text, held : Nat) : CheckResult {
+		let ?name = normalize(switch (raw) { case (?t) t; case null "" }) else return #badRequest("name must be printable ASCII");
+		if (name == "") return #clear;
 		if (name.size() > MAX_NAME_CHARS) return #badRequest("name must be at most 50 characters");
 		let k = key(name);
 		if (k == "") return #badRequest("name must hold a letter or a digit");
@@ -107,14 +131,14 @@ module {
 			if (k == reserved) return #badRequest("name is reserved");
 		};
 		for ((p, entry) in Map.entries(names)) {
-			if (p != target and key(entry.name) == k) return #badRequest("name is used by " # Principal.toText(p));
+			if (?p != target and key(entry.name) == k) return #badRequest("name is used by " # Principal.toText(p));
 		};
-		switch (Map.get(names, Principal.compare, target)) {
-			case (?entry) if (entry.name == name) return #ok;
-			case null if (Map.size(names) >= MAX_PRINCIPAL_NAMES) return #badRequest("the engine has 500 names already");
+		let hasName = switch (target) {
+			case (?t) Map.get(names, Principal.compare, t) != null;
+			case null false;
 		};
-		Map.add(names, Principal.compare, target, { name; updated_by = by; updated_at = now });
-		#ok;
+		if (not hasName and Map.size(names) + held >= MAX_PRINCIPAL_NAMES) return #badRequest("the engine has 500 names already");
+		#name(name);
 	};
 
 	/// Every name, in principal order.

@@ -231,9 +231,12 @@ module {
 	// --- user management ---
 
 	/// `addMember` argument. A `null` `principal_id`/`role` is a bad request.
+	/// `name` is the new member's name, written when the add runs; `null` or
+	/// blank adds no name.
 	public type AddMemberArgs = {
 		principal_id : ?Principal;
 		role : ?Role;
+		name : ?Text;
 	};
 
 	/// `removeMember` argument. A `null` `principal_id` is a bad request.
@@ -269,6 +272,62 @@ module {
 
 	/// `listPrincipalNames` result.
 	public type ListPrincipalNamesResult = { names : ?[PrincipalName] };
+
+	/// `createMemberInvite` argument. `engine_name` is what the page that
+	/// opens the link shows; a `null` `role` is a bad request.
+	public type CreateMemberInviteArgs = {
+		name : ?Text;
+		role : ?Role;
+		engine_name : ?Text;
+	};
+
+	/// `createMemberInvite` result. `token` is in this result only.
+	public type CreateMemberInviteResult = {
+		invite_id : ?Nat;
+		token : ?Text;
+		expires_at : ?Int;
+	};
+
+	/// An open invite, as `listMemberInvites` returns it.
+	public type MemberInvite = {
+		invite_id : ?Nat;
+		name : ?Text;
+		role : ?Role;
+		created_by : ?Principal;
+		created_at : ?Int;
+		expires_at : ?Int;
+	};
+
+	public type ListMemberInvitesResult = { invites : ?[MemberInvite] };
+
+	public type RevokeMemberInviteArgs = { invite_id : ?Nat };
+
+	/// `getMemberInvite` and `acceptMemberInvite` argument.
+	public type MemberInviteTokenArgs = { token : ?Text };
+
+	/// Where an invite stands for the caller. `declined`: the caller redeemed
+	/// it and is not a member, and no proposal to add them is open.
+	public type MemberInviteState = {
+		#open;
+		#awaiting_approval : { proposal_id : ?Nat };
+		#joined;
+		#declined;
+	};
+
+	/// What the link shows. `caller_role` is the caller's role on the engine.
+	public type MemberInvitePreview = {
+		engine_id : ?Text;
+		engine_name : ?Text;
+		name : ?Text;
+		role : ?Role;
+		invited_by : ?Principal;
+		invited_by_name : ?Text;
+		expires_at : ?Int;
+		state : ?MemberInviteState;
+		caller_role : ?Role;
+	};
+
+	public type AcceptMemberInviteResult = { state : ?MemberInviteState };
 
 	/// `getEngineOwner` result.
 	public type GetEngineOwnerResult = { engine_owner : ?Principal };

@@ -73,6 +73,8 @@ The operator has grown past the original skeleton. Today it hosts:
     shows it. Only PNG, JPEG and WebP, at most 64 KB: the operator's origin
     is the one agents sign in through, so it serves nothing that could run a
     script.
+18. **Member invites** (`MemberInvites.mo`): a link that lets a person join
+    the engine with their own principal. See "Member invites" below.
 
 Everything else is future work: add methods to `main.mo` and mirror
 them in `engine-operator.did` as needs appear.
@@ -313,6 +315,13 @@ role (`Acl.canName`):
 The platform admin is one principal on every engine, and the console writes
 names as the signed-in user, so it names nobody.
 
+An add can carry the new member's name (`AddMemberArgs.name`), on
+`addMember` and on an `#AddMember` proposal. The right to add a principal is
+the right to name it, so an admin names the admin it adds. The name is
+checked with the text rules when the add is called or the proposal is
+submitted, and written when the add runs. A name taken in between is
+dropped, and the add stays. Later renames follow the table above.
+
 Nobody names the anonymous principal, this operator, the management
 canister or the engine canister: the console gives them their own badge.
 
@@ -332,6 +341,48 @@ Each entry keeps who wrote it last and when, so the console can show that
 before a vote. A name stays when its principal leaves the team, so the
 history can still show it. The map is a stable field from the
 `AddPrincipalNames` migration.
+
+## Member invites
+
+`createMemberInvite`, `listMemberInvites`, `revokeMemberInvite`,
+`getMemberInvite` and `acceptMemberInvite` (`MemberInvites.mo`) let a person
+join with their own principal. The inviter gives a name and a role and gets a
+link; whoever opens it and signs in redeems it. The inviter does not choose
+the principal, as with a principal that someone sends them.
+
+| Creator       | Roles it may invite to |
+| ------------- | ---------------------- |
+| `EngineOwner` | admin, developer       |
+| `EngineAdmin` | developer              |
+
+The platform admin names nobody, so it does not invite.
+
+- The token is 32 bytes from `raw_rand`, as 64 hex digits. The operator keeps
+  only its SHA-256, so the token shows once, in the `createMemberInvite`
+  result.
+- A token works once, for 7 days. `revokeMemberInvite` (the owner, or an admin
+  for a developer invite) ends it at once. At most 20 invites are open.
+  `createMemberInvite` refuses a role whose members and held invites reach
+  its cap. A direct add does not count the invites: a redeem past the cap
+  then fails on the cap and the invite stays open, and a vote that runs past
+  it fails.
+- The name follows the principal-name rules and is required. The invite
+  holds it, and a slot of its role, while it is open and while the proposal
+  its redeem submitted is pending: `setPrincipalName` and another invite
+  refuse the name. A proposal that settles without adding the redeemer
+  releases both.
+- An owner's invite adds the redeemer at once and writes the name. An admin's
+  invite submits an `AddMember` proposal with the admin as the proposer, so
+  the voters approve the principal that redeemed it. The name is written only
+  when that proposal executes: before the vote it is the proposer's word for
+  a principal nobody has checked. The creator authors the name either way.
+- `getMemberInvite` is open to any caller with the token. After the redeem it
+  answers the redeemer only: open, awaiting approval, joined or declined.
+- Removing a member removes the open invites they created.
+- The operator keeps at most 100 invites, redeemed ones included. A new invite
+  removes the oldest redeemed ones that wait for no vote.
+
+The map is a stable field from the `AddMemberInvites` migration.
 
 ## Member reports
 
