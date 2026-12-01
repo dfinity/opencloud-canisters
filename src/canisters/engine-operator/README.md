@@ -327,12 +327,17 @@ canister or the engine canister: the console gives them their own badge.
 
 The text rules (`Names.mo`) keep one name from passing for another:
 
-- Printable ASCII only (0x20 to 0x7E), so no look-alike letter and no
-  zero-width or bidi character. The ends are trimmed and each run of inner
-  spaces is cut to one.
+- Printable ASCII (0x20 to 0x7E) and the Latin letters of Latin-1 and
+  Latin Extended-A, plus the Romanian `Ș` `ș` `Ț` `ț`. So "Björn" and
+  "Łukasz" are names, but no letter of another script can pass for a Latin
+  one, and no zero-width or bidi character gets in. `×`, `÷`, combining
+  marks and the compatibility letters that copy ASCII text (`Ĳ`, `ŀ`, `ſ`,
+  ...) are refused. The ends are trimmed and each run of inner spaces is
+  cut to one.
 - At most 50 characters, at most 500 names on the engine.
-- No two principals whose names match once case, spaces and punctuation are
-  dropped ("Alice B." and "alice b"). The reject names the holder.
+- No two principals whose names match once case, accents, spaces and
+  punctuation are dropped ("Alice B." and "alice b", "Björn" and "BJORN").
+  The reject names the holder.
 - The names of the console's badges (`Engine operator`, `You`, the roles,
   ...) are reserved.
 

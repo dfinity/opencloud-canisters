@@ -1189,8 +1189,9 @@ service : (opt InitArgs) -> {
 
 	// Principal names: one name per principal, member or not. Any member
 	// reads them. The owner names anyone; an admin developers and
-	// non-members only; nobody else names. Printable ASCII, at most 50
-	// characters, unique on the engine.
+	// non-members only; nobody else names. Printable ASCII and precomposed
+	// Latin letters, at most 50 characters, unique on the engine once case
+	// and accents are dropped.
 	listPrincipalNames : () -> (ListPrincipalNamesResponse) query;
 	setPrincipalName : (SetPrincipalNameArgs) -> (UnitResult);
 

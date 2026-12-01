@@ -34,8 +34,8 @@ assert Names.normalize("  GitHub   Actions CI ") == ?"GitHub Actions CI";
 assert Names.normalize("   ") == ?"";
 assert Names.normalize("") == ?"";
 
-// Printable ASCII only: no control, zero-width, bidi, no-break space,
-// look-alike or fullwidth character.
+// Printable ASCII and Latin letters only: no control, zero-width, bidi,
+// no-break space, look-alike, fullwidth or combining character.
 assert Names.normalize("a\nb") == null;
 assert Names.normalize("a\tb") == null;
 assert Names.normalize("Al\u{200B}ice") == null;
@@ -44,13 +44,36 @@ assert Names.normalize("\u{2066}Alice\u{2069}") == null;
 assert Names.normalize("Alice\u{A0}B") == null;
 assert Names.normalize("\u{0430}lice") == null;
 assert Names.normalize("\u{FF21}lice") == null;
-assert Names.normalize("Jos\u{E9}") == null;
+assert Names.normalize("Jose\u{301}") == null;
+assert Names.normalize("O\u{2019}Brien") == null;
 assert Names.normalize("~ CI-key_2 (prod) ~") == ?"~ CI-key_2 (prod) ~";
+assert Names.normalize("Bj\u{F6}rn") == ?"Bj\u{F6}rn";
+assert Names.normalize("Jos\u{E9}") == ?"Jos\u{E9}";
+assert Names.normalize("\u{141}ukasz") == ?"\u{141}ukasz";
+assert Names.normalize("\u{218}tefan") == ?"\u{218}tefan";
 
-// The key drops case, spaces and punctuation.
+// Not letters, or compatibility letters that copy ASCII text.
+assert Names.normalize("2\u{D7}3") == null;
+assert Names.normalize("2\u{F7}3") == null;
+assert Names.normalize("\u{132}") == null;
+assert Names.normalize("\u{133}") == null;
+assert Names.normalize("\u{138}") == null;
+assert Names.normalize("\u{13F}") == null;
+assert Names.normalize("\u{140}") == null;
+assert Names.normalize("\u{149}") == null;
+assert Names.normalize("\u{17F}") == null;
+
+// The key drops case, accents, spaces and punctuation.
 assert Names.key("Alice B.") == Names.key("alice b");
 assert Names.key("GitHub Actions CI") == "githubactionsci";
 assert Names.key("...") == "";
+assert Names.key("Bj\u{F6}rn") == "bjorn";
+assert Names.key("BJ\u{D6}RN") == "bjorn";
+assert Names.key("Stra\u{DF}e") == Names.key("STRASSE");
+assert Names.key("\u{C6}sop") == "aesop";
+assert Names.key("\u{130}") == "i";
+assert Names.key("\u{131}") == "i";
+assert Names.key("\u{218}tefan") == "stefan";
 
 // A set stores the normalized name and who wrote it, when.
 do {
@@ -81,6 +104,11 @@ do {
 	};
 	assert nameOf(names, bob) == null;
 
+	// Accents do not make a name new.
+	assert Names.set(names, alice, ?"Bj\u{F6}rn", writer, 8) == #ok;
+	assert refused(Names.set(names, bob, ?"BJORN", writer, 8));
+	assert refused(Names.set(names, bob, ?"Bj\u{F8}rn", writer, 8));
+
 	// A null or blank name clears it; clearing nothing is fine.
 	assert Names.set(names, alice, null, writer, 9) == #ok;
 	assert nameOf(names, alice) == null;
@@ -108,6 +136,7 @@ do {
 	assert refused(Names.set(names, alice, ?"Engine operator", writer, 2));
 	assert refused(Names.set(names, alice, ?"Developer", writer, 2));
 	assert refused(Names.set(names, alice, ?"engine-admin", writer, 2));
+	assert refused(Names.set(names, alice, ?"\u{C1}dmin", writer, 2));
 	assert refused(Names.set(names, alice, ?(fifty # "x"), writer, 2));
 	assert Names.set(names, alice, ?fifty, writer, 2) == #ok;
 	assert Map.size(names) == 1;
