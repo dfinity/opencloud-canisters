@@ -173,7 +173,8 @@ module {
 	// take: pre-upgrade safety net + the direct `takeCanisterSnapshot`
 	// endpoint (`replace_snapshot` left null — always a fresh snapshot).
 	// list: backs `listCanisterSnapshots`. load: backs the
-	// `restore_canister_snapshot` governed action.
+	// `restore_canister_snapshot` governed action. delete: backs the
+	// `delete_canister_snapshot` governed action.
 
 	public type TakeCanisterSnapshotArgs = {
 		canister_id : Principal;
@@ -192,6 +193,11 @@ module {
 		canister_id : Principal;
 		snapshot_id : Blob;
 		sender_canister_version : ?Nat64;
+	};
+
+	public type DeleteCanisterSnapshotArgs = {
+		canister_id : Principal;
+		snapshot_id : Blob;
 	};
 
 	// --- canister_info -----------------------------------------------------
@@ -237,6 +243,7 @@ module {
 		take_canister_snapshot : TakeCanisterSnapshotArgs -> async Snapshot;
 		list_canister_snapshots : ListCanisterSnapshotsArgs -> async [Snapshot];
 		load_canister_snapshot : LoadCanisterSnapshotArgs -> async ();
+		delete_canister_snapshot : DeleteCanisterSnapshotArgs -> async ();
 		/// `canister_status` on the UPDATE path. The management canister
 		/// exports it on both paths; `controllersOf` (invoked from the
 		/// operator's update-only protect/unprotect flows) needs the update
@@ -414,6 +421,20 @@ module {
 				canister_id = canisterId;
 				snapshot_id = snapshotId;
 				sender_canister_version = null;
+			});
+			#ok(());
+		} catch (e) {
+			#err(#Internal(Error.message(e)));
+		};
+	};
+
+	/// Delete snapshot `snapshotId` of `canisterId`. Fails (`#err(#Internal)`)
+	/// rather than trapping on a management reject.
+	public func deleteSnapshot(canisterId : Principal, snapshotId : Blob) : async Types.Result<()> {
+		try {
+			await management.delete_canister_snapshot({
+				canister_id = canisterId;
+				snapshot_id = snapshotId;
 			});
 			#ok(());
 		} catch (e) {

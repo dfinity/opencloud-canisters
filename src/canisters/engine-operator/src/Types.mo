@@ -815,7 +815,8 @@ module {
 	//
 	// Snapshots let a protected canister be rolled back. Listing is open to
 	// any engine member; taking is a direct call (owner / platform admin /
-	// admin); restoring is proposal-only (see `#RestoreCanisterSnapshot`).
+	// admin); restoring and deleting are proposal-only (see
+	// `#RestoreCanisterSnapshot` / `#DeleteCanisterSnapshot`).
 
 	/// A canister snapshot's metadata, mirroring the management canister's
 	/// `snapshot` record. All fields `opt` per the wrapper convention.
@@ -838,6 +839,13 @@ module {
 	/// `#RestoreCanisterSnapshot` payload — restore a single PROTECTED
 	/// canister to `snapshot_id`. A `null` field is a bad request.
 	public type RestoreCanisterSnapshotArgs = {
+		canister_id : ?Principal;
+		snapshot_id : ?Blob;
+	};
+
+	/// `#DeleteCanisterSnapshot` payload — delete one snapshot of a single
+	/// PROTECTED canister. A `null` field is a bad request.
+	public type DeleteCanisterSnapshotArgs = {
 		canister_id : ?Principal;
 		snapshot_id : ?Blob;
 	};
@@ -866,6 +874,8 @@ module {
 	///   * `#RestoreCanisterSnapshot` — restore a single PROTECTED canister to
 	///     one of its snapshots. Same protected-only / not-self rules as
 	///     `#UpgradeCanister`.
+	///   * `#DeleteCanisterSnapshot` — delete one snapshot of a single
+	///     PROTECTED canister. Same protected-only / not-self rules.
 	public type ProposalAction = {
 		#AddMember : AddMemberArgs;
 		#RemoveMember : RemoveMemberArgs;
@@ -874,6 +884,7 @@ module {
 		#UnprotectCanisters : ProtectCanistersArgs;
 		#UpgradeCanister : UpgradeCanisterArgs;
 		#RestoreCanisterSnapshot : RestoreCanisterSnapshotArgs;
+		#DeleteCanisterSnapshot : DeleteCanisterSnapshotArgs;
 	};
 
 	/// `#DeleteCanisters` payload — the batch of canisters to stop + delete.

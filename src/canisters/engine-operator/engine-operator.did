@@ -898,8 +898,9 @@ type ListProtectedCanistersResponse = variant {
 // --- Canister snapshots ---
 // Snapshots let a protected canister be rolled back. listCanisterSnapshots is
 // any engine member; takeCanisterSnapshot is a direct call (owner / platform
-// admin / admin, protected canisters only); restoring is proposal-only (see
-// RestoreCanisterSnapshot in ProposalAction).
+// admin / admin, protected canisters only); restoring and deleting are
+// proposal-only (see RestoreCanisterSnapshot and DeleteCanisterSnapshot in
+// ProposalAction).
 
 // A canister snapshot's metadata (mirrors the management canister's snapshot).
 type SnapshotView = record {
@@ -927,6 +928,13 @@ type TakeCanisterSnapshotResponse = variant {
 // RestoreCanisterSnapshot payload — restore a single PROTECTED canister to
 // snapshot_id. A null field is a bad request.
 type RestoreCanisterSnapshotArgs = record {
+	canister_id : opt principal;
+	snapshot_id : opt blob;
+};
+
+// DeleteCanisterSnapshot payload — delete one snapshot of a single PROTECTED
+// canister. A null field is a bad request.
+type DeleteCanisterSnapshotArgs = record {
 	canister_id : opt principal;
 	snapshot_id : opt blob;
 };
@@ -986,7 +994,9 @@ type UpgradeCanisterArgs = record {
 // default to 1 approval; unprotect hands control back to the proposer.
 // UpgradeCanister replaces the code of a single PROTECTED canister and
 // defaults to 1 approval; it has no direct endpoint (the operator is the
-// canister's sole controller).
+// canister's sole controller). RestoreCanisterSnapshot and
+// DeleteCanisterSnapshot act on one snapshot of a single PROTECTED canister
+// and default to 1 approval.
 type ProposalAction = variant {
 	AddMember : AddMemberArgs;
 	RemoveMember : RemoveMemberArgs;
@@ -995,6 +1005,7 @@ type ProposalAction = variant {
 	UnprotectCanisters : ProtectCanistersArgs;
 	UpgradeCanister : UpgradeCanisterArgs;
 	RestoreCanisterSnapshot : RestoreCanisterSnapshotArgs;
+	DeleteCanisterSnapshot : DeleteCanisterSnapshotArgs;
 };
 
 // The adoption rule attached to an action kind (one policy per kind).
@@ -1410,7 +1421,8 @@ service : (opt InitArgs) -> {
 	// Canister snapshots. listCanisterSnapshots is any engine member.
 	// takeCanisterSnapshot is a direct call (owner / platform admin / admin,
 	// via the ManageProtectedCanisters permission) on a PROTECTED canister.
-	// Restoring is proposal-only (RestoreCanisterSnapshot). UPDATE calls.
+	// Restoring and deleting are proposal-only (RestoreCanisterSnapshot,
+	// DeleteCanisterSnapshot). UPDATE calls.
 	listCanisterSnapshots : (SnapshotCanisterArgs) -> (ListCanisterSnapshotsResponse);
 	takeCanisterSnapshot : (SnapshotCanisterArgs) -> (TakeCanisterSnapshotResponse);
 

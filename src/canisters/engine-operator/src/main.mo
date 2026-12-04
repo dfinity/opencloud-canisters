@@ -3561,8 +3561,9 @@ shared actor class EngineOperator(
 	// --- canister snapshots ---------------------------------------------
 	//
 	// list: any engine member. take: direct, `#ManageProtectedCanisters`
-	// permission, protected canisters only. restore: proposal-only (see
-	// `#RestoreCanisterSnapshot` / `doRestore`).
+	// permission, protected canisters only. restore and delete:
+	// proposal-only (see `#RestoreCanisterSnapshot` / `doRestore` and
+	// `#DeleteCanisterSnapshot` / `doDeleteSnapshot`).
 
 	/// Map a management snapshot record onto the public view.
 	func snapshotView(s : Management.Snapshot) : Types.SnapshotView {
@@ -3637,6 +3638,27 @@ shared actor class EngineOperator(
 			case null return #err(#BadRequest("snapshot_id is required"));
 		};
 		await Management.loadSnapshot(canisterId, snapshotId);
+	};
+
+	/// Delete one snapshot of a single PROTECTED canister. Rejects a target
+	/// that is not protected or is the operator itself. Shared by the
+	/// governance executor only (`#DeleteCanisterSnapshot`).
+	func doDeleteSnapshot(args : Types.DeleteCanisterSnapshotArgs) : async Types.Result<()> {
+		let canisterId = switch (args.canister_id) {
+			case (?c) c;
+			case null return #err(#BadRequest("canister_id is required"));
+		};
+		if (Principal.equal(canisterId, Principal.fromActor(self))) {
+			return #err(#BadRequest("refusing to delete a snapshot of the operator's own canister"));
+		};
+		if (not protectedApi.contains(protectedCanisters, canisterId)) {
+			return #err(#BadRequest("canister is not protected: " # Principal.toText(canisterId)));
+		};
+		let snapshotId = switch (args.snapshot_id) {
+			case (?s) s;
+			case null return #err(#BadRequest("snapshot_id is required"));
+		};
+		await Management.deleteSnapshot(canisterId, snapshotId);
 	};
 
 	func joinPrincipals(ps : [Principal]) : Text {
@@ -3912,6 +3934,7 @@ shared actor class EngineOperator(
 			};
 			case (#UpgradeCanister(args)) await doUpgrade(args);
 			case (#RestoreCanisterSnapshot(args)) await doRestore(args);
+			case (#DeleteCanisterSnapshot(args)) await doDeleteSnapshot(args);
 		};
 	};
 

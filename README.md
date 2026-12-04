@@ -35,6 +35,12 @@ dev-dependencies, which never reach the wasm.
 [`release.json`](release.json) names the release and gives the sha256 of each
 wasm it built, the bytes OpenCloud deploys.
 
+[`CHANGELOG.md`](CHANGELOG.md) lists, for each release this repository got,
+the canisters whose sha256 changed from the release before. Each sync writes
+it again from the `release.json` of every earlier sync commit, so it tells
+only what this repository shows. A release that mainnet went back to (a
+rollback) gets a new section.
+
 ## Checking the wasm
 
 The build is reproducible: these folders build to the released wasm, byte for

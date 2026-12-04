@@ -580,7 +580,7 @@ only be changed via the `upgrade_canister` **governed action**
 
 ### Snapshots
 
-A protected canister can be snapshotted and rolled back. Three surfaces:
+A protected canister can be snapshotted and rolled back. Four surfaces:
 
 - **`listCanisterSnapshots`** — any engine member; returns a **protected**
   canister's snapshot metadata (a non-protected target is a `#BadRequest`,
@@ -598,6 +598,11 @@ A protected canister can be snapshotted and rolled back. Three surfaces:
   may never be the operator (`doRestore` in `main.mo`; structural preflight in
   `Actions.validate`). Restoring is destructive to current state, hence the
   proposal gate.
+- **`#DeleteCanisterSnapshot`** — a **proposal-only** governed action
+  (default `1 approval`), deleting one snapshot of a protected canister via
+  the management canister's `delete_canister_snapshot`. Same rules as
+  `#RestoreCanisterSnapshot` (`doDeleteSnapshot` in `main.mo`). A deleted
+  snapshot is a rollback point gone for good, hence the proposal gate.
 
 ## Governance
 

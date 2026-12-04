@@ -69,6 +69,7 @@ module {
 	public let KIND_UNPROTECT_CANISTERS : Text = "unprotect_canisters";
 	public let KIND_UPGRADE_CANISTER : Text = "upgrade_canister";
 	public let KIND_RESTORE_CANISTER_SNAPSHOT : Text = "restore_canister_snapshot";
+	public let KIND_DELETE_CANISTER_SNAPSHOT : Text = "delete_canister_snapshot";
 
 	/// Every registered action kind, in a stable order. Drives
 	/// `getGovernanceSettings` and the "is this action governed?" check
@@ -80,7 +81,8 @@ module {
 		KIND_PROTECT_CANISTERS,
 		KIND_UNPROTECT_CANISTERS,
 		KIND_UPGRADE_CANISTER,
-		KIND_RESTORE_CANISTER_SNAPSHOT
+		KIND_RESTORE_CANISTER_SNAPSHOT,
+		KIND_DELETE_CANISTER_SNAPSHOT
 	];
 
 	/// Whether `kind` is a registered governed action.
@@ -103,6 +105,7 @@ module {
 			case (#UnprotectCanisters(_)) KIND_UNPROTECT_CANISTERS;
 			case (#UpgradeCanister(_)) KIND_UPGRADE_CANISTER;
 			case (#RestoreCanisterSnapshot(_)) KIND_RESTORE_CANISTER_SNAPSHOT;
+			case (#DeleteCanisterSnapshot(_)) KIND_DELETE_CANISTER_SNAPSHOT;
 		};
 	};
 
@@ -125,6 +128,9 @@ module {
 			};
 			case (#RestoreCanisterSnapshot(args)) {
 				{ kind = KIND_RESTORE_CANISTER_SNAPSHOT; payload = to_candid (args) };
+			};
+			case (#DeleteCanisterSnapshot(args)) {
+				{ kind = KIND_DELETE_CANISTER_SNAPSHOT; payload = to_candid (args) };
 			};
 		};
 	};
@@ -167,6 +173,11 @@ module {
 		} else if (envelope.kind == KIND_RESTORE_CANISTER_SNAPSHOT) {
 			switch (from_candid (envelope.payload) : ?Types.RestoreCanisterSnapshotArgs) {
 				case (?args) ?#RestoreCanisterSnapshot(args);
+				case null null;
+			};
+		} else if (envelope.kind == KIND_DELETE_CANISTER_SNAPSHOT) {
+			switch (from_candid (envelope.payload) : ?Types.DeleteCanisterSnapshotArgs) {
+				case (?args) ?#DeleteCanisterSnapshot(args);
 				case null null;
 			};
 		} else {
@@ -234,6 +245,10 @@ module {
 		} else if (kind == KIND_RESTORE_CANISTER_SNAPSHOT) {
 			// Restoring rolls a protected canister back to a snapshot —
 			// destructive to current state — so one other admin's approval.
+			#Approvals({ count = ?1 });
+		} else if (kind == KIND_DELETE_CANISTER_SNAPSHOT) {
+			// Deleting a snapshot removes a rollback point for good, so one
+			// other admin's approval.
 			#Approvals({ count = ?1 });
 		} else {
 			// Unknown kind — most conservative default. Unreachable for
@@ -327,6 +342,18 @@ module {
 					case (?canisterId, ?_) {
 						if (Principal.equal(canisterId, selfId)) {
 							return #err(#BadRequest("refusing to restore the operator's own canister"));
+						};
+						#ok(());
+					};
+					case (null, _) #err(#BadRequest("canister_id is required"));
+					case (_, null) #err(#BadRequest("snapshot_id is required"));
+				};
+			};
+			case (#DeleteCanisterSnapshot(args)) {
+				switch (args.canister_id, args.snapshot_id) {
+					case (?canisterId, ?_) {
+						if (Principal.equal(canisterId, selfId)) {
+							return #err(#BadRequest("refusing to delete a snapshot of the operator's own canister"));
 						};
 						#ok(());
 					};
