@@ -8,6 +8,7 @@
 import Array "mo:core/Array";
 import Char "mo:core/Char";
 import Int "mo:core/Int";
+import Iter "mo:core/Iter";
 import List "mo:core/List";
 import Map "mo:core/Map";
 import Nat "mo:core/Nat";
@@ -102,19 +103,104 @@ module {
 
 	// --- redaction ---------------------------------------------------------------
 
-	/// The Stripe ids a line can carry, cut to the prefix and their last four
-	/// characters. `cs_` (a Checkout session, in the session paths and lines)
-	/// is redacted beside the ones the monitoring plan names.
+	/// The Stripe ids a line can carry, cut to their prefix. `cs_` (a
+	/// Checkout session, in the session paths and lines) is redacted beside
+	/// the ones the monitoring plan names.
 	public let STRIPE_PREFIXES : [Text] = ["cus_", "in_", "pi_", "ch_", "evt_", "dp_", "re_", "pm_", "promo_", "sub_", "ii_", "cs_"];
 
-	/// The line as `/logs` may show it to anyone: an email address to
-	/// `<email>`, a principal cut to its first five characters and `…`, a
-	/// Stripe id to its prefix, `…` and its last four characters, and an
-	/// engine id the backend mints (`engine-<uuid>`) to `engine-…` and its
-	/// last four: a reserved engine's id is all `fund` asks of a buyer, so it
-	/// is no one else's to read. Amounts, order ids and Stripe's own words
-	/// stay.
-	public func redact(line : Text) : Text = redactIds(redactEmails(line));
+	/// The line as `/logs` may show it to anyone, with nothing left that ties
+	/// it to one payer, engine or order: a URL to `<url>`, an email address
+	/// to `<email>`, a principal to `<principal>`, a Stripe id to its prefix
+	/// and `…`, an engine or order id (`engine-<uuid>`, `order-<uuid>`,
+	/// wherever it sits) to its prefix and `…`, a value Stripe quotes to
+	/// `'…'`, the coupon in `once coupon
+	/// <coupon> of` to `…`, and every figure to `…` but a Stripe call's
+	/// status and time. Each of these, even in part, joins the line to public
+	/// records: an order id hashes to its transfer's memo on the cycles
+	/// ledger, a block or an exact cycles figure names that transfer, the
+	/// engine canister lists every engine with its subscription, and the last
+	/// four characters of an id are enough to match it against that list or
+	/// to link one payer's lines over time. Figures reach a line from
+	/// `reason` texts and `debug_show` payloads too, so a figure goes by
+	/// default rather than by the word beside it. Kinds, Stripe's own words
+	/// (a decline code, an event type) and dates stay. `icp canister logs`
+	/// keeps every line whole for controllers.
+	public func redact(line : Text) : Text = redactIds(redactCoupon(redactQuoted(redactEmails(redactUrls(line)))));
+
+	/// Stripe quotes the value its message is about (`No such coupon:
+	/// 'PARTNER-ALICE'`), which can be any text of the payer's: what sits
+	/// between the quotes goes. A quote after a letter or digit is an
+	/// apostrophe (`the order's`) and opens nothing.
+	func redactQuoted(line : Text) : Text {
+		if (not Text.contains(line, #char '\'')) return line;
+		let chars = Text.toArray(line);
+		let n = chars.size();
+		var out = "";
+		var i = 0;
+		label scan while (i < n) {
+			if (chars[i] == '\'' and (i == 0 or not idChar(chars[i - 1])) and i + 1 < n and not Char.isWhitespace(chars[i + 1])) {
+				var j = i + 1;
+				while (j < n) {
+					if (chars[j] == '\'' and (j + 1 == n or not idChar(chars[j + 1]))) {
+						out #= "'…'";
+						i := j + 1;
+						continue scan;
+					};
+					j += 1;
+				};
+			};
+			out #= Char.toText(chars[i]);
+			i += 1;
+		};
+		out;
+	};
+
+	/// A page's URL carries tokens of the payer's own (a hosted invoice, a
+	/// Checkout session) in shapes no id rule knows: it goes whole, up to the
+	/// quote, bracket, separator or space that ends it.
+	func redactUrls(line : Text) : Text {
+		if (not Text.contains(line, #text "://")) return line;
+		let chars = Text.toArray(line);
+		let n = chars.size();
+		var out = "";
+		var i = 0;
+		while (i < n) {
+			if (startsUrlAt(chars, i)) {
+				var j = i;
+				while (j < n and addressChar(chars[j]) and chars[j] != '\'') j += 1;
+				out #= "<url>";
+				i := j;
+			} else {
+				out #= Char.toText(chars[i]);
+				i += 1;
+			};
+		};
+		out;
+	};
+
+	func startsUrlAt(chars : [Char], i : Nat) : Bool {
+		if (i > 0 and idChar(chars[i - 1])) return false;
+		for (scheme in ["https://", "http://"].vals()) {
+			let s = Text.toArray(scheme);
+			if (i + s.size() <= chars.size() and Array.tabulate<Bool>(s.size(), func k = chars[i + k] == s[k]).all(func same = same)) return true;
+		};
+		false;
+	};
+
+	let ONCE_COUPON : Text = "once coupon ";
+
+	/// The coupon a payer used up is Stripe's text, any characters at all:
+	/// all of it goes, up to the ` of ` that names the payer.
+	func redactCoupon(line : Text) : Text {
+		let parts = Text.split(line, #text ONCE_COUPON);
+		let ?head = parts.next() else return line;
+		let ?rest = parts.next() else return line;
+		var tail = rest;
+		for (more in parts) tail #= ONCE_COUPON # more;
+		let pieces = Iter.toArray(Text.split(tail, #text " of "));
+		let after = if (pieces.size() < 2) "" else " of " # pieces[pieces.size() - 1];
+		head # ONCE_COUPON # "…" # after;
+	};
 
 	/// What can sit around an `@` in an address, Stripe's quoting included:
 	/// anything but whitespace and the brackets and separators prose puts
@@ -154,59 +240,92 @@ module {
 	/// and `-`.
 	func idChar(c : Char) : Bool = ascii(c, 'a', 'z') or ascii(c, 'A', 'Z') or ascii(c, '0', '9') or c == '_' or c == '-';
 
+	/// Words are cut by what they are and, for a figure, by the word beside
+	/// it: only a Stripe call's status and time are kept.
 	func redactIds(line : Text) : Text {
 		let chars = Text.toArray(line);
 		let n = chars.size();
-		var out = "";
+		// Runs of id characters (words) and of the others, in order.
+		let runs = List.empty<(Text, Bool)>();
 		var i = 0;
 		while (i < n) {
-			if (idChar(chars[i])) {
-				var j = i;
-				while (j < n and idChar(chars[j])) j += 1;
-				out #= redactWord(chars.sliceToArray(i, j));
-				i := j;
-			} else {
-				out #= Char.toText(chars[i]);
-				i += 1;
-			};
+			let word = idChar(chars[i]);
+			var j = i;
+			while (j < n and idChar(chars[j]) == word) j += 1;
+			List.add(runs, (Text.fromArray(chars.sliceToArray(i, j)), word));
+			i := j;
+		};
+		let all = List.toArray(runs);
+		func wordAt(k : Int) : ?Text {
+			if (k < 0 or k >= all.size()) return null;
+			let (text, word) = all[Int.abs(k)];
+			if (word) ?text else null;
+		};
+		func spaceAt(k : Int) : Bool = k >= 0 and k < all.size() and all[Int.abs(k)].0 == " ";
+		var out = "";
+		for ((k, (text, word)) in Array.enumerate(all)) {
+			out #= (
+				if (not word) text else {
+					let before = if (spaceAt(k - 1)) wordAt(k - 2) else null;
+					let after = if (spaceAt(k + 1)) wordAt(k + 2) else null;
+					redactWord(Text.toArray(text), before, after);
+				}
+			);
 		};
 		out;
 	};
 
-	func redactWord(word : [Char]) : Text {
-		if (isPrincipalText(word)) return Text.fromArray(word.sliceToArray(0, 5)) # "…";
+	func redactWord(word : [Char], before : ?Text, after : ?Text) : Text {
+		if (isPrincipalText(word)) return "<principal>";
+		if (isFigure(word)) return if (isStripeCallFigure(word, before, after)) Text.fromArray(word) else "…";
 		let text = Text.fromArray(word);
 		for (prefix in STRIPE_PREFIXES.vals()) {
-			if (Text.startsWith(text, #text prefix) and word.size() > prefix.size() + 4) {
-				return prefix # "…" # Text.fromArray(word.sliceToArray(-4, word.size()));
-			};
+			if (Text.startsWith(text, #text prefix) and word.size() > prefix.size() + 4) return prefix # "…";
 		};
-		if (not Text.contains(text, #text ENGINE_PREFIX)) return text;
+		if (not Text.contains(text, #text ENGINE_PREFIX) and not Text.contains(text, #text ORDER_PREFIX)) return text;
 		// Wherever it sits: a top-up's reference carries its engine's id.
 		var out = "";
 		var i = 0;
-		while (i < word.size()) {
-			if (isEngineIdAt(word, i)) {
-				out #= ENGINE_PREFIX # "…" # Text.fromArray(word.sliceToArray((i + ENGINE_ID_SIZE - 4 : Int), i + ENGINE_ID_SIZE));
-				i += ENGINE_ID_SIZE;
-			} else {
-				out #= Char.toText(word[i]);
-				i += 1;
+		label scan while (i < word.size()) {
+			for (prefix in [ENGINE_PREFIX, ORDER_PREFIX].vals()) {
+				if (isUuidIdAt(word, i, prefix)) {
+					out #= prefix # "…";
+					i += prefix.size() + UUID_SIZE;
+					continue scan;
+				};
 			};
+			out #= Char.toText(word[i]);
+			i += 1;
 		};
 		out;
 	};
 
-	let ENGINE_PREFIX : Text = "engine-";
-	/// `engine-` and a hyphenated UUID.
-	let ENGINE_ID_SIZE : Nat = 43;
+	/// Digits, as `Nat.toText` writes them or `debug_show` does (`1_000`),
+	/// a sign allowed.
+	func isFigure(word : [Char]) : Bool {
+		let digits = if (word.size() > 0 and word[0] == '-') word.sliceToArray(1, word.size()) else word;
+		digits.size() > 0 and ascii(digits[0], '0', '9') and digits.all(func c = ascii(c, '0', '9') or c == '_');
+	};
 
-	/// Whether `engine-` and a lowercase hyphenated UUID start at `i`.
-	func isEngineIdAt(word : [Char], i : Nat) : Bool {
-		if (i + ENGINE_ID_SIZE > word.size()) return false;
-		for ((k, c) in Array.enumerate(Text.toArray(ENGINE_PREFIX))) if (word[i + k] != c) return false;
-		for (k in Nat.range(0, 36)) {
-			let c = word[i + ENGINE_PREFIX.size() + k];
+	/// `stripe GET <path> <status> in <ms> ms` (`Stripe.callLine`) and
+	/// `stripe <status> <code>` (`Stripe.failureText`): an HTTP status and a
+	/// time say how Stripe answered, not who paid.
+	func isStripeCallFigure(word : [Char], before : ?Text, after : ?Text) : Bool {
+		if (after == ?"ms") return true;
+		word.size() == 3 and ascii(word[0], '1', '5') and (after == ?"in" or before == ?"stripe");
+	};
+
+	let ENGINE_PREFIX : Text = "engine-";
+	let ORDER_PREFIX : Text = "order-";
+	/// A hyphenated UUID.
+	let UUID_SIZE : Nat = 36;
+
+	/// Whether `prefix` and a lowercase hyphenated UUID start at `i`.
+	func isUuidIdAt(word : [Char], i : Nat, prefix : Text) : Bool {
+		if (i + prefix.size() + UUID_SIZE > word.size()) return false;
+		for ((k, c) in Array.enumerate(Text.toArray(prefix))) if (word[i + k] != c) return false;
+		for (k in Nat.range(0, UUID_SIZE)) {
+			let c = word[i + prefix.size() + k];
 			let ok = switch (k) {
 				case (8 or 13 or 18 or 23) c == '-';
 				case _ ascii(c, '0', '9') or ascii(c, 'a', 'f');

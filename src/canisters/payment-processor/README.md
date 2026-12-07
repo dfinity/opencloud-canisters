@@ -480,14 +480,25 @@ through `Stripe.Config.called`), which does three things: prints it whole to
 the on-chain log (controllers only, `icp canister logs`), counts it in
 `log_lines_total{kind,priority}`, and keeps a **redacted** copy in a ring
 buffer of 2,000 lines (`Log.mo`) that `GET /logs` serves to anyone. The copy
-turns an email address (the whole run around its `@`) into `<email>`, cuts a
-principal to its first five characters and `…`, a Stripe id (`cus_`, `in_`,
-`pi_`, `ch_`, `evt_`, `dp_`, `re_`, `pm_`, `promo_`, `sub_`, `ii_`, `cs_`) to
-its prefix, `…` and its last four characters, and an engine id the backend
-mints (`engine-<uuid>`, wherever it sits, a top-up's reference included) to
-`engine-…` and its last four: a reserved engine's id is all `fund` asks of its
-buyer, so it is no one else's to read. Amounts and order ids stay. Each print
-site has one kind, and each kind one priority:
+keeps nothing that ties a line to one payer, engine or order. It turns a URL
+into `<url>` (a page's URL carries the payer's own tokens), an email address
+(the whole run around its `@`) into `<email>` and a principal into
+`<principal>`. It cuts a Stripe id (`cus_`, `in_`, `pi_`, `ch_`, `evt_`,
+`dp_`, `re_`, `pm_`, `promo_`, `sub_`, `ii_`, `cs_`) to its prefix and `…`,
+and an engine id or order id (`engine-<uuid>`, `order-<uuid>`, wherever it
+sits, a top-up's reference included) to `engine-…` or `order-…`. The coupon
+in `once coupon <coupon> of` goes whole, and so does a value Stripe quotes in
+its message (`No such coupon: '…'`). Every figure becomes `…` (`1_000` as
+`debug_show` writes it included), but a Stripe call's status and time
+(`<status> in <ms> ms`, `stripe <status>`): amounts, blocks and subscriptions
+reach a line through `reason` texts and `debug_show` payloads in shapes of
+their own, so a figure goes by default. Each of these joins a line to public
+records, even in part: an order id hashes to its funding transfer's memo on
+the cycles ledger, a block or an exact cycles figure names that transfer, the
+engine canister lists every engine with its subscription, and the last four
+characters of an id match it against that list or link one payer's lines over
+time. Kinds, Stripe's own words (a decline code, an event type) and dates
+stay; `icp canister logs` has every line whole. Each print site has one kind, and each kind one priority:
 
 | Kind                     | Priority | Lines                                                                                                                                                       |
 | ------------------------ | -------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------- |

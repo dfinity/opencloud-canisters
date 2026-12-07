@@ -41,6 +41,9 @@ it again from the `release.json` of every earlier sync commit, so it tells
 only what this repository shows. A release that mainnet went back to (a
 rollback) gets a new section.
 
+The [OpenCloud changelog](https://opencloud.org/changelog) lists the changes in
+the OpenCloud console.
+
 ## Checking the wasm
 
 The build is reproducible: these folders build to the released wasm, byte for

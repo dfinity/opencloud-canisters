@@ -16,12 +16,13 @@ let CANISTER = "rqkqg-niaaa-aaaay-aadpa-cai";
 
 // --- redaction ---------------------------------------------------------------
 
-// Principals: the first five characters and an ellipsis, wherever they sit.
-assert Log.redact("paused by " # USER) == "paused by g4bvb…";
-assert Log.redact("withdrawing 5 cycles to " # CANISTER # ", by " # USER) == "withdrawing 5 cycles to rqkqg…, by g4bvb…";
-assert Log.redact("payer " # USER # ": customer unreadable") == "payer g4bvb…: customer unreadable";
-assert Log.redact("forgot the email of " # USER # ".") == "forgot the email of g4bvb….";
-assert Log.redact("anonymous 2vxsx-fae") == "anonymous 2vxsx…";
+// Principals: `<principal>`, wherever they sit. Even five characters would
+// match an engine's manager in the engine canister's public records.
+assert Log.redact("paused by " # USER) == "paused by <principal>";
+assert Log.redact("withdrawing 5 cycles to " # CANISTER # ", by " # USER) == "withdrawing … cycles to <principal>, by <principal>";
+assert Log.redact("payer " # USER # ": customer unreadable") == "payer <principal>: customer unreadable";
+assert Log.redact("forgot the email of " # USER # ".") == "forgot the email of <principal>.";
+assert Log.redact("anonymous 2vxsx-fae") == "anonymous <principal>";
 assert Log.isPrincipalText(Text.toArray(USER));
 assert Log.isPrincipalText(Text.toArray(CANISTER));
 assert Log.isPrincipalText(Text.toArray("aaaaa-aa"));
@@ -34,21 +35,22 @@ assert not Log.isPrincipalText(Text.toArray("abcd1-abc"));
 assert not Log.isPrincipalText(Text.toArray("abcde-"));
 assert not Log.isPrincipalText(Text.toArray("Abcde-abc"));
 
-// Stripe ids: the prefix, an ellipsis and the last four characters.
-assert Log.redact("payment-processor stripe GET /v1/customers/cus_Q1w2E3r4T5y6 200 in 812 ms") == "payment-processor stripe GET /v1/customers/cus_…T5y6 200 in 812 ms";
-assert Log.redact("stripe POST /v1/invoices/in_1PxYz2AbCdEf/pay 402 in 1500 ms") == "stripe POST /v1/invoices/in_…CdEf/pay 402 in 1500 ms";
-assert Log.redact("webhook evt_1AbCdEfGh invoice.paid for in_9ZyXwVuT: applied") == "webhook evt_…EfGh invoice.paid for in_…wVuT: applied";
-assert Log.redact("payment intent pi_3Abc123456 is not the order's; ignored") == "payment intent pi_…3456 is not the order's; ignored";
-assert Log.redact("session cs_test_a1B2c3D4e5 is not the order's") == "session cs_…D4e5 is not the order's";
+// Stripe ids: the prefix and an ellipsis. Their last four characters would
+// link one customer's or one session's lines together.
+assert Log.redact("payment-processor stripe GET /v1/customers/cus_Q1w2E3r4T5y6 200 in 812 ms") == "payment-processor stripe GET /v1/customers/cus_… 200 in 812 ms";
+assert Log.redact("stripe POST /v1/invoices/in_1PxYz2AbCdEf/pay 402 in 1500 ms") == "stripe POST /v1/invoices/in_…/pay 402 in 1500 ms";
+assert Log.redact("webhook evt_1AbCdEfGh invoice.paid for in_9ZyXwVuT: applied") == "webhook evt_… invoice.paid for in_…: applied";
+assert Log.redact("payment intent pi_3Abc123456 is not the order's; ignored") == "payment intent pi_… is not the order's; ignored";
+assert Log.redact("session cs_test_a1B2c3D4e5 is not the order's") == "session cs_… is not the order's";
 for (
 	(id, cut) in [
-		("ch_3Abcdefgh", "ch_…efgh"),
-		("dp_1Zzzzzzz99", "dp_…zz99"),
-		("re_1Qwertyuiop", "re_…uiop"),
-		("pm_1Card4242", "pm_…4242"),
-		("promo_1Code0001", "promo_…0001"),
-		("sub_1Plan7777", "sub_…7777"),
-		("ii_1Item5555", "ii_…5555")
+		("ch_3Abcdefgh", "ch_…"),
+		("dp_1Zzzzzzz99", "dp_…"),
+		("re_1Qwertyuiop", "re_…"),
+		("pm_1Card4242", "pm_…"),
+		("promo_1Code0001", "promo_…"),
+		("sub_1Plan7777", "sub_…"),
+		("ii_1Item5555", "ii_…")
 	].vals()
 ) {
 	assert Log.redact("x " # id # " y") == "x " # cut # " y";
@@ -71,18 +73,56 @@ assert Log.redact("Invalid email address: ålice@例え.jp, retry") == "Invalid 
 assert Log.redact("(\"alice@example.com\"); <bob@example.org>") == "(\"<email>\"); <<email>>";
 assert Log.redact("@ alone and trailing@ stay") == "@ alone and trailing@ stay";
 
-// An engine id the backend mints, wherever it sits: a top-up's reference
-// carries it.
+// An engine id the backend mints, and an order id, wherever they sit: a
+// top-up's reference carries its engine's id. Not even their last four
+// characters stay: those match an engine in the engine canister's public
+// list, and an order id hashes to its transfer's memo on the cycles ledger.
 let ENGINE = "engine-1b4e28ba-2fa1-4d2b-883f-0016d3cca427";
-assert Log.redact("order-1b4e28ba-2fa1-4d2b-883f-0016d3cca427: page for " # ENGINE # ", 10320 cents") == "order-1b4e28ba-2fa1-4d2b-883f-0016d3cca427: page for engine-…a427, 10320 cents";
-assert Log.redact("topup-" # ENGINE # "-2026-10-26: automatic top-up of " # ENGINE # ", 4378 cents") == "topup-engine-…a427-2026-10-26: automatic top-up of engine-…a427, 4378 cents";
-assert Log.redact("the engine canister refused to answer for " # ENGINE) == "the engine canister refused to answer for engine-…a427";
+let ORDER = "order-6f9619ff-8b86-4d01-b42d-00cf4fc964ff";
+assert Log.redact(ORDER # ": page for " # ENGINE # ", 10320 cents, 71000000000000 cycles") == "order-…: page for engine-…, … cents, … cycles";
+assert Log.redact("topup-" # ENGINE # "-2026-10-26: automatic top-up of " # ENGINE # ", 4378 cents") == "topup-engine-…-2026-10-26: automatic top-up of engine-…, … cents";
+assert Log.redact("the engine canister refused to answer for " # ENGINE) == "the engine canister refused to answer for engine-…";
+assert Log.redact(ORDER # ": declined (insufficient_funds), next step #retry") == "order-…: declined (insufficient_funds), next step #retry";
 // Not one: too short, not hex.
 assert Log.redact("engine-1b4e28ba and engine-zz4e28ba-2fa1-4d2b-883f-0016d3cca427") == "engine-1b4e28ba and engine-zz4e28ba-2fa1-4d2b-883f-0016d3cca427";
+assert Log.redact("order-6f9619ff and order-1") == "order-6f9619ff and order-1";
 
-// What stays: amounts, order ids, an id an admin gave an engine, top-up
-// references of one, dates, event types, Stripe's words.
-let kept = "order-1b4e28ba-2fa1-4d2b-883f-0016d3cca427: page for eng-7, 10320 cents, 71000000000000 cycles; topup-eng-7-2026-10-26: automatic top-up, invoice.paid, declined (card_declined), next step #retry";
+// Every figure, whatever word sits beside it: a `reason` or a `debug_show`
+// payload carries amounts, blocks and subscriptions in shapes of its own.
+assert Log.redact(ORDER # " funded subscription 190 with 73080079898000 cycles at block 17400365") == "order-… funded subscription … with … cycles at block …";
+assert Log.redact("subscription 234: the engine canister refused the tick") == "subscription …: the engine canister refused the tick";
+assert Log.redact(ORDER # " needs review: the engine canister names subscription 12 for " # ENGINE # ", not 7") == "order-… needs review: the engine canister names subscription … for engine-…, not …";
+assert Log.redact(ORDER # " needs review: subtotal 9800 cents, expected 9900") == "order-… needs review: subtotal … cents, expected …";
+assert Log.redact(ORDER # " needs review: taken 9800 cents, expected 9900") == "order-… needs review: taken … cents, expected …";
+assert Log.redact("account short: 73080079898000 needed, 20 available") == "account short: … needed, … available";
+assert Log.redact("the account holds 1_000_000 cycles; refused -5") == "the account holds … cycles; refused …";
+// A top-up's funding state as `debug_show` writes it: the page's URL and
+// the block go, the state's tag stays.
+let TOPUP = "topup-" # ENGINE # "-2026-12-04: automatic top-up of " # ENGINE # ", 9467 cents, 70659765967800 cycles: ";
+assert Log.redact(TOPUP # "#awaiting_owner({url = \"https://invoice.stripe.com/i/acct_1PxYz/live_YWNjdF8xUHh4LF9SZ0x2?s=ap\"})") == "topup-engine-…-2026-12-04: automatic top-up of engine-…, … cents, … cycles: #awaiting_owner({url = \"<url>\"})";
+assert Log.redact(TOPUP # "#done({block = 17_400_365})") == "topup-engine-…-2026-12-04: automatic top-up of engine-…, … cents, … cycles: #done({block = …})";
+assert Log.redact(TOPUP # "#pending") == "topup-engine-…-2026-12-04: automatic top-up of engine-…, … cents, … cycles: #pending";
+// A URL anywhere, up to what ends it; a scheme inside a word is no URL.
+assert Log.redact("page at https://checkout.stripe.com/c/pay/cs_live_a1#fidkdWxOYHwn, then 'http://x.io/a?b=1' (done)") == "page at <url>, then '…' (done)";
+assert Log.redact("xhttps://a") == "xhttps://a";
+// The once coupon a payer used up, all of it: Stripe's coupon id is any
+// text. The word alone, and a coupon of any other kind, stay.
+assert Log.redact(ORDER # ": used up the once coupon PARTNER-2026 of " # USER) == "order-…: used up the once coupon … of <principal>";
+assert Log.redact(ORDER # ": used up the once coupon PARTNER.2026 deal, of a kind of " # USER) == "order-…: used up the once coupon … of <principal>";
+assert Log.redact(ORDER # ": used up the once coupon spring sale") == "order-…: used up the once coupon …";
+assert Log.redact("payer " # USER # ": a discount whose coupon terms were not read; priced as none") == "payer <principal>: a discount whose coupon terms were not read; priced as none";
+assert Log.redact(ORDER # ": $0 after the coupon; waiting for Stripe's invoice.paid") == "order-…: $… after the coupon; waiting for Stripe's invoice.paid";
+// A value Stripe quotes in its message, any text at all: a failed
+// replacement forwards Stripe's words whole. An apostrophe opens nothing.
+assert Log.redact(ORDER # ": its used promotion code was not replaced: stripe 400 resource_missing: No such coupon: 'PARTNER-ALICE'") == "order-…: its used promotion code was not replaced: stripe 400 resource_missing: No such coupon: '…'";
+assert Log.redact("stripe 400 parameter_invalid: Invalid value 'spring sale, 2026' for 'coupon'; see the docs") == "stripe 400 parameter_invalid: Invalid value '…' for '…'; see the docs";
+assert Log.redact("payment intent pi_3Abc123456 is not the order's; ignored, the processor's and the payers' own") == "payment intent pi_… is not the order's; ignored, the processor's and the payers' own";
+assert Log.redact("a lone ' quote and 'unclosed") == "a lone ' quote and 'unclosed";
+
+// What stays: a Stripe call's status and time, Stripe's status on a refusal,
+// an id an admin gave an engine, top-up references of one, dates, event
+// types, Stripe's words and words with digits in them.
+let kept = "stripe GET /v1/promotion_codes 200 in 2084 ms; stripe POST /v1/invoices rejected in 2000 ms; stripe 402 card_declined (insufficient_funds): Your card has insufficient funds.; page for eng-7; topup-eng-7-2026-10-26: automatic top-up, invoice.paid, declined (card_declined), next step #retry; 4x type4_1";
 assert Log.redact(kept) == kept;
 
 // --- the byte budget -------------------------------------------------------------
@@ -123,7 +163,7 @@ do {
 	let all = book.since(null, 10);
 	assert all.size() == 3;
 	assert all[0].counter == 0 and all[0].timestamp == 100;
-	assert all[1].message == "paused by g4bvb…";
+	assert all[1].message == "paused by <principal>";
 	// Two lines at one block time: the second a nanosecond after.
 	assert all[1].timestamp == 200 and all[2].timestamp == 201;
 	// `time` is inclusive; the oldest that match come first.
@@ -183,7 +223,7 @@ do {
 	let book = Log.Book(4);
 	book.add(#stripe, "payment-processor stripe GET /v1/customers/cus_Q1w2E3r4T5y6 200 in 812 ms", 1_761_490_000_000_000_000);
 	book.add(#job_given_up, "payment-processor job \"x\" given up", 1_761_490_000_000_000_001);
-	assert Log.json(book.since(null, 10), "payment-processor") == "{\"entries\":[" # "{\"counter\":0,\"file\":\"payment-processor/stripe\",\"line\":0,\"message\":\"payment-processor stripe GET /v1/customers/cus_…T5y6 200 in 812 ms\",\"priority\":\"info\",\"timestamp\":1761490000000000000}," # "{\"counter\":1,\"file\":\"payment-processor/job_given_up\",\"line\":0,\"message\":\"payment-processor job \\\"x\\\" given up\",\"priority\":\"error\",\"timestamp\":1761490000000000001}" # "]}";
+	assert Log.json(book.since(null, 10), "payment-processor") == "{\"entries\":[" # "{\"counter\":0,\"file\":\"payment-processor/stripe\",\"line\":0,\"message\":\"payment-processor stripe GET /v1/customers/cus_… 200 in 812 ms\",\"priority\":\"info\",\"timestamp\":1761490000000000000}," # "{\"counter\":1,\"file\":\"payment-processor/job_given_up\",\"line\":0,\"message\":\"payment-processor job \\\"x\\\" given up\",\"priority\":\"error\",\"timestamp\":1761490000000000001}" # "]}";
 	assert Log.json([], "payment-processor") == "{\"entries\":[]}";
 };
 
