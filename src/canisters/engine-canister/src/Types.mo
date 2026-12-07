@@ -1250,6 +1250,12 @@ module {
 		created_at : Timestamp;
 	};
 
+	/// A proxy as `listEngineProxyIds` names it to anyone on the engine: no amounts.
+	public type EngineProxyId = {
+		proxy_id : Text;
+		canister_id : Principal;
+	};
+
 	public type DeleteProxyArgs = {
 		engine_id : EngineId;
 		proxy_id : Text;

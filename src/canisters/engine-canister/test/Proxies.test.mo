@@ -176,4 +176,25 @@ assert Proxies.serving(#Canceling);
 assert not Proxies.serving(#Frozen);
 assert not Proxies.serving(#Deleting({ cause = #Drained }));
 
+// An engine's canisters can call its installed proxies on its current
+// subscription; one being created, or left from an earlier one, is not listed.
+do {
+	let ready = Principal.fromText("ryjl3-tyaaa-aaaaa-aaaba-cai");
+	let created = Principal.fromText("r7inp-6aaaa-aaaaa-aaabq-cai");
+	let earlier = Principal.fromText("rrkah-fqaaa-aaaaa-aaaaq-cai");
+	let proxies : [Types.EngineProxy] = [
+		{ proxy(0) with proxy_id = "ready"; state = #Ready({ canister_id = ready }) },
+		{ proxy(0) with proxy_id = "creating"; state = #Creating },
+		{ proxy(0) with proxy_id = "created"; state = #Created({ canister_id = created }) },
+		{
+			proxy(0) with proxy_id = "earlier";
+			subscription_id = 2;
+			state = #Ready({ canister_id = earlier });
+		}
+	];
+	assert Proxies.callable(proxies, ?1) == [{ proxy_id = "ready"; canister_id = ready }];
+	assert Proxies.callable(proxies, ?2) == [{ proxy_id = "earlier"; canister_id = earlier }];
+	assert Proxies.callable(proxies, null) == [];
+};
+
 Debug.print("PROXIES RULES OK");

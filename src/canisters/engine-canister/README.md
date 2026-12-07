@@ -952,6 +952,15 @@ billing check that finds the account short leaves its verdict until the
 settlement pass has learned it (within the ledger's deduplication window); no
 top-up goes out while the check is due.
 
+**Who sees them.** `listProxies` answers an engine's proxy records with their
+funding to its owner and admins, in every state (`Creating` and `Created` too),
+and to a platform admin also those of an earlier engine under the id.
+`listEngineProxyIds` answers only the ones its
+canisters can call (installed and on the engine's current subscription,
+`Proxies.callable`), each `proxy_id` and `canister_id`, to anyone on the engine:
+its owner, a role on it, or a member its operator reported (`reportMembers`).
+That is how a developer, whom `listProxies` refuses, gives an app its proxy.
+
 **Every cycle a proxy moves is a payment record.** The proxy kinds of
 `PaymentKind` sit beside the payouts and burns in `listSubscriptionPayments`,
 each naming the ledger block that moved the cycles, so the billing account's

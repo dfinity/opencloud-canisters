@@ -4642,6 +4642,15 @@ shared ({ caller = installer }) actor class EngineCanister(
 		};
 	};
 
+	/// The proxies the engine's canisters can call, to anyone on the engine
+	/// (`onEngine`): developers too, whom `listProxies` refuses.
+	public shared query ({ caller }) func listEngineProxyIds(engineId : Types.EngineId) : async Types.Result<[Types.EngineProxyId]> {
+		let ?engine = engineService.get(engineId) else return #err(#NotFound);
+		if (hiddenFrom(caller, engine)) return #err(#NotFound);
+		if (not onEngine(caller, engine)) return #err(#Unauthorized);
+		#ok(Proxies.callable(proxyService.forEngine(engineId), subscriptionService.idForEngine(engineId)));
+	};
+
 	/// Whether `caller`, its engine's owner or admin, may act on `proxy`: a
 	/// platform admin always; anyone else only while the proxy is funded from
 	/// the subscription its engine id has now. A hard delete drops an engine's
@@ -5816,6 +5825,7 @@ shared ({ caller = installer }) actor class EngineCanister(
 			#createProxy : Any;
 			#deleteProxy : Any;
 			#listProxies : Any;
+			#listEngineProxyIds : Any;
 			#requestProxyTopUp : Any;
 			#setProxyWasm : Any;
 			#getProxyWasmHash : Any;
@@ -5920,6 +5930,7 @@ shared ({ caller = installer }) actor class EngineCanister(
 				#getFeatureFlags _ or
 				#listDeferredDeletions _ or
 				#listProxies _ or
+				#listEngineProxyIds _ or
 				#getProxyWasmHash _ or
 				#getOperatorWasmHash _ or
 				#getOperatorPlatformAdmin _ or

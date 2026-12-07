@@ -1559,8 +1559,11 @@ shared actor class EngineOperator(
 			canister_id = ?id;
 			domains = ?domainsView;
 			domain_files = ?{
-				// A write in flight settles whatever the last one found, an unsupported canister included.
-				status = ?(if (domainFileWriting == ?id) #pending else s.status);
+				// A write in flight settles whatever the last one found, an unsupported canister included. A protected canister says so
+				// from the set, not from a pass that may still be queued behind another canister's write.
+				status = ?(
+					if (protectedApi.contains(protectedCanisters, id)) #governed else if (domainFileWriting == ?id) #pending else s.status
+				);
 				written_at = s.writtenAt;
 				checked_at = s.checkedAt;
 				current = ?(filesWritten(id) and throughLogin and released);
@@ -1961,6 +1964,73 @@ shared actor class EngineOperator(
 		};
 	};
 
+	/// Where a claim on `l` stands before any pass of `l`. A canister the registry holds was placed on this engine when it got
+	/// there: by its owner's domain, or the platform admin.
+	func claimStateOf(l : Principal) : async* Types.LoginState {
+		if (l == selfId) return #refused("it names the engine's operator");
+		if (protectedApi.contains(protectedCanisters, l)) return #governed;
+		if (CanisterRegistry.contains(canisterRegistry, l)) return #pending;
+		switch (await EngineCallers.verify(engineCallers, l, Prim.canisterSubnet())) {
+			case (#sameEngine) switch (CanisterRegistry.ensure(canisterRegistry, l)) {
+				case (#ok(_)) #pending;
+				case (#err(message)) #refused(message);
+			};
+			case (#other) #refused(Principal.toText(l) # " is not a canister on this engine");
+			case (#unknown(message)) #refused("could not check " # Principal.toText(l) # ": " # message);
+		};
+	};
+
+	/// `l` may be taken now: unprotected, and outside the registry, whose passes would settle its claims themselves.
+	func reclaimable(l : Principal) : Bool {
+		not protectedApi.contains(protectedCanisters, l) and not CanisterRegistry.contains(canisterRegistry, l);
+	};
+
+	/// The apps whose claim on `l` was marked governed while `l` may be taken now.
+	func governedOn(l : Principal) : [Principal] {
+		if (not reclaimable(l)) return [];
+		Array.filter<Principal>(
+			claimantsOf(l),
+			func(m) = switch (Map.get(loginClaims, Principal.compare, m)) {
+				case (?{ state = #governed }) true;
+				case _ false;
+			}
+		);
+	};
+
+	/// A claim taken while `l` was protected left it out of the registry, and only its passes settle claims: unprotected, the
+	/// claims are taken again as new ones would be. A lookup that fails, or a full registry, leaves them governed for the sweep
+	/// to try again.
+	func reclaimGoverned<system>(l : Principal) : async* () {
+		if (governedOn(l).size() == 0) return;
+		let verdict = await EngineCallers.verify(engineCallers, l, Prim.canisterSubnet());
+		// After the await: protected again, taken into the registry, or the claims moved on, nothing is taken or overwritten.
+		let governed = governedOn(l);
+		if (governed.size() == 0) return;
+		let state : Types.LoginState = switch (verdict) {
+			case (#sameEngine) switch (CanisterRegistry.ensure(canisterRegistry, l)) {
+				case (#ok(_)) #pending;
+				// Refused, an unchanged app is never read again to retry once a slot frees.
+				case (#err(_)) return;
+			};
+			case (#other) #refused(Principal.toText(l) # " is not a canister on this engine");
+			case (#unknown(_)) return;
+		};
+		for (m in governed.values()) setClaimState(m, l, state);
+		if (state == #pending) {
+			readAgain(l);
+			queueDomainFiles<system>([l]);
+		};
+	};
+
+	/// The sweep's turn at every reclaim still owed: one whose lookup failed, or that an upgrade cut off.
+	func reclaimAllGoverned<system>() : async* () {
+		let owed = Set.empty<Principal>();
+		for ((_, c) in Map.entries(loginClaims)) {
+			if (c.state == #governed and reclaimable(c.canister)) Set.add(owed, Principal.compare, c.canister);
+		};
+		for (l in Set.values(owed)) await* reclaimGoverned<system>(l);
+	};
+
 	/// `m`'s `ii-derivation-origin` names `l`: the operator takes it only for a canister of this engine it may write to, and `l`'s
 	/// next pass says whether `l`'s own list takes `m`.
 	func claim<system>(m : Principal, l : Principal, via : DomainFiles.Via) : async* () {
@@ -1977,15 +2047,7 @@ shared actor class EngineOperator(
 			};
 			case _ ();
 		};
-		// A canister the registry holds was placed on this engine when it got there: by its owner's domain, or the platform admin.
-		let state : Types.LoginState = if (l == selfId) #refused("it names the engine's operator") else if (protectedApi.contains(protectedCanisters, l)) #governed else if (CanisterRegistry.contains(canisterRegistry, l)) #pending else switch (await EngineCallers.verify(engineCallers, l, Prim.canisterSubnet())) {
-			case (#sameEngine) switch (CanisterRegistry.ensure(canisterRegistry, l)) {
-				case (#ok(_)) #pending;
-				case (#err(message)) #refused(message);
-			};
-			case (#other) #refused(Principal.toText(l) # " is not a canister on this engine");
-			case (#unknown(message)) #refused("could not check " # Principal.toText(l) # ": " # message);
-		};
+		let state = await* claimStateOf(l);
 		// After the await: another pass may have changed the claim.
 		switch (Map.get(loginClaims, Principal.compare, m)) {
 			case (?c) if (c.canister != l) {
@@ -3410,6 +3472,8 @@ shared actor class EngineOperator(
 		for (id in ids.vals()) {
 			ignore protectedApi.add(protectedCanisters, id);
 		};
+		// The record says governed from the set; the pass tells the apps that sign in through them.
+		queueDomainFiles<system>(ids);
 		#ok({ protected = ?protectedApi.list(protectedCanisters) });
 	};
 
@@ -3441,6 +3505,14 @@ shared actor class EngineOperator(
 					case (#ok(())) {
 						ignore protectedApi.remove(protectedCanisters, id);
 						List.add(unprotected, id);
+						// Owed a write now, not at the next sweep: a read meanwhile finds it pending, not governed.
+						switch (Map.get(domainFileSyncs, Principal.compare, id)) {
+							case (?sync) sync.status := #pending;
+							case null ();
+						};
+						queueDomainFiles<system>([id]);
+						// Off the call: its registry lookup can take seconds, which the reply and the rest of the batch needn't wait for.
+						ignore Timer.setTimer<system>(#nanoseconds(0), func() : async () { await* reclaimGoverned<system>(id) });
 					};
 				};
 			};
@@ -4358,11 +4430,17 @@ shared actor class EngineOperator(
 	// --- domain-file timers: once after every install and upgrade, then every 10 min ---
 	transient let _postUpgradeDomainFiles = Timer.setTimer<system>(
 		#nanoseconds(0),
-		func() : async () { queueDomainFiles<system>(CanisterRegistry.ids(canisterRegistry)) }
+		func() : async () {
+			queueDomainFiles<system>(CanisterRegistry.ids(canisterRegistry));
+			await* reclaimAllGoverned<system>();
+		}
 	);
 	transient let _recurringDomainFiles = Timer.recurringTimer<system>(
 		#nanoseconds(DomainFiles.SWEEP_PERIOD_NS),
-		func() : async () { queueDomainFiles<system>(CanisterRegistry.ids(canisterRegistry)) }
+		func() : async () {
+			queueDomainFiles<system>(CanisterRegistry.ids(canisterRegistry));
+			await* reclaimAllGoverned<system>();
+		}
 	);
 
 	// --- IIG registration timer -------------------------------------------

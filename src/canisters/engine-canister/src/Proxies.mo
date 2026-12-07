@@ -49,6 +49,7 @@
 /// uploaded wasm on one with the argument it was installed with, which is how
 /// a fix to the proxy reaches the proxies already made.
 
+import Array "mo:core/Array";
 import Error "mo:core/Error";
 import Int64 "mo:core/Int64";
 import List "mo:core/List";
@@ -317,6 +318,22 @@ module {
 			return #err(#BadRequest("proxy_id must be 1 to " # Nat.toText(MAX_PROXY_ID_BYTES) # " bytes"));
 		};
 		#ok(());
+	};
+
+	/// The proxies an engine's canisters can call: installed, and funded by
+	/// `subscription`, the engine's current one (not left from an earlier engine).
+	public func callable(proxies : [Types.EngineProxy], subscription : ?Types.SubscriptionId) : [Types.EngineProxyId] {
+		let ?subscriptionId = subscription else return [];
+		Array.filterMap<Types.EngineProxy, Types.EngineProxyId>(
+			proxies,
+			func(proxy) {
+				if (proxy.subscription_id != subscriptionId) return null;
+				switch (proxy.state) {
+					case (#Ready { canister_id }) ?{ proxy_id = proxy.proxy_id; canister_id };
+					case _ null;
+				};
+			}
+		);
 	};
 
 	public class Service(store : Store, lifecycle : Lifecycle.Service, payments : Payments.Service, telemetry : Telemetry.Service, env : Env) {

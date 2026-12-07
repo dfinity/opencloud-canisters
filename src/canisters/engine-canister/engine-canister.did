@@ -1117,6 +1117,12 @@ type EngineProxy = record {
 	created_at : Timestamp;
 };
 
+// A proxy as listEngineProxyIds names it to anyone on the engine: no amounts.
+type EngineProxyId = record {
+	proxy_id : text;
+	canister_id : principal;
+};
+
 type DeleteProxyArgs = record {
 	engine_id : EngineId;
 	proxy_id : text;
@@ -1182,6 +1188,7 @@ type ProxyUpgradeListResult = variant { ok : vec ProxyUpgrade; err : EngineError
 
 type EngineProxyResult = variant { ok : EngineProxy; err : EngineError };
 type EngineProxyListResult = variant { ok : vec EngineProxy; err : EngineError };
+type EngineProxyIdListResult = variant { ok : vec EngineProxyId; err : EngineError };
 
 type QuoteResult = variant { ok : Quote; err : EngineError };
 type BillingCycleResult = variant { ok : BillingCycle; err : EngineError };
@@ -1967,6 +1974,11 @@ service : (InitArgs) -> {
 	deleteProxy : (DeleteProxyArgs) -> (UnitResult);
 	// The engine's owner or admins, or a platform admin.
 	listProxies : (EngineId) -> (EngineProxyListResult) query;
+	// The installed proxies the engine's canisters can call, to anyone on the
+	// engine: its owner, a role on it, or a member its operator reported
+	// (developers included). NotFound for an unknown id and for a reservation
+	// hidden as getEngineViews hides it; Unauthorized for anyone else.
+	listEngineProxyIds : (EngineId) -> (EngineProxyIdListResult) query;
 	// A top-up for the proxy calling: its top_up_amount out of the engine's
 	// billing account, while the engine serves, the proxy is below its
 	// low_threshold, its top-ups within the hour leave room in its allowance,
