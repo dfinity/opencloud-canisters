@@ -751,12 +751,21 @@ module {
 		limit : ?Nat;
 	};
 
+	/// A state an engine's subscription entered, when and why: an entry of
+	/// its transition log without who moved it or their note.
+	public type StateChange = {
+		at : Timestamp;
+		state : SubscriptionState;
+		reason : TransitionReason;
+	};
+
 	/// An engine the canister bills or has billed: its subscription — the
-	/// engine, its state, when it was created — and every billing cycle it
-	/// ran, the oldest first.
+	/// engine, its state, when it was created — every billing cycle it ran,
+	/// the oldest first, and every state it entered, the oldest first.
 	public type BilledEngine = {
 		subscription : Subscription;
 		cycles : [BillingCycle];
+		state_changes : [StateChange];
 	};
 
 	/// A page of the billed engines, by subscription id.

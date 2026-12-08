@@ -82,8 +82,10 @@ module {
 	public let MAX_PAGE : Nat = 100;
 	/// The node lines, over all its engines' cycles, past which a page of
 	/// `listBilledEngines` ends early: a line is some 130 bytes of candid, so a
-	/// page stays well inside a query's reply limit. An engine is never split
-	/// across pages, so one with more lines than this still goes, alone.
+	/// page stays well inside a query's reply limit. Each state change the
+	/// reply carries counts as a line too, though it is a third of one. An
+	/// engine is never split across pages, so one with more lines than this
+	/// still goes, alone.
 	public let MAX_PAGE_NODE_LINES : Nat = 2_000;
 
 	public type Key = (Types.SubscriptionId, Nat);
@@ -217,11 +219,15 @@ module {
 		/// cycles, the oldest first: an engine is billed once it has a cycle,
 		/// so a reservation not funded yet is not one. At most `limit` of
 		/// them, at least one and at most [MAX_PAGE]; the page ends before an
-		/// engine whose node lines would take it past [MAX_PAGE_NODE_LINES],
-		/// unless that engine is the first, since an engine is never split
-		/// across pages. `next` is the first engine left out, `null` once the
-		/// page reached the last.
-		public func billedEngines(start : ?Types.SubscriptionId, limit : ?Nat) : {
+		/// engine whose node lines, with the `extra` lines the caller adds for
+		/// it, would take it past [MAX_PAGE_NODE_LINES], unless that engine is
+		/// the first, since an engine is never split across pages. `next` is
+		/// the first engine left out, `null` once the page reached the last.
+		public func billedEngines(
+			start : ?Types.SubscriptionId,
+			limit : ?Nat,
+			extra : Types.SubscriptionId -> Nat
+		) : {
 			engines : [(Types.SubscriptionId, [Types.BillingCycle])];
 			next : ?Types.SubscriptionId;
 		} {
@@ -235,7 +241,7 @@ module {
 			var from = Option.get(start, 0);
 			label walk loop {
 				let ?(id, ran) = billedFrom(from) else break walk;
-				let more = nodeLines(ran);
+				let more = nodeLines(ran) + extra(id);
 				if (List.size(engines) == size or (List.size(engines) > 0 and lines + more > MAX_PAGE_NODE_LINES)) {
 					next := ?id;
 					break walk;

@@ -166,6 +166,16 @@ module {
 			limit : Nat
 		) : [Types.Transition] = log.getTransitions(id, fromSeq, limit);
 
+		/// How many states the row entered: what [stateChanges] answers.
+		public func stateChangeCount(id : Types.SubscriptionId) : Nat = Nat64.toNat(log.nextSeqFor(id));
+
+		/// Every state the row entered, the oldest first, without who moved
+		/// it or their note: what `listBilledEngines` shows anyone.
+		public func stateChanges(id : Types.SubscriptionId) : [Types.StateChange] {
+			let all = log.getTransitions(id, 0, stateChangeCount(id));
+			Iter.toArray(Iter.map<Types.Transition, Types.StateChange>(all.vals(), func(t) = { at = t.at; state = t.to; reason = t.reason }));
+		};
+
 		/// Ids whose cached `state` disagrees with their log head (empty =
 		/// healthy).
 		public func inconsistentIds() : [Types.SubscriptionId] {

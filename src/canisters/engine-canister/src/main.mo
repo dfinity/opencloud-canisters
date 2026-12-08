@@ -5275,20 +5275,22 @@ shared ({ caller = installer }) actor class EngineCanister(
 	};
 
 	/// Every engine the canister bills or has billed, ended ones included,
-	/// with its subscription and every billing cycle it ran, a page at a time
-	/// by subscription id (`Billing.billedEngines`). Open to anyone, like
-	/// `listPayments` and `listFundingPositions`: the registry already shows a
-	/// subnet's nodes, and the payment records each payout's node, cycle and
-	/// amount.
+	/// with its subscription, every billing cycle it ran and every state it
+	/// entered, a page at a time by subscription id (`Billing.billedEngines`).
+	/// Open to anyone, like `listPayments` and `listFundingPositions`: the
+	/// registry already shows a subnet's nodes, and the payment records each
+	/// payout's node, cycle and amount. The states leave out who moved the
+	/// engine and their note, as `getSubscriptionTransitions` is a platform
+	/// admin's.
 	public query func listBilledEngines(args : Types.ListBilledEnginesArgs) : async Types.BilledEnginesPage {
-		let page = billingService.billedEngines(args.start, args.limit);
+		let page = billingService.billedEngines(args.start, args.limit, subscriptionService.stateChangeCount);
 		let engines = List.empty<Types.BilledEngine>();
 		for ((id, cycles) in page.engines.vals()) {
 			// `hardDeleteEngine` drops the subscription of an engine the
 			// canister no longer bills and leaves its cycles: with nothing to
 			// name the engine, they are left out.
 			switch (subscriptionService.get(id)) {
-				case (?subscription) List.add(engines, { subscription; cycles });
+				case (?subscription) List.add(engines, { subscription; cycles; state_changes = subscriptionService.stateChanges(id) });
 				case null ();
 			};
 		};

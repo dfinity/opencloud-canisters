@@ -68,8 +68,9 @@ do {
 	assert CanisterRegistry.isPlatformName("www.shop--ab1.opencloud.me", ["Shop--AB1.opencloud.me"]);
 };
 
-// Tenant domains: idempotent adds, one canister per domain, at most ten per
-// canister, and only tenant domains can be removed one by one.
+// Tenant domains: idempotent adds, one canister per domain, at most
+// MAX_DOMAINS_PER_CANISTER per canister, and only tenant domains can be removed
+// one by one.
 do {
 	let r = CanisterRegistry.empty();
 	assert ok(CanisterRegistry.addOwnerDomain(r, app, "app.example.com"));
@@ -160,21 +161,11 @@ do {
 	assert CanisterRegistry.domainNamesOf(r, other) == ["a.shop.example"];
 	assert CanisterRegistry.domainsOf(r, app) == [("app.example.com", #owner)];
 	assert both.changed == [other];
-	let eleven = [
-		"p0.shop.example",
-		"p1.shop.example",
-		"p2.shop.example",
-		"p3.shop.example",
-		"p4.shop.example",
-		"p5.shop.example",
-		"p6.shop.example",
-		"p7.shop.example",
-		"p8.shop.example",
-		"p9.shop.example"
-	];
-	// Ten platform domains plus the tenant's one is eleven: none is added, while
-	// the names other no longer has, a.shop.example among them, still go.
-	let over = CanisterRegistry.setPlatformDomains(r, [(app, Array.concat(eleven, ["a.shop.example"]))], nonePinned);
+	let full = Array.tabulate<Text>(CanisterRegistry.MAX_DOMAINS_PER_CANISTER, func(i) = "p" # debug_show (i) # ".shop.example");
+	// A full set of platform domains plus the tenant's one is over the limit: none
+	// is added, while the names other no longer has, a.shop.example among them,
+	// still go.
+	let over = CanisterRegistry.setPlatformDomains(r, [(app, Array.concat(full, ["a.shop.example"]))], nonePinned);
 	assert over.refused.size() == 1 and over.changed == [other];
 	assert CanisterRegistry.domainsOf(r, app) == [("app.example.com", #owner)];
 	assert CanisterRegistry.domainNamesOf(r, other) == [];

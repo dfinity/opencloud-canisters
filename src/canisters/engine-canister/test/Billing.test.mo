@@ -101,6 +101,9 @@ func storeCycle(billing : Billing.Service, id : Types.SubscriptionId, number : N
 
 func idsOf(engines : [(Types.SubscriptionId, [Types.BillingCycle])]) : [Types.SubscriptionId] = Array.map<(Types.SubscriptionId, [Types.BillingCycle]), Types.SubscriptionId>(engines, func(e) = e.0);
 
+/// No more lines for an engine than its cycles' own.
+func noExtra(_ : Types.SubscriptionId) : Nat = 0;
+
 func numbersOf(cycles : [Types.BillingCycle]) : [Nat] = Array.map<Types.BillingCycle, Nat>(cycles, func(c) = c.cycle_number);
 
 // --- activation prepays the first day; the first check is a day out ---
@@ -578,26 +581,26 @@ do {
 
 	// Answered by subscription id, each engine's cycles by number, the
 	// closed with the open.
-	let first = billing.billedEngines(null, ?2);
+	let first = billing.billedEngines(null, ?2, noExtra);
 	assert idsOf(first.engines) == [2, 5] and first.next == ?9;
 	assert first.engines[0].1 == [two];
 	assert numbersOf(first.engines[1].1) == [0, 1] and first.engines[1].1 == [five, fiveNext];
-	let second = billing.billedEngines(first.next, ?2);
+	let second = billing.billedEngines(first.next, ?2, noExtra);
 	assert idsOf(second.engines) == [9] and second.next == null;
 	assert second.engines[0].1 == [nine, nineLater];
 
 	// A start between two engines answers from the next one: past the
 	// reservation's subscription, which it skips, and past the last, nothing.
-	let between = billing.billedEngines(?3, ?1);
+	let between = billing.billedEngines(?3, ?1, noExtra);
 	assert idsOf(between.engines) == [5] and between.next == ?9;
-	assert idsOf(billing.billedEngines(?6, null).engines) == [9];
-	let past = billing.billedEngines(?10, null);
+	assert idsOf(billing.billedEngines(?6, null, noExtra).engines) == [9];
+	let past = billing.billedEngines(?10, null, noExtra);
 	assert past.engines.size() == 0 and past.next == null;
 
 	// A limit of nothing still answers one engine; none answers them all.
-	let one = billing.billedEngines(null, ?0);
+	let one = billing.billedEngines(null, ?0, noExtra);
 	assert idsOf(one.engines) == [2] and one.next == ?5;
-	let all = billing.billedEngines(null, null);
+	let all = billing.billedEngines(null, null, noExtra);
 	assert idsOf(all.engines) == [2, 5, 9] and all.next == null;
 };
 
@@ -605,11 +608,23 @@ do {
 do {
 	let billing = fresh();
 	for (id in Nat.range(1, Billing.MAX_PAGE + 2)) ignore storeCycle(billing, id, 0, 1);
-	let full = billing.billedEngines(null, null);
+	let full = billing.billedEngines(null, null, noExtra);
 	assert full.engines.size() == Billing.MAX_PAGE and full.next == ?(Billing.MAX_PAGE + 1);
-	assert billing.billedEngines(null, ?(Billing.MAX_PAGE + 1)) == full;
-	let rest = billing.billedEngines(full.next, null);
+	assert billing.billedEngines(null, ?(Billing.MAX_PAGE + 1), noExtra) == full;
+	let rest = billing.billedEngines(full.next, null, noExtra);
 	assert idsOf(rest.engines) == [Billing.MAX_PAGE + 1] and rest.next == null;
+};
+
+// --- what else a reply carries for an engine counts toward the cap too ---
+do {
+	let billing = fresh();
+	let cap = Billing.MAX_PAGE_NODE_LINES;
+	ignore storeCycle(billing, 1, 0, 1);
+	ignore storeCycle(billing, 2, 0, 1);
+	// Engine 1's line and its state changes leave no room for engine 2's line.
+	let page = billing.billedEngines(null, null, func(id) = if (id == 1) cap - 1 else 0);
+	assert idsOf(page.engines) == [1] and page.next == ?2;
+	assert idsOf(billing.billedEngines(null, null, noExtra).engines) == [1, 2];
 };
 
 // --- a page ends before the engine whose node lines would take it past the cap ---
@@ -622,7 +637,7 @@ do {
 	ignore storeCycle(billing, 2, 0, 1);
 	ignore storeCycle(billing, 2, 1, 1);
 	ignore storeCycle(billing, 3, 0, 1);
-	let page = billing.billedEngines(null, null);
+	let page = billing.billedEngines(null, null, noExtra);
 	assert idsOf(page.engines) == [1, 2] and page.next == ?3;
 	assert numbersOf(page.engines[1].1) == [0, 1];
 
@@ -630,13 +645,13 @@ do {
 	// an engine is never split.
 	ignore storeCycle(billing, 4, 0, cap + 1);
 	ignore storeCycle(billing, 5, 0, 1);
-	let before = billing.billedEngines(page.next, null);
+	let before = billing.billedEngines(page.next, null, noExtra);
 	assert idsOf(before.engines) == [3] and before.next == ?4;
-	let alone = billing.billedEngines(before.next, null);
+	let alone = billing.billedEngines(before.next, null, noExtra);
 	assert idsOf(alone.engines) == [4] and alone.next == ?5;
 	let (_, big) = alone.engines[0];
 	assert big.size() == 1 and big[0].nodes.size() == cap + 1;
-	let last = billing.billedEngines(alone.next, null);
+	let last = billing.billedEngines(alone.next, null, noExtra);
 	assert idsOf(last.engines) == [5] and last.next == null;
 
 	// One engine's cycles are its own, the oldest first, whoever is beside

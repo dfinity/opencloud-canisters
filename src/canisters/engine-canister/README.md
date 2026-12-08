@@ -781,13 +781,16 @@ payment still waiting.
 **Every billed engine, for anyone** (`listBilledEngines`, a query). Every
 engine the canister bills or has billed, ended ones included — a subscription
 with a billing cycle, so a reservation not funded yet is not one — with its
-subscription (the engine, its state, when it was created) and every cycle it
-ran, the oldest first: how long each engine has run and what each of its nodes
-billed, where `listBillingCycles` answers only the engine's owner/admins and
+subscription (the engine, its state, when it was created), every cycle it
+ran, the oldest first, and every state it entered (`state_changes`: when and
+why, from its transition log, without who moved it or their note), the oldest
+first: how long each engine has run, what each of its nodes billed, and when it
+froze, came back and was deleted, where `listBillingCycles` answers only the engine's owner/admins and
 `getSubscription` only a platform admin. By subscription id from `start`, at
 most 100 engines a page, ending early rather than carry more than 2000 node
-lines over their cycles (a line is some 130 bytes of candid, so a page stays
-well inside a query's reply limit); an engine is never split, so one with more
+lines over their cycles, each state change counting as a line (a line is some
+130 bytes of candid and a state change less, so a page stays well inside a
+query's reply limit); an engine is never split, so one with more
 goes alone. Open like `listPayments`: the registry already shows a subnet's
 nodes, and the payment records each payout's node, cycle and amount. An engine
 whose subscription `hardDeleteEngine` dropped is left out.

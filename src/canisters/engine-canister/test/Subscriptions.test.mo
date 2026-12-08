@@ -146,4 +146,21 @@ do {
 	for (exit in exits.vals()) assert subs.allowed(#Canceling, exit);
 };
 
+// --- the public read of a row's states: every one it entered, the oldest
+// first, without who moved it ---
+do {
+	let subs = fresh();
+	let id = subs.mint("e1", #Active, backend, 1);
+	ignore moved(subs.move(row(subs, id), #Frozen, #RenewalFailed, machine, 5));
+	ignore moved(subs.move(row(subs, id), #Active, #PaymentReceived, machine, 9));
+	ignore moved(subs.move(row(subs, id), #Deleting({ cause = #Deleted }), #AdminOverride, backend, 12));
+	assert subs.stateChanges(id) == [
+		{ at = 1; state = #Active; reason = #Created },
+		{ at = 5; state = #Frozen; reason = #RenewalFailed },
+		{ at = 9; state = #Active; reason = #PaymentReceived },
+		{ at = 12; state = #Deleting({ cause = #Deleted }); reason = #AdminOverride }
+	];
+	assert subs.stateChanges(id + 1) == [];
+};
+
 Debug.print("TRANSITION RULES OK");

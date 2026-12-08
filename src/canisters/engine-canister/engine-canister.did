@@ -630,12 +630,23 @@ type ListBilledEnginesArgs = record {
 	limit : opt nat;
 };
 
+// A state an engine's subscription entered, when and why: an entry of its
+// transition log (getSubscriptionTransitions) without who moved it or their
+// note.
+type StateChange = record {
+	at : Timestamp;
+	state : SubscriptionState;
+	reason : TransitionReason;
+};
+
 // An engine the canister bills or has billed: its subscription (the engine,
-// its state, when it was created) and every billing cycle it ran, the oldest
-// first.
+// its state, when it was created), every billing cycle it ran, the oldest
+// first, and every state it entered, the oldest first: when it froze, came
+// back, and was deleted.
 type BilledEngine = record {
 	subscription : Subscription;
 	cycles : vec BillingCycle;
+	state_changes : vec StateChange;
 };
 
 // A page of the billed engines, by subscription id. next is where the next
@@ -1944,8 +1955,8 @@ service : (InitArgs) -> {
 	// Every engine the canister bills or has billed, ended ones included,
 	// with its subscription and every billing cycle it ran, a page at a time
 	// by subscription id. A page ends early rather than carry more than 2000
-	// node lines over its engines' cycles, but never splits an engine: one
-	// with more goes alone. Open to anyone, like listPayments and
+	// node lines over its engines' cycles, each state change counting as a
+	// line, but never splits an engine: one with more goes alone. Open to anyone, like listPayments and
 	// listFundingPositions.
 	listBilledEngines : (ListBilledEnginesArgs) -> (BilledEnginesPage) query;
 

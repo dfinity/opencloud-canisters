@@ -103,7 +103,7 @@ is served from beyond its default URL, each with a source.
   domains, the operator itself, a protected canister and a canister the NNS
   registry does not place on this subnet.
 
-A domain belongs to one canister on the engine, and a canister holds at most 10. Names are lowercased, plain FQDNs. An entry outlives its last domain (its
+A domain belongs to one canister on the engine, and a canister holds at most 100. Names are lowercased, plain FQDNs. An entry outlives its last domain (its
 files keep only the app's own entries) and goes with the canister. A canister
 an app signs in through gets an entry with no domains (`CanisterRegistry.ensure`).
 `getCanisterRegistry` (any member) lists every entry with its domains, how

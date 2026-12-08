@@ -24,7 +24,7 @@ module {
 
 	/// A canister's own limit. The apps of a suite also share the origins of the list they sign in through, which Internet Identity
 	/// caps (`DomainFiles.MAX_ALTERNATIVE_ORIGINS`).
-	public let MAX_DOMAINS_PER_CANISTER : Nat = 10;
+	public let MAX_DOMAINS_PER_CANISTER : Nat = 100;
 
 	public let MAX_CANISTERS : Nat = 1_000;
 
