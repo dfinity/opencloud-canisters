@@ -152,6 +152,50 @@ module {
 		#ok(true);
 	};
 
+	/// Why taking the tenant domains `remove` away, then adding `add`, then holding `ensure` would fail, or `null`: what
+	/// `addOwnerDomain` and `ensure` would answer one by one, asked before anything changes so that a change of several domains
+	/// happens whole or not at all. A domain may move: one in `remove` is free for another canister in `add`.
+	public func changeRefusal(r : Registry, remove : [(Principal, Text)], add : [(Principal, Text)], held : [Principal]) : ?Text {
+		func leaves(id : Principal, domain : Text) : Bool = Array.any<(Principal, Text)>(remove, func((i, d)) = i == id and d == domain);
+		let adding = Map.empty<Text, Principal>();
+		let added = Map.empty<Principal, Nat>();
+		for ((id, domain) in add.vals()) {
+			switch (Map.get(adding, Text.compare, domain)) {
+				case (?other) if (other != id) return ?(domain # " is asked for " # Principal.toText(other) # " and " # Principal.toText(id));
+				case null ();
+			};
+			let mine = switch (holder(r, domain)) {
+				case (?(other, source)) {
+					if (other != id and not (source == #owner and leaves(other, domain))) {
+						return ?(domain # " already serves canister " # Principal.toText(other));
+					};
+					other == id and not leaves(id, domain);
+				};
+				case null false;
+			};
+			if (not mine and not Map.containsKey(adding, Text.compare, domain)) {
+				Map.add(adding, Text.compare, domain, id);
+				Map.add(added, Principal.compare, id, Option.get(Map.get(added, Principal.compare, id), 0) + 1);
+			};
+		};
+		var fresh = 0;
+		for ((id, n) in Map.entries(added)) {
+			let now = domainsOf(r, id);
+			let kept = Array.filter<(Text, DomainSource)>(now, func((d, source)) = not (source == #owner and leaves(id, d)));
+			if (kept.size() + n > MAX_DOMAINS_PER_CANISTER) {
+				return ?("canister " # Principal.toText(id) # " would hold more than " # Nat.toText(MAX_DOMAINS_PER_CANISTER) # " domains");
+			};
+			if (not contains(r, id)) fresh += 1;
+		};
+		for (id in held.vals()) {
+			if (not contains(r, id) and not Map.containsKey(added, Principal.compare, id)) fresh += 1;
+		};
+		if (Map.size(r) + fresh > MAX_CANISTERS) {
+			return ?("the engine would hold domains for more than " # Nat.toText(MAX_CANISTERS) # " canisters");
+		};
+		null;
+	};
+
 	/// Remove a tenant domain; a platform subdomain is refused.
 	public func removeOwnerDomain(r : Registry, canisterId : Principal, domain : Text) : Outcome<Bool> {
 		let ?entry = Map.get(r, Principal.compare, canisterId) else return #ok(false);

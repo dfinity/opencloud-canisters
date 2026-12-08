@@ -122,6 +122,10 @@ module {
 		apps : [Text];
 		base_url : ?Text;
 		icon_path : ?Text;
+		/// The app of `apps` the others sign in through, so a person has one
+		/// Internet Identity principal in every app of the suite. `null`: each
+		/// app signs in on its own.
+		sign_in_app : ?Text;
 		updated_by : Principal;
 		updated_at : Nat64;
 	};
@@ -605,7 +609,7 @@ module {
 				switch (state.suites.get(suiteKey)) {
 					case (?suite) {
 						let rest = suite.apps.filter(func a = a != key);
-						if (rest.size() == 0) state.suites.remove(suiteKey) else state.suites.add(suiteKey, { suite with apps = rest });
+						if (rest.size() == 0) state.suites.remove(suiteKey) else state.suites.add(suiteKey, { suite with apps = rest; sign_in_app = keptSignIn(suite.sign_in_app, rest) });
 					};
 					case null ();
 				};
@@ -633,6 +637,7 @@ module {
 		apps : [Text],
 		base_url : ?Text,
 		icon_path : ?Text,
+		sign_in_app : ?Text,
 		by : Principal,
 		now : Nat64
 	) : Outcome<()> {
@@ -660,6 +665,10 @@ module {
 			if (not state.apps.containsKey(a)) return #err("there is no app " # a);
 			listed.add(a);
 		};
+		switch (sign_in_app) {
+			case (?s) if (not listed.contains(s)) return #err("sign_in_app names " # s # ", which is not one of the suite's apps");
+			case null ();
+		};
 		if (not state.suites.containsKey(cleanKey) and state.suites.size() >= MAX_SUITES) {
 			return #err("the engine has " # MAX_SUITES.toText() # " suites already");
 		};
@@ -667,7 +676,7 @@ module {
 		for ((otherKey, other) in state.suites.toArray().values()) {
 			if (otherKey != cleanKey) {
 				let rest = other.apps.filter(func a = not listed.contains(a));
-				if (rest.size() == 0) state.suites.remove(otherKey) else if (rest.size() != other.apps.size()) state.suites.add(otherKey, { other with apps = rest });
+				if (rest.size() == 0) state.suites.remove(otherKey) else if (rest.size() != other.apps.size()) state.suites.add(otherKey, { other with apps = rest; sign_in_app = keptSignIn(other.sign_in_app, rest) });
 			};
 		};
 		state.suites.add(
@@ -677,11 +686,20 @@ module {
 				apps;
 				base_url = cleanBase;
 				icon_path = cleanIcon;
+				sign_in_app;
 				updated_by = by;
 				updated_at = now;
 			}
 		);
 		#ok(());
+	};
+
+	/// A suite's sign-in app while it is still one of `apps`, else none.
+	func keptSignIn(signIn : ?Text, apps : [Text]) : ?Text {
+		switch (signIn) {
+			case (?s) if (apps.find(func(a : Text) : Bool = a == s) != null) ?s else null;
+			case null null;
+		};
 	};
 
 	/// Drop the suite `key`; its apps stay. `false` when there is no such suite.
@@ -1067,6 +1085,7 @@ module {
 					apps = ?p.1.apps;
 					base_url = p.1.base_url;
 					icon_path = p.1.icon_path;
+					sign_in_app = p.1.sign_in_app;
 					updated_by = ?p.1.updated_by;
 					updated_at = ?p.1.updated_at;
 				} : Types.AppSuite

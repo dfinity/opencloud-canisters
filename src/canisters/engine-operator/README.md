@@ -81,6 +81,14 @@ them in `engine-operator.did` as needs appear.
 
 ## Canister registry and domain files
 
+A canister that takes `on_config_update` (certified assets 1.1.0-beta.1 and
+later) writes its own files from the config the operator sends it: its
+suite's when its app is in a suite that signs in together (see "Suites that
+sign in together"), or its app's otherwise. The operator writes the files
+below itself for the others: a canister without the method, one in a sign-in
+link of the operator's own, and a protected one. See
+[`docs/suites.md`](../../../docs/suites.md), "Apps outside a suite".
+
 The operator keeps a registry of the engine's canisters (`CanisterRegistry.mo`,
 stable since the `AddCanisterRegistry` migration): per canister, the domains it
 is served from beyond its default URL, each with a source.
@@ -177,6 +185,13 @@ stays where it is, as the protected canister's own do. When a canister's list
 is read, the apps with domains it names that are linked nowhere are read again,
 so a launchpad marked or redeployed finds its apps without waiting for theirs.
 
+A canister of a suite that signs in together signs in through the suite's
+sign-in canister and nothing else (see "Suites that sign in together"): the
+suite decides, since only who may write every app of it, or an admin, writes
+it. The operator drops any claim a
+member's own `ii-derivation-origin` made on another canister's list, and the
+member writes that file itself from the config the operator sends it.
+
 ### When
 
 One pass drains a queue, one canister at a time in the order queued
@@ -201,6 +216,75 @@ by-proposal refusal `#governed`, a missing method or no code `#unsupported`,
 anything else `#failed` with the message. The bookkeeping is transient: an
 upgrade starts every canister over at `#pending`, and the first sweep writes
 each once.
+
+## Suites that sign in together
+
+A suite is a group of apps in the app records (`AppRecords.mo`) that belong
+together. With a sign-in app (`sign_in_app`, stable since the
+`AddSuiteSignIn` migration) its apps share Internet Identity principals. The
+operator installs nothing for it. It keeps such a suite as a bundle
+(`Bundles.mo`, stable since the `AddBundles` migration), derived from the app
+records and never written directly, so the suite stays the one place that
+says which apps sign in together. It is the first step of
+[`docs/bundles/target-model.md`](../../../docs/bundles/target-model.md).
+
+- `setSuite` writes a suite whole: its key, name, apps and `sign_in_app`,
+  which must be one of its apps and have a canister. Who may: the same right
+  as `setApp` on every app the suite lists or held. An app is in one suite at
+  most.
+- After every write to the app records (`appRecordsChanged`) and after an
+  upgrade, `syncSuiteBundles` makes the bundles match: every canister of the
+  suite's apps, named `<app>/<canister>` (lowercased by `Bundles.slug`),
+  signing in through the sign-in app's main canister. A bundle no suite
+  stands for goes, so a suite that drops its sign-in app, or is removed, lets
+  its canisters go back to their app's config. An engine holds at most 50
+  such suites of at most 200 canisters.
+- `setSuite` refuses, before it writes, a suite the bundle checks refuse
+  (`Bundles.refusal`), a change or drop of the sign-in app without
+  `force_sign_in` (`signInChangeRefusal`), and new trust for a protected
+  canister (`protectedTrustRefusal`). A suite that a later app change would
+  break keeps its bundle as it was.
+- `getSuiteConfigs` (any member) lists every suite with a sign-in app, its
+  canisters, their domains (every domain each holds now, whoever gave it) and
+  how each took the last config; `pushSuiteConfig` sends one again, with the
+  right of `setSuite`.
+- `suiteMember` answers the calling canister whether another principal is in
+  its suite, `suitePeers` gives it its suite (names, ids, domains, and the id
+  of the sign-in canister), and `resolve` gives any caller, anonymous
+  included, the id behind a name: canister ids are public. All three are
+  queries, and a caller in no such suite gets `false` or nothing.
+- `signInOf` answers any caller, a page included, the suite a canister is in
+  and the canister it signs in through.
+- `canisterOfDomain` and `domainsOfCanister` answer, to any caller, which
+  canister the engine serves a domain for and which domains a canister is
+  served at, from the operator's records only (what the platform mapped and
+  what owners added), never from a canister's own files. They are the lookup
+  a gateway, Internet Identity or another app can use instead of a file that
+  the app's next deploy may rewrite.
+- A canister that leaves the engine leaves its app, and so its suite
+  (`forgetCanister`). Every hour the operator asks the registry where each
+  canister of a suite is (`recheckBundleCanisters`), since nothing else looks
+  at a canister without files. The answer is cached for an hour, as for
+  every engine caller, so a canister moved to another subnet is trusted by
+  its peers for up to two hours more.
+- A file pass on the sign-in canister that was out while a suite changed
+  reads again: what it wrote may hold the origins of a canister that left.
+
+**Sign-in.** The sign-in app's main canister is the one the others pass to
+Internet Identity as `derivationOrigin`, so a person is the same principal in
+every app of the suite. Internet Identity accepts a sign-in from an app only
+when that canister's `/.well-known/ii-alternative-origins` lists the app's
+origin. The operator writes neither file for a canister of such a suite: it
+sends every canister the suite's config (`on_config_update`), and each
+canister writes its own. Certified assets v1.1.0-beta.1 or later does: every
+canister writes `ii-derivation-origin` (`https://<sign-in canister id>.icp0.io`),
+and the sign-in canister writes `ii-alternative-origins` with every other
+canister's address and every domain of the suite. A page reads its derivation
+origin from its own `/.well-known/ii-derivation-origin` at load, never a fixed
+address, so every app derives the same principal. A canister without
+`on_config_update` gets neither file, and shared sign-in does not work for it.
+A canister that leaves gets one last config with its own entry alone, then
+its app's. See [`docs/suites.md`](../../../docs/suites.md).
 
 ## All-in-one node config
 

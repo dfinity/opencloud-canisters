@@ -434,6 +434,9 @@ module {
 		login : ?LoginCanister;
 		/// An owner marked it as the canister the apps its own list names sign in through (`setSignInCanister`).
 		sign_in_canister : ?Bool;
+		/// How it took the last config the operator sent it (`on_config_update`): its suite's, or its app's. `null` when the
+		/// operator writes its files itself, or sent it none yet.
+		config : ?ConfigState;
 	};
 
 	public type SetSignInCanisterArgs = { canister_id : ?Principal; enabled : ?Bool };
@@ -521,6 +524,8 @@ module {
 		apps : ?[Text];
 		base_url : ?Text;
 		icon_path : ?Text;
+		/// The app the others sign in through; null when each signs in on its own.
+		sign_in_app : ?Text;
 		updated_by : ?Principal;
 		updated_at : ?Nat64;
 	};
@@ -533,6 +538,12 @@ module {
 		apps : ?[Text];
 		base_url : ?Text;
 		icon_path : ?Text;
+		/// One of `apps`: every app of the suite signs in through its main
+		/// canister, so a person has one identity in all of them.
+		sign_in_app : ?Text;
+		/// Needed to change or drop the sign-in app of a suite that has one:
+		/// every user of the suite's apps gets a new identity.
+		force_sign_in : ?Bool;
 	};
 
 	public type RemoveSuiteArgs = { key : ?Text };
@@ -547,6 +558,65 @@ module {
 	};
 
 	public type RemoveAppArgs = { key : ?Text };
+
+	/// A canister of a suite that signs in through one app: its name in the
+	/// suite (`<app>/<canister>`), the app it belongs to, the domains it is
+	/// served at now, and how it took the last `on_config_update`.
+	public type SuiteCanister = {
+		name : ?Text;
+		canister_id : ?Principal;
+		app : ?Text;
+		domains : ?[Text];
+		config : ?ConfigState;
+	};
+
+	/// `#unsupported`: the canister has no `on_config_update`, so it is
+	/// taken not to need one. `#busy`: it refused while a deploy was
+	/// writing to it; the operator tries again at its next sweep.
+	public type ConfigStatus = { #pending; #applied; #unsupported; #busy; #failed };
+
+	public type ConfigState = { status : ?ConfigStatus; message : ?Text; at : ?Int };
+
+	/// Send the suite's config to every canister of it again, as after a
+	/// change, even when nothing changed since the last send.
+	public type PushSuiteConfigArgs = { key : ?Text };
+
+	/// A suite with a sign-in app, as the operator sends it: its canisters,
+	/// the one they sign in through, and how each took the config.
+	public type SuiteConfigView = {
+		suite : ?Text;
+		sign_in : ?Principal;
+		canisters : ?[SuiteCanister];
+	};
+
+	public type GetSuiteConfigsResult = { suites : ?[SuiteConfigView] };
+
+	public type SuiteMemberArgs = { canister_id : ?Principal };
+
+	public type SuiteMemberResult = { member : ?Bool };
+
+	/// The asker's suite; every field null for an asker in none.
+	public type SuitePeersResult = {
+		suite : ?Text;
+		sign_in : ?Principal;
+		canisters : ?[SuiteCanister];
+	};
+
+	public type ResolveArgs = { suite : ?Text; name : ?Text };
+
+	public type ResolveResult = { suite : ?Text; canister_id : ?Principal };
+
+	public type SignInOfArgs = { canister_id : ?Principal };
+
+	public type SignInOfResult = { suite : ?Text; sign_in : ?Principal };
+
+	public type CanisterOfDomainArgs = { domain : ?Text };
+
+	public type CanisterOfDomainResult = { canister_id : ?Principal };
+
+	public type DomainsOfCanisterArgs = { canister_id : ?Principal };
+
+	public type DomainsOfCanisterResult = { domains : ?[Text] };
 
 	public type ReleaseCanistersArgs = { canister_ids : ?[Principal] };
 

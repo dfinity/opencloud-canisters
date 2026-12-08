@@ -546,7 +546,7 @@ module {
 	/// Holds the canister in `locks` from the read to the check, so a relayed `update_settings` can't land in between. A change made straight
 	/// on the management canister still can: the history shows it, and the operator puts back what its write replaced (checking each write back the same way) rather than keep a list
 	/// read before it.
-	func becomeController(canister : AssetCanister, canisterId : Principal, selfId : Principal, locks : Proxy.Locks) : async* {
+	public func becomeController(canister : AssetCanister, canisterId : Principal, selfId : Principal, locks : Proxy.Locks) : async* {
 		#ok;
 		#err : Status;
 	} {
@@ -763,6 +763,8 @@ module {
 		claimants : [Principal];
 		/// The ones its list named at the last pass, which the files the operator last wrote follow.
 		confirmed : [Principal];
+		/// A claimant this canister takes without naming it: one of the bundle that signs in through it.
+		consents : Principal -> Bool;
 		/// The files, given the claimants the app's own list names.
 		wants : [Principal] -> [Want];
 		/// The file as the operator wrote it before it kept the app's entries: from the registry now, and as it was at the
@@ -836,12 +838,12 @@ module {
 			read := Array.concat(read, [(kind, details, shipped, shippedSha)]);
 		};
 
-		// The app's own list says which claimants it takes, and only it: never an entry the operator added.
+		// The app's own list says which claimants it takes, or its bundle does: never an entry the operator added.
 		let ownOrigins = switch (Array.find<(Kind, ?AssetDetails, [Text], ?Blob)>(read, func((k, _, _, _)) = k == #alternativeOrigins)) {
 			case (?(_, _, shipped, _)) shipped;
 			case null [];
 		};
-		let taken = Array.filter<Principal>(pass.claimants, func(m) = namesCanister(ownOrigins, m, pass.addressHosts));
+		let taken = Array.filter<Principal>(pass.claimants, func(m) = pass.consents(m) or namesCanister(ownOrigins, m, pass.addressHosts));
 		consented := ?taken;
 		let wants = pass.wants(taken);
 

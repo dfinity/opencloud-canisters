@@ -59,6 +59,7 @@ let registry = Oql.registry({
 			domain_files = ?{ status = ?#synced; written_at = ?5; checked_at = ?6; current = ?true };
 			login = ?{ canister_id = ?vault; state = ?#confirmed };
 			sign_in_canister = ?false;
+			config = null;
 		},
 		{
 			canister_id = ?broken;
@@ -71,6 +72,7 @@ let registry = Oql.registry({
 			};
 			login = null;
 			sign_in_canister = ?true;
+			config = null;
 		}
 	];
 	protectedCanisters = func() = [broken, vault];

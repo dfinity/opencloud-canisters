@@ -223,4 +223,28 @@ do {
 	assert DomainFiles.classify(#canister_reject, "nope") == #failed("nope");
 };
 
+// A change of several domains is checked whole, before any of it is made.
+do {
+	let r = CanisterRegistry.empty();
+	assert ok(CanisterRegistry.addOwnerDomain(r, app, "app.example.com"));
+	ignore setPlatform(r, [(app, ["app.base.example"])]);
+	// Nothing to do, a plain addition, and a domain its canister holds already.
+	assert CanisterRegistry.changeRefusal(r, [], [], []) == null;
+	assert CanisterRegistry.changeRefusal(r, [], [(other, "other.example.com"), (app, "app.example.com")], [other]) == null;
+	// A domain moves when its holder gives it up in the same change, and not otherwise.
+	assert CanisterRegistry.changeRefusal(r, [], [(other, "app.example.com")], []) != null;
+	assert CanisterRegistry.changeRefusal(r, [(app, "app.example.com")], [(other, "app.example.com")], []) == null;
+	// A platform subdomain does not move this way.
+	assert CanisterRegistry.changeRefusal(r, [(app, "app.base.example")], [(other, "app.base.example")], []) != null;
+	// One domain, one canister.
+	assert CanisterRegistry.changeRefusal(r, [], [(app, "new.example.com"), (other, "new.example.com")], []) != null;
+	// The limit counts what stays, what goes and what comes: app holds two.
+	let many = Array.tabulate<(Principal, Text)>(CanisterRegistry.MAX_DOMAINS_PER_CANISTER - 1, func(i) = (app, "d" # debug_show (i) # ".example.com"));
+	assert CanisterRegistry.changeRefusal(r, [], many, []) != null;
+	assert CanisterRegistry.changeRefusal(r, [(app, "app.example.com")], many, []) == null;
+	// Asking changes nothing.
+	assert CanisterRegistry.domainNamesOf(r, app).size() == 2;
+	assert not CanisterRegistry.contains(r, other);
+};
+
 Debug.print("CANISTER REGISTRY OK");

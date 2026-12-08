@@ -275,6 +275,10 @@ type CanisterRecord = record {
 	// An owner marked it as the canister the apps its own list names sign in
 	// through (setSignInCanister).
 	sign_in_canister : opt bool;
+	// How it took the last config the operator sent it (on_config_update):
+	// its suite's, or its app's. null when the operator writes its files
+	// itself, or sent it none yet.
+	config : opt ConfigState;
 };
 
 // enabled: true marks the canister, false unmarks it.
@@ -297,6 +301,75 @@ type AppSource = variant { direct; imported };
 
 // A canister of an app and its own name ("Frontend").
 type AppCanister = record { canister_id : opt principal; name : opt text };
+
+// A canister of a suite that signs in together: its name in the suite
+// (<app>/<canister>, "open-team/backend"), the app it belongs to, the domains
+// it is served at now, and how it took the last on_config_update.
+type SuiteCanister = record {
+	name : opt text;
+	canister_id : opt principal;
+	app : opt text;
+	domains : opt vec text;
+	config : opt ConfigState;
+};
+
+// unsupported: the canister has no on_config_update, so it is taken not to
+// need one. busy: it refused while a deploy was writing to it; the operator
+// tries again at its next sweep.
+type ConfigStatus = variant { pending; applied; unsupported; busy; failed };
+
+type ConfigState = record {
+	status : opt ConfigStatus;
+	message : opt text;
+	at : opt int;
+};
+
+type PushSuiteConfigArgs = record { key : opt text };
+
+// A suite with a sign-in app, as the operator sends it: its canisters, the one
+// they sign in through, and how each took the config.
+type SuiteConfigView = record {
+	suite : opt text;
+	sign_in : opt principal;
+	canisters : opt vec SuiteCanister;
+};
+
+type GetSuiteConfigsResult = record { suites : opt vec SuiteConfigView };
+
+type GetSuiteConfigsResponse = variant { ok : GetSuiteConfigsResult; err : Error };
+
+type SuiteMemberArgs = record { canister_id : opt principal };
+
+type SuiteMemberResult = record { member : opt bool };
+
+// The caller's suite; every field null for a caller in none.
+type SuitePeersResult = record {
+	suite : opt text;
+	sign_in : opt principal;
+	canisters : opt vec SuiteCanister;
+};
+
+type ResolveArgs = record { suite : opt text; name : opt text };
+
+type ResolveResult = record { suite : opt text; canister_id : opt principal };
+
+// The suite a canister is in and the canister its apps sign in through, so a
+// page can pass it to Internet Identity as derivationOrigin without baking it
+// into its build. Open to any caller.
+type SignInOfArgs = record { canister_id : opt principal };
+
+type SignInOfResult = record { suite : opt text; sign_in : opt principal };
+
+// Who serves a domain, and what a canister is served at, from the operator's
+// own records: whatever the console or the platform gave it, never what a
+// canister's files say. Open to any caller.
+type CanisterOfDomainArgs = record { domain : opt text };
+
+type CanisterOfDomainResult = record { canister_id : opt principal };
+
+type DomainsOfCanisterArgs = record { canister_id : opt principal };
+
+type DomainsOfCanisterResult = record { domains : opt vec text };
 
 // The whole record: canisters replaces the app's list, a field left out
 // clears it. main_canister must be one of canisters.
@@ -359,6 +432,8 @@ type AppSuite = record {
 	apps : opt vec text;
 	base_url : opt text;
 	icon_path : opt text;
+	// The app the others sign in through; null when each signs in on its own.
+	sign_in_app : opt text;
 	updated_by : opt principal;
 	updated_at : opt nat64;
 };
@@ -370,6 +445,14 @@ type SetSuiteArgs = record {
 	apps : opt vec text;
 	base_url : opt text;
 	icon_path : opt text;
+	// One of apps: every app of the suite signs in through its main canister,
+	// so a person has one identity in all of them. The operator sends every
+	// canister of the suite's apps the suite's config (on_config_update).
+	sign_in_app : opt text;
+	// Needed to change or drop the sign-in app of a suite that has one, or to
+	// take in another suite's sign-in app: every user of the suite's apps
+	// gets a new identity.
+	force_sign_in : opt bool;
 };
 
 type RemoveSuiteArgs = record { key : opt text };
@@ -1268,6 +1351,21 @@ service : (opt InitArgs) -> {
 	// names sign in through: an app serving no ii-derivation-origin has its
 	// domains added to that list too. Owner, admins, platform admin.
 	setSignInCanister : (SetSignInCanisterArgs) -> (UnitResult);
+
+	// Suites that sign in together (setSuite with sign_in_app): every
+	// canister of their apps is sent the suite's config. getSuiteConfigs:
+	// members. pushSuiteConfig sends a suite's config again, with the right of
+	// setSuite. suiteMember (is this canister in my suite?) and suitePeers (my
+	// suite) answer the calling canister. resolve gives the id behind a
+	// name (<app>/<canister>) to any caller.
+	getSuiteConfigs : () -> (GetSuiteConfigsResponse) query;
+	pushSuiteConfig : (PushSuiteConfigArgs) -> (UnitResult);
+	suiteMember : (SuiteMemberArgs) -> (SuiteMemberResult) query;
+	suitePeers : () -> (SuitePeersResult) query;
+	resolve : (ResolveArgs) -> (ResolveResult) query;
+	canisterOfDomain : (CanisterOfDomainArgs) -> (CanisterOfDomainResult) query;
+	signInOf : (SignInOfArgs) -> (SignInOfResult) query;
+	domainsOfCanister : (DomainsOfCanisterArgs) -> (DomainsOfCanisterResult) query;
 
 	// App records. getApps: members and Caffeine. setApp, removeApp: the owner,
 	// admins and the platform admin; another member, or Caffeine, that controls

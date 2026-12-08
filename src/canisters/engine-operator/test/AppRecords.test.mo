@@ -491,7 +491,7 @@ do {
 	for ((key, c) in [("HR", frontend), ("CRM", backend), ("Mail", solo)].values()) {
 		assert AppRecords.setApp(state, key, noFields, [{ canister = c; name = null }], ?c, noCreator, alice, 1) == #ok(());
 	};
-	assert AppRecords.setSuite(state, "open-saas", ?"Open SaaS", ["HR", "CRM"], ?"https://launchpad.example", ?"/logo.svg", alice, 2) == #ok(());
+	assert AppRecords.setSuite(state, "open-saas", ?"Open SaaS", ["HR", "CRM"], ?"https://launchpad.example", ?"/logo.svg", null, alice, 2) == #ok(());
 	assert AppRecords.suiteOf(state, "HR") == ?"open-saas";
 	assert AppRecords.suiteOf(state, "Mail") == null;
 	let ?view = AppRecords.view(state).suites else Runtime.trap("suites expected");
@@ -500,22 +500,30 @@ do {
 	assert view[0].apps == ?["HR", "CRM"];
 
 	// Refused input.
-	assert isErr(AppRecords.setSuite(state, "s", null, [], null, null, alice, 3));
-	assert isErr(AppRecords.setSuite(state, "s", null, ["Nope"], null, null, alice, 3));
-	assert isErr(AppRecords.setSuite(state, "s", null, ["HR", "HR"], null, null, alice, 3));
-	assert isErr(AppRecords.setSuite(state, "s", null, ["HR"], ?"http://plain.example", null, alice, 3));
+	assert isErr(AppRecords.setSuite(state, "s", null, [], null, null, null, alice, 3));
+	assert isErr(AppRecords.setSuite(state, "s", null, ["Nope"], null, null, null, alice, 3));
+	assert isErr(AppRecords.setSuite(state, "s", null, ["HR", "HR"], null, null, null, alice, 3));
+	assert isErr(AppRecords.setSuite(state, "s", null, ["HR"], ?"http://plain.example", null, null, alice, 3));
 
 	// An app moves to the suite that lists it; a suite left empty goes.
-	assert AppRecords.setSuite(state, "mine", null, ["CRM", "Mail"], null, null, alice, 4) == #ok(());
+	assert AppRecords.setSuite(state, "mine", null, ["CRM", "Mail"], null, null, null, alice, 4) == #ok(());
 	assert AppRecords.suiteOf(state, "CRM") == ?"mine";
 	assert AppRecords.suiteOf(state, "HR") == ?"open-saas";
-	assert AppRecords.setSuite(state, "mine", ?"Mine", ["HR", "CRM", "Mail"], null, null, alice, 5) == #ok(());
+	assert AppRecords.setSuite(state, "mine", ?"Mine", ["HR", "CRM", "Mail"], null, null, null, alice, 5) == #ok(());
+	// The sign-in app is one of the suite's apps, and goes when its app leaves the suite.
+	assert isErr(AppRecords.setSuite(state, "mine", ?"Mine", ["HR", "CRM"], null, null, ?"Nope", alice, 5));
+	assert AppRecords.setSuite(state, "mine", ?"Mine", ["HR", "CRM", "Mail"], null, null, ?"Mail", alice, 5) == #ok(());
+	switch (state.suites.get("mine")) {
+		case (?suite) assert suite.sign_in_app == ?"Mail";
+		case null assert false;
+	};
 	assert state.suites.get("open-saas") == null;
 
 	// A removed app leaves its suite.
 	assert AppRecords.removeApp(state, "CRM");
 	let ?mine = state.suites.get("mine") else Runtime.trap("suite expected");
 	assert mine.apps == ["HR", "Mail"];
+	assert mine.sign_in_app == ?"Mail";
 
 	// Removing the suite keeps its apps.
 	assert AppRecords.removeSuite(state, "mine");
@@ -558,7 +566,7 @@ do {
 	};
 	assert AppRecords.setApp(state, "HR", withIcon("https://op.icp.net/icons/" # hash), [{ canister = frontend; name = null }], ?frontend, noCreator, alice, 1) == #ok(());
 	assert AppRecords.setApp(state, "Mail", withIcon("/favicon.svg"), [{ canister = solo; name = null }], ?solo, noCreator, alice, 1) == #ok(());
-	assert AppRecords.setSuite(state, "suite", null, ["Mail"], null, ?("https://op.icp.net/icons/" # other), alice, 2) == #ok(());
+	assert AppRecords.setSuite(state, "suite", null, ["Mail"], null, ?("https://op.icp.net/icons/" # other), null, alice, 2) == #ok(());
 	let named = AppRecords.iconsNamed(state);
 	assert named.size() == 2;
 	assert named.contains(hash);

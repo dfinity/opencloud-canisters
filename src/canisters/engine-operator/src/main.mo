@@ -32,6 +32,7 @@ import Prim "mo:⛔";
 import Acl "./Acl";
 import Acme "./Acme";
 import AppRecords "./AppRecords";
+import Bundles "./Bundles";
 import ApiDoc "./ApiDoc";
 import Actions "./Actions";
 import Caffeine "./Caffeine";
@@ -144,6 +145,11 @@ shared actor class EngineOperator(
 	// it replaces are whatever a canister's controllers set.
 	let appRecords : AppRecords.State;
 
+	// The canisters that trust each other, by bundle, from the `AddBundles`
+	// migration (see `Bundles.mo`). The operator installs nothing for a
+	// bundle: it answers who is in it.
+	let bundles : Bundles.State;
+
 	// The pictures apps' writers gave as icons, by the hex of their SHA-256,
 	// from the `AddAppIcons` migration: served at `/icons/<hash>` while an app
 	// or a suite shows one (see `settleIcons`).
@@ -226,6 +232,42 @@ shared actor class EngineOperator(
 	transient let domainFileQueued = Set.empty<Principal>();
 	transient var domainFileDraining : Bool = false;
 	transient var domainFileWriting : ?Principal = null;
+	/// Counts the changes to who is in which bundle. A file pass decides
+	/// across its awaits which apps a sign-in canister answers for; one that
+	/// ends on another count than it started on reads again.
+	transient var bundleChanges : Nat = 0;
+	// The bundles whose config goes out next, and per canister how it took the
+	// last one. `bundleConfigSent` is the argument every canister of a bundle
+	// last took, so a sweep sends again only what changed or failed; the
+	// forced ones go out all the same. Transient: after an upgrade every
+	// bundle's config goes out once more. See `pushSuiteConfig`.
+	transient let bundleConfigQueue = Queue.empty<Text>();
+	transient let bundleConfigQueued = Set.empty<Text>();
+	transient let bundleConfigForced = Set.empty<Text>();
+	transient var bundleConfigDraining : Bool = false;
+	// How each canister took the last config sent to it: a bundle's, or its
+	// app's (`on_config_update` outside a bundle).
+	transient let configStates = Map.empty<Principal, Types.ConfigState>();
+	// --- app config: `on_config_update` for a canister outside a bundle ---
+	transient let appConfigQueue = Queue.empty<Principal>();
+	transient let appConfigQueued = Set.empty<Principal>();
+	transient let appConfigForced = Set.empty<Principal>();
+	transient var appConfigDraining : Bool = false;
+	// The config each canister last took, to skip sending it the same again.
+	transient let appConfigSent = Map.empty<Principal, Blob>();
+	// Canisters without `on_config_update` (certified assets before
+	// 1.1.0-beta.1), with when they said so: the operator writes their files
+	// itself, and asks again after an hour or a refresh.
+	transient let appConfigUnsupportedAt = Map.empty<Principal, Int>();
+	transient let bundleConfigSent = Map.empty<Text, Blob>();
+	// Canisters that left a bundle and still get one last config naming only
+	// themselves. Transient: lost on an upgrade, as a queued send is.
+	transient let bundleConfigLeavers = Set.empty<Principal>();
+	// Leavers whose last config was refused or lost (a deploy under way, a
+	// call that timed out): the sweep sends it to them again.
+	transient let bundleConfigLeaversOwed = Set.empty<Principal>();
+	// The leaver whose last config is out now: still leaving until it answers.
+	transient let bundleConfigLeaverInFlight = Set.empty<Principal>();
 	// Per canister, when the last pass a refresh forced started; the canisters whose queued pass a refresh forced; and the ones waiting
 	// for the next. See `refreshDomainFiles`.
 	transient let domainFileForcedAt = Map.empty<Principal, Int>();
@@ -850,6 +892,785 @@ shared actor class EngineOperator(
 		#ok({ state });
 	};
 
+	// --- bundles ---
+	//
+	// A bundle is a list of canisters already on the engine that trust each
+	// other (see `Bundles.mo`). Whoever deploys them writes the list once, and
+	// each canister asks the operator who its peers are, instead of being
+	// told canister by canister.
+
+	/// The canisters of `ids` that `caller` does not control, the reads out
+	/// together.
+	func notControlledBy(caller : Principal, ids : [Principal]) : async* {
+		#ok : [Principal];
+		#err : Text;
+	} {
+		let reads = List.empty<(Principal, async Types.Result<[Principal]>)>();
+		for (id in ids.vals()) List.add(reads, (id, Management.controllersOf(id)));
+		let missing = List.empty<Principal>();
+		var failure : ?Text = null;
+		for ((id, read) in List.values(reads)) {
+			switch (await read) {
+				case (#ok(controllers)) if (not Array.any<Principal>(controllers, func(p) = p == caller)) List.add(missing, id);
+				case (#err(e)) failure := ?("could not read the controllers of " # Principal.toText(id) # ": " # Types.errorText(e));
+			};
+		};
+		switch (failure) {
+			case (?m) #err(m);
+			case null #ok(List.toArray(missing));
+		};
+	};
+
+	/// The canisters whose files a change to the bundle `name` touches: its
+	/// canisters and the one they sign in through.
+	func bundleFileCanisters(name : Text) : [Principal] {
+		switch (Bundles.get(bundles, name)) {
+			case (?b) Array.map<Bundles.Canister, Principal>(b.canisters, func(c) = c.canister_id);
+			case null [];
+		};
+	};
+
+	/// After a change to the bundle `name`: its canisters get its config,
+	/// and the ones of `ids` that left it go back to the files the operator
+	/// writes itself.
+	///
+	/// A canister of the bundle signs in through the bundle's sign-in
+	/// canister only, so it drops a claim on a list outside the bundle that
+	/// its own `ii-derivation-origin` made before it joined: that list stops
+	/// carrying its domains, and the page and Internet Identity agree on one
+	/// derivation origin. A canister that left gets one last config naming
+	/// only itself, so one that was the sign-in canister stops listing the
+	/// others even where the operator writes no file (a protected canister).
+	func relinkBundle<system>(name : Text, ids : [Principal]) {
+		// The files the operator writes itself are for canisters in its
+		// registry only; the config goes to every canister, a domainless
+		// backend included.
+		let known = Array.filter<Principal>(ids, func(id) = CanisterRegistry.contains(canisterRegistry, id));
+		let left = Array.filter<Principal>(ids, func(id) = Bundles.of(bundles, id) == null);
+		for (id in left.vals()) {
+			Map.remove(configStates, Principal.compare, id);
+			Set.add(bundleConfigLeavers, Principal.compare, id);
+		};
+		// Before the claims go: the lists they point at are written again. A
+		// leaver's own files wait for its last config (`handBackToFiles`).
+		let touched = Array.filter<Principal>(withLogins(known), func(id) = not leaving(id));
+		for (id in known.vals()) {
+			if (Bundles.of(bundles, id) != null) dropClaim<system>(id);
+		};
+		queueDomainFiles<system>(touched);
+		Map.remove(bundleConfigSent, Text.compare, name);
+		markBundlePending(name);
+		queueBundleConfig<system>([name]);
+	};
+
+	/// Why a domain change would make a bundle of one of `ids` list more
+	/// origins than Internet Identity reads, with `domainsOf` the number of
+	/// domains each canister would hold after it; `null` if none would.
+	func bundleOriginsRefusal(domainsOf : Principal -> Nat, ids : [Principal]) : ?Text {
+		let seen = Set.empty<Text>();
+		for (id in ids.vals()) {
+			switch (Bundles.of(bundles, id)) {
+				case (?b) if (Set.insert(seen, Text.compare, b.name)) {
+					let counts = Array.map<Bundles.Canister, Nat>(b.canisters, func(c) = domainsOf(c.canister_id));
+					switch (Bundles.originsRefusal(b.sign_in != null, counts)) {
+						case (?m) return ?("the bundle " # b.name # ": " # m);
+						case null ();
+					};
+				};
+				case null ();
+			};
+		};
+		null;
+	};
+
+	// --- app config ------------------------------------------------------------
+	//
+	// A canister outside a bundle is sent its app's config the same way: one
+	// entry per canister of its app (or its own alone), no derivation origin,
+	// so certified assets writes what the operator would (its own domains, its
+	// own sign-in list), and a backend can read its siblings' domains. A
+	// canister without the method keeps the operator's own file writing.
+
+	/// Whether `id` is sent its app's config rather than having its files
+	/// written by the operator: outside a bundle and not leaving one, not
+	/// protected (its files change by proposal), in no sign-in link of the
+	/// operator's own (`loginClaims`, `signInCanisters`: those lists name other
+	/// apps, which a bundle now does), and not known to lack the method in the
+	/// last hour.
+	func appConfigEligible(id : Principal) : Bool {
+		if (Bundles.of(bundles, id) != null or leaving(id)) return false;
+		if (protectedApi.contains(protectedCanisters, id)) return false;
+		if (Set.contains(signInCanisters, Principal.compare, id)) return false;
+		if (Map.containsKey(loginClaims, Principal.compare, id) or claimantsOf(id).size() > 0) return false;
+		switch (Map.get(appConfigUnsupportedAt, Principal.compare, id)) {
+			case (?at) Time.now() - at >= APP_CONFIG_RETRY_NS;
+			case null true;
+		};
+	};
+
+	/// A canister without the method is asked again after this long.
+	transient let APP_CONFIG_RETRY_NS : Int = 60 * 60 * 1_000_000_000;
+
+	/// `id` and the other canisters of its app that take the app's config.
+	func appSiblingsOf(id : Principal) : [Principal] {
+		let ?key = AppRecords.appOf(appRecords, id) else return [id];
+		let all = AppRecords.membersOf(appRecords, key);
+		Array.filter<Principal>(Array.concat(all, if (Array.any<Principal>(all, func(m) = m == id))[] else [id]), func(m) = m == id or appConfigEligible(m));
+	};
+
+	/// The app's icon as an address: one the operator keeps, an https one, or
+	/// a path on the app's address (its main canister's, else its base URL).
+	func appIconUrl(app : AppRecords.App) : ?Text {
+		let ?p = app.icon_path else return null;
+		if (Text.startsWith(p, #text "https://")) return ?p;
+		if (not Text.startsWith(p, #char '/') or Text.startsWith(p, #text "//")) return null;
+		switch (AppRecords.iconHashIn(p)) {
+			case (?h) if (Map.containsKey(appIcons, Text.compare, h)) return ?operatorIconUrl(h);
+			case null ();
+		};
+		switch (app.main_canister, app.base_url) {
+			case (?m, _) ?("https://" # Principal.toText(m) # ".icp0.io" # p);
+			case (null, ?base) ?(Text.trimEnd(base, #char '/') # p);
+			case (null, null) null;
+		};
+	};
+
+	/// What `id` is sent: every canister of its app under its name in the app
+	/// (its id when it has none), or its own entry alone.
+	func appConfigOf(id : Principal) : Bundles.ConfigUpdate {
+		let key = AppRecords.appOf(appRecords, id);
+		let members = switch (key) {
+			case (?k) {
+				let all = AppRecords.membersOf(appRecords, k);
+				if (Array.any<Principal>(all, func(m) = m == id)) all else Array.concat(all, [id]);
+			};
+			case null [id];
+		};
+		let app = switch (key) {
+			case (?k) Map.get(appRecords.apps, Text.compare, k);
+			case null null;
+		};
+		let used = Set.empty<Text>();
+		Array.map<Principal, (Text, Bundles.CanisterConfig)>(
+			members,
+			func(m) {
+				let named = switch (Map.get(appRecords.canisters, Principal.compare, m)) {
+					case (?{ name = ?n }) n;
+					case _ Principal.toText(m);
+				};
+				let name = if (Set.insert(used, Text.compare, named)) named else {
+					let unique = named # "/" # Principal.toText(m);
+					Set.add(used, Text.compare, unique);
+					unique;
+				};
+				(
+					name,
+					{
+						canister_id = m;
+						domains = CanisterRegistry.domainNamesOf(canisterRegistry, m);
+						derivation_origin_canister = ?false;
+						display_name = switch (app) { case (?a) ?a.name; case null null };
+						icon = switch (app) { case (?a) appIconUrl(a); case null null };
+					}
+				);
+			}
+		);
+	};
+
+	/// Whether `id` took the config its app has now.
+	func appConfigCurrent(id : Principal) : Bool {
+		Map.get(appConfigSent, Principal.compare, id) == ?to_candid (appConfigOf(id)) and (
+			switch (Map.get(configStates, Principal.compare, id)) {
+				case (?{ status = ?#applied }) true;
+				case _ false;
+			}
+		);
+	};
+
+	func queueAppConfig<system>(ids : [Principal]) {
+		for (id in ids.vals()) {
+			if (Set.insert(appConfigQueued, Principal.compare, id)) Queue.pushBack(appConfigQueue, id);
+		};
+		if (Queue.isEmpty(appConfigQueue) or appConfigDraining) return;
+		appConfigDraining := true;
+		ignore Timer.setTimer<system>(
+			#nanoseconds(0),
+			func() : async () {
+				try { await* drainAppConfig<system>() } finally { appConfigDraining := false };
+			}
+		);
+	};
+
+	/// After an app or a suite changed: every canister of an app, and every
+	/// canister with domains, is sent its app's config if it changed.
+	func queueAppConfigAll<system>() {
+		let ids = Set.empty<Principal>();
+		for (id in CanisterRegistry.ids(canisterRegistry).vals()) Set.add(ids, Principal.compare, id);
+		for ((id, e) in Map.entries(appRecords.canisters)) if (e.app != null) Set.add(ids, Principal.compare, id);
+		queueAppConfig<system>(Array.filter<Principal>(Iter.toArray(Set.values(ids)), appConfigEligible));
+	};
+
+	/// One canister at a time. A canister that answers it has no such method
+	/// goes back to the operator's own file writing.
+	func drainAppConfig<system>() : async* () {
+		label drain loop {
+			let ?id = Queue.popFront(appConfigQueue) else return;
+			Set.remove(appConfigQueued, Principal.compare, id);
+			let forced = Set.contains(appConfigForced, Principal.compare, id);
+			Set.remove(appConfigForced, Principal.compare, id);
+			if (not appConfigEligible(id)) {
+				if (Bundles.of(bundles, id) == null and not leaving(id)) queueLegacyFiles<system>(id);
+				continue drain;
+			};
+			let arg = to_candid (appConfigOf(id));
+			if (not forced and appConfigCurrent(id)) continue drain;
+			setConfigState(id, #pending, null);
+			let refused = await* sendConfig(id, arg);
+			// Joined a bundle, or became part of a sign-in link, meanwhile: the
+			// bundle or the operator's own files take it from here.
+			if (Bundles.of(bundles, id) != null) continue drain;
+			switch (refused) {
+				case null {
+					setConfigState(id, #applied, null);
+					Map.add(appConfigSent, Principal.compare, id, arg);
+					settleReleases(id);
+				};
+				case (?message) {
+					let status = Bundles.refusalStatus(message);
+					setConfigState(id, status, ?message);
+					Map.remove(appConfigSent, Principal.compare, id);
+					if (status == #unsupported) {
+						Map.add(appConfigUnsupportedAt, Principal.compare, id, Time.now());
+						queueLegacyFiles<system>(id);
+					};
+				};
+			};
+			// The app may have changed while the call was out.
+			if (to_candid (appConfigOf(id)) != arg and appConfigEligible(id)) queueAppConfig<system>([id]);
+		};
+	};
+
+	/// Queue `id` for the operator's own file writing, read afresh.
+	func queueLegacyFiles<system>(id : Principal) {
+		if (not CanisterRegistry.contains(canisterRegistry, id)) return;
+		readAgain(id);
+		queueDomainFiles<system>([id]);
+	};
+
+	/// Whether a canister that left a bundle still waits for its last config.
+	/// Until it took it, the operator writes none of its files: a pass could
+	/// read the bundle's origins it still lists and keep them as its own.
+	func leaving(id : Principal) : Bool {
+		Set.contains(bundleConfigLeavers, Principal.compare, id) or Set.contains(bundleConfigLeaversOwed, Principal.compare, id) or Set.contains(bundleConfigLeaverInFlight, Principal.compare, id);
+	};
+
+	/// A leaver took its last config: its files are the operator's to write
+	/// again, read afresh.
+	func handBackToFiles<system>(id : Principal) {
+		if (not CanisterRegistry.contains(canisterRegistry, id)) return;
+		readAgain(id);
+		queueDomainFiles<system>([id]);
+	};
+
+	/// Whether `l`'s files hold what they should: for a bundle member, the
+	/// config the operator holds now, taken by every canister of the bundle;
+	/// for any other canister, what the operator last wrote there.
+	func filesCurrent(l : Principal) : Bool {
+		switch (Bundles.of(bundles, l)) {
+			case (?b) bundleConfigCurrent(b);
+			case null if (appConfigEligible(l)) appConfigCurrent(l) else filesWritten(l);
+		};
+	};
+
+	/// Every canister of the bundle `name` is to be sent its config: the
+	/// console reads `pending` and keeps reading until each one answered,
+	/// not the statuses of the send before.
+	func markBundlePending(name : Text) {
+		let ?b = Bundles.get(bundles, name) else return;
+		for (c in b.canisters.vals()) setConfigState(c.canister_id, #pending, null);
+	};
+
+	// --- bundle config: `on_config_update` ---
+	//
+	// The operator holds each bundle's config and sends all of it to every
+	// canister of the bundle; each canister applies what it needs (an asset
+	// canister writes its own `ic-domains` and `ii-alternative-origins`, a
+	// launcher keeps its siblings' names). The operator writes no file of a
+	// bundle canister itself.
+
+	/// Call `on_config_update` on `id`: why it refused, or `null` if it took
+	/// it. Refused as unauthorized, the operator joins the canister's
+	/// controllers, as it does to write files (a subnet admin may, but the
+	/// canister counts only its controllers), and asks once more.
+	func sendConfig(id : Principal, arg : Blob) : async* ?Text {
+		let call = func() : async* ?Text {
+			try {
+				let reply = await (with timeout = DomainFiles.CALL_TIMEOUT_SECONDS) Prim.call_raw(id, "on_config_update", arg);
+				Bundles.replyRefusal(reply);
+			} catch (e) { ?Error.message(e) };
+		};
+		let first = await* call();
+		switch (first) {
+			case (?message) if (DomainFiles.isUnauthorized(message)) {
+				let canister : DomainFiles.AssetCanister = actor (Principal.toText(id));
+				switch (await* DomainFiles.becomeController(canister, id, selfId, proxyLocks)) {
+					case (#ok) return await* call();
+					case (#err(_)) return first;
+				};
+			};
+			case _ ();
+		};
+		first;
+	};
+
+	func queueBundleConfig<system>(names : [Text]) {
+		for (n in names.vals()) {
+			if (Set.insert(bundleConfigQueued, Text.compare, n)) Queue.pushBack(bundleConfigQueue, n);
+		};
+		if ((Queue.isEmpty(bundleConfigQueue) and Set.isEmpty(bundleConfigLeavers)) or bundleConfigDraining) return;
+		bundleConfigDraining := true;
+		ignore Timer.setTimer<system>(
+			#nanoseconds(0),
+			func() : async () {
+				try { await* drainBundleConfig<system>() } finally { bundleConfigDraining := false };
+			}
+		);
+	};
+
+	func setConfigState(id : Principal, status : Types.ConfigStatus, message : ?Text) {
+		Map.add(configStates, Principal.compare, id, { status = ?status; message; at = ?Time.now() });
+	};
+
+	/// What every canister of `b` is sent: domains as they stand, and the name
+	/// and icon of the app each belongs to where the bundle sets none.
+	func bundleConfig(b : Bundles.Bundle) : Bundles.ConfigUpdate {
+		Bundles.configUpdateWith(
+			b,
+			func(id) = CanisterRegistry.domainNamesOf(canisterRegistry, id),
+			func(id) {
+				let ?key = AppRecords.appOf(appRecords, id) else return { name = null; icon = null };
+				let ?app = Map.get(appRecords.apps, Text.compare, key) else return {
+					name = null;
+					icon = null;
+				};
+				{ name = ?app.name; icon = appIconUrl(app) };
+			}
+		);
+	};
+
+	/// Whether the config last sent to `b` is the one it has now, and every
+	/// canister took it or does not need it.
+	func bundleConfigCurrent(b : Bundles.Bundle) : Bool {
+		Map.get(bundleConfigSent, Text.compare, b.name) == ?to_candid (bundleConfig(b)) and bundleConfigSettled(b);
+	};
+
+	/// Whether every canister of `b` took the config last sent, or does not
+	/// need it.
+	func bundleConfigSettled(b : Bundles.Bundle) : Bool {
+		Array.all<Bundles.Canister>(
+			b.canisters,
+			func(c) = switch (Map.get(configStates, Principal.compare, c.canister_id)) {
+				case (?{ status = ?(#applied or #unsupported) }) true;
+				case _ false;
+			}
+		);
+	};
+
+	/// One bundle at a time, one canister at a time: a bundle is a handful of
+	/// canisters, and a call that hangs costs its own timeout only. Then the
+	/// canisters that left a bundle, each with its own entry alone.
+	func drainBundleConfig<system>() : async* () {
+		label drain loop {
+			// Leavers first, one before each bundle: however long a bundle's
+			// calls take, a former sign-in canister gets its last config.
+			switch (Set.values(bundleConfigLeavers).next()) {
+				case (?id) {
+					Set.remove(bundleConfigLeavers, Principal.compare, id);
+					// Joined a bundle again since: that bundle's config reaches it.
+					if (Bundles.of(bundles, id) != null) continue drain;
+					let arg = to_candid (Bundles.leaverConfig(id, CanisterRegistry.domainNamesOf(canisterRegistry, id)));
+					Set.add(bundleConfigLeaverInFlight, Principal.compare, id);
+					let refused = await* sendConfig(id, arg);
+					Set.remove(bundleConfigLeaverInFlight, Principal.compare, id);
+					if (Bundles.of(bundles, id) != null) continue drain;
+					switch (refused) {
+						// Refused (a deploy under way, a timeout): the sweep tries
+						// again, and the operator's own file writing waits for it.
+						case (?m) if (Bundles.refusalStatus(m) != #unsupported) {
+							Set.add(bundleConfigLeaversOwed, Principal.compare, id);
+							continue drain;
+						};
+						case _ ();
+					};
+					// Took it: when that is also the config of its app, it is
+					// not sent again by the app path.
+					if (refused == null) {
+						setConfigState(id, #applied, null);
+						if (to_candid (appConfigOf(id)) == arg) Map.add(appConfigSent, Principal.compare, id, arg);
+					};
+					// Took it, or has no method and never listed anyone: the
+					// operator writes its files from now on, from a fresh read.
+					handBackToFiles<system>(id);
+					continue drain;
+				};
+				case null ();
+			};
+			let ?name = Queue.popFront(bundleConfigQueue) else return;
+			Set.remove(bundleConfigQueued, Text.compare, name);
+			let forced = Set.contains(bundleConfigForced, Text.compare, name);
+			Set.remove(bundleConfigForced, Text.compare, name);
+			let ?b = Bundles.get(bundles, name) else {
+				Map.remove(bundleConfigSent, Text.compare, name);
+				continue drain;
+			};
+			let arg = to_candid (bundleConfig(b));
+			if (not forced and Map.get(bundleConfigSent, Text.compare, name) == ?arg and bundleConfigSettled(b)) continue drain;
+			var allTook = true;
+			for (c in b.canisters.vals()) {
+				let id = c.canister_id;
+				setConfigState(id, #pending, null);
+				let refused = await* sendConfig(id, arg);
+				switch (refused) {
+					case null setConfigState(id, #applied, null);
+					case (?message) {
+						let status = Bundles.refusalStatus(message);
+						setConfigState(id, status, ?message);
+						if (status != #unsupported) allTook := false;
+					};
+				};
+			};
+			// The bundle may have changed while the calls were out; then what
+			// went is not its config any more, and it goes out again.
+			let now = switch (Bundles.get(bundles, name)) {
+				case (?b2) ?to_candid (bundleConfig(b2));
+				case null null;
+			};
+			if (allTook and now == ?arg) {
+				Map.add(bundleConfigSent, Text.compare, name, arg);
+				// An app waiting for a canister of the bundle to stop listing it
+				// stops waiting: that canister wrote its files from this config.
+				for (c in b.canisters.vals()) settleReleases(c.canister_id);
+			} else {
+				Map.remove(bundleConfigSent, Text.compare, name);
+				if (now != null and now != ?arg) queueBundleConfig<system>([name]);
+			};
+		};
+	};
+
+	// --- suites that sign in together ---------------------------------------
+	//
+	// A suite (the app records' group of apps that belong together) with a
+	// sign-in app is kept as a bundle: every canister of its apps, under
+	// `<app>/<canister>`, signing in through the sign-in app's main canister.
+	// The bundle is derived from the app records and never written directly,
+	// so the suite stays the one place that says which apps sign in together.
+
+	/// The bundle a suite with a sign-in app is, or `null` without one (each
+	/// app signs in on its own) or when the sign-in app has no canister.
+	func suiteBundleFor(key : Text, apps : [Text], signInApp : ?Text) : ?{
+		name : Text;
+		signIn : ?Text;
+		canisters : [Bundles.Canister];
+	} {
+		let ?signInKey = signInApp else return null;
+		let used = Set.empty<Text>();
+		let canisters = List.empty<Bundles.Canister>();
+		var signIn : ?Text = null;
+		for (app in apps.vals()) {
+			let members = AppRecords.membersOf(appRecords, app);
+			let main = switch (Map.get(appRecords.apps, Text.compare, app)) {
+				case (?a) switch (a.main_canister) {
+					case (?m) ?m;
+					case null if (members.size() > 0) ?members[0] else null;
+				};
+				case null null;
+			};
+			for (m in members.vals()) {
+				let canisterName = switch (Map.get(appRecords.canisters, Principal.compare, m)) {
+					case (?{ name = ?n }) n;
+					case _ Principal.toText(m);
+				};
+				let base = Bundles.slug(app) # "/" # Bundles.slug(canisterName);
+				var name = base;
+				var n = 2;
+				while (Set.contains(used, Text.compare, name)) {
+					name := base # "-" # Nat.toText(n);
+					n += 1;
+				};
+				Set.add(used, Text.compare, name);
+				List.add(canisters, { name; canister_id = m; domains = CanisterRegistry.domainNamesOf(canisterRegistry, m); display_name = null; icon = null });
+				if (app == signInKey and main == ?m) signIn := ?name;
+			};
+		};
+		if (signIn == null) return null;
+		?{ name = Bundles.slug(key); signIn; canisters = List.toArray(canisters) };
+	};
+
+	/// The suite a bundle stands for, by its key.
+	func suiteKeyOf(bundleName : Text) : ?Text {
+		for (key in Map.keys(appRecords.suites)) if (Bundles.slug(key) == bundleName) return ?key;
+		null;
+	};
+
+	/// The sign-in canister `signIn` names among `canisters`.
+	func signInIdOf(canisters : [Bundles.Canister], signIn : ?Text) : ?Principal {
+		let ?s = signIn else return null;
+		Option.map<Bundles.Canister, Principal>(Array.find<Bundles.Canister>(canisters, func(c) = c.name == s), func(c) = c.canister_id);
+	};
+
+	/// Why a suite may not become `wanted` (or stop signing in together, when
+	/// `null`): the checks a bundle write makes, as of now.
+	func suiteRefusal(key : Text, wanted : ?{ name : Text; signIn : ?Text; canisters : [Bundles.Canister] }, force : ?Bool) : ?Text {
+		let name = Bundles.slug(key);
+		switch (wanted) {
+			case (?w) {
+				switch (Bundles.refusal(bundles, w.name, w.signIn, w.canisters)) {
+					case (?m) return ?m;
+					case null ();
+				};
+				let signIn = signInIdOf(w.canisters, w.signIn);
+				switch (signInChangeRefusal(name, signIn, force)) {
+					case (?m) return ?m;
+					case null ();
+				};
+				protectedTrustRefusal(name, w.canisters, signIn);
+			};
+			// Dropping the sign-in app gives every user of the suite's other
+			// apps a new identity too. A suite with none drops nothing, even
+			// when another suite's bundle has its slug.
+			case null switch (Map.get(appRecords.suites, Text.compare, key)) {
+				case (?{ sign_in_app = ?_ }) signInChangeRefusal(name, null, force);
+				case _ null;
+			};
+		};
+	};
+
+	/// Make the bundles match the suites: a suite with a sign-in app gets
+	/// its bundle written when its canisters or its sign-in canister
+	/// changed, and a bundle no suite stands for goes (its canisters get
+	/// their last config). A suite the checks refuse keeps its bundle as it
+	/// was; `setSuite` refuses such a write before it is made, so this
+	/// happens only when an app of the suite changed (a canister added to
+	/// an app, a protected canister).
+	func syncSuiteBundles<system>() {
+		let wanted = Map.empty<Text, { name : Text; signIn : ?Text; canisters : [Bundles.Canister] }>();
+		for ((key, suite) in Map.entries(appRecords.suites)) {
+			switch (suiteBundleFor(key, suite.apps, suite.sign_in_app)) {
+				case (?w) Map.add(wanted, Text.compare, w.name, w);
+				case null ();
+			};
+		};
+		for (b in Bundles.list(bundles).vals()) {
+			if (not Map.containsKey(wanted, Text.compare, b.name)) {
+				let before = bundleFileCanisters(b.name);
+				ignore Bundles.remove(bundles, b.name);
+				bundleChanges += 1;
+				relinkBundle<system>(b.name, before);
+			};
+		};
+		for ((name, w) in Map.entries(wanted)) {
+			let same = switch (Bundles.get(bundles, name)) {
+				case (?b) b.sign_in == w.signIn and Array.map<Bundles.Canister, (Text, Principal)>(b.canisters, func(c) = (c.name, c.canister_id)) == Array.map<Bundles.Canister, (Text, Principal)>(w.canisters, func(c) = (c.name, c.canister_id));
+				case null false;
+			};
+			let refused = Bundles.refusal(bundles, name, w.signIn, w.canisters) != null or protectedTrustRefusal(name, w.canisters, signInIdOf(w.canisters, w.signIn)) != null;
+			if (not same and not refused) {
+				let before = bundleFileCanisters(name);
+				switch (Bundles.set(bundles, name, w.signIn, w.canisters, selfId, nowNat64())) {
+					case (#ok) {
+						switch (signInIdOf(w.canisters, w.signIn)) {
+							case (?l) ignore CanisterRegistry.ensure(canisterRegistry, l);
+							case null ();
+						};
+						bundleChanges += 1;
+						relinkBundle<system>(name, Array.concat(before, Array.map<Bundles.Canister, Principal>(w.canisters, func(c) = c.canister_id)));
+					};
+					case (#err(_)) ();
+				};
+			};
+		};
+	};
+
+	/// After a write to the app records: suites' bundles follow, and every
+	/// canister outside a bundle is sent its app's config if it changed.
+	func appRecordsChanged<system>() {
+		syncSuiteBundles<system>();
+		queueAppConfigAll<system>();
+	};
+
+	func suiteCanisters(b : Bundles.Bundle) : [Types.SuiteCanister] = Array.map<Bundles.Canister, Types.SuiteCanister>(
+		b.canisters,
+		func(c) = {
+			name = ?c.name;
+			canister_id = ?c.canister_id;
+			app = AppRecords.appOf(appRecords, c.canister_id);
+			domains = ?CanisterRegistry.domainNamesOf(canisterRegistry, c.canister_id);
+			config = Map.get(configStates, Principal.compare, c.canister_id);
+		}
+	);
+
+	/// Send the suite `key`'s config to every canister of it now, as after a
+	/// change: for a canister reinstalled since, which lost what it held.
+	/// The same right as `setSuite` on it.
+	public shared ({ caller }) func pushSuiteConfig(args : Types.PushSuiteConfigArgs) : async Types.Result<()> {
+		if (not acl.isMember(members, caller)) return #err(#Unauthorized);
+		let key = switch (AppRecords.cleanText(args.key, "key", AppRecords.MAX_KEY_CHARS)) {
+			case (#ok(?k)) k;
+			case (#ok(null)) return #err(#BadRequest("key is required"));
+			case (#err(m)) return #err(#BadRequest(m));
+		};
+		let name = Bundles.slug(key);
+		if (Bundles.get(bundles, name) == null or not Map.containsKey(appRecords.suites, Text.compare, key)) return #err(#NotFound);
+		switch (await* appWriteRefusal(caller, suiteKeys(key, []), [])) {
+			case (?refusal) return refusal;
+			case null ();
+		};
+		Set.add(bundleConfigForced, Text.compare, name);
+		markBundlePending(name);
+		queueBundleConfig<system>([name]);
+		#ok(());
+	};
+
+	/// Every suite with a sign-in app, as the operator sends it. Members.
+	public shared query ({ caller }) func getSuiteConfigs() : async Types.Result<Types.GetSuiteConfigsResult> {
+		if (not acl.isMember(members, caller)) return #err(#Unauthorized);
+		#ok({
+			suites = ?Array.map<Bundles.Bundle, Types.SuiteConfigView>(
+				Bundles.list(bundles),
+				func(b) = {
+					suite = suiteKeyOf(b.name);
+					sign_in = Bundles.signInOf(b);
+					canisters = ?suiteCanisters(b);
+				}
+			);
+		});
+	};
+
+	/// Whether `canister_id` is in the caller's suite: what a canister asks
+	/// before it trusts a caller. False for a caller in no suite that signs
+	/// in together. Any caller.
+	public shared query ({ caller }) func suiteMember(args : Types.SuiteMemberArgs) : async Types.SuiteMemberResult {
+		let member = switch (args.canister_id) {
+			case (?id) Bundles.together(bundles, caller, id);
+			case null false;
+		};
+		{ member = ?member };
+	};
+
+	/// The caller's suite: its key, its canisters, and the one they sign in
+	/// through. Every field null for a caller in none. Any caller.
+	public shared query ({ caller }) func suitePeers() : async Types.SuitePeersResult {
+		switch (Bundles.of(bundles, caller)) {
+			case (?b) ({
+				suite = suiteKeyOf(b.name);
+				sign_in = Bundles.signInOf(b);
+				canisters = ?suiteCanisters(b);
+			});
+			case null ({ suite = null; sign_in = null; canisters = null });
+		};
+	};
+
+	/// The id of the canister `name` (`<app>/<canister>`, "open-team/backend").
+	/// `suite` null is the caller's own suite when the caller is in one; for
+	/// any other caller, the one suite of the engine that has the name, and
+	/// nothing when several have it. Open to any caller, anonymous included,
+	/// so a page can ask from the browser: canister ids are public.
+	public shared query ({ caller }) func resolve(args : Types.ResolveArgs) : async Types.ResolveResult {
+		let nothing : Types.ResolveResult = { suite = null; canister_id = null };
+		let ?name = args.name else return nothing;
+		let ?b = Bundles.scope(bundles, caller, Option.map<Text, Text>(args.suite, Bundles.slug), name) else return nothing;
+		switch (Bundles.idOf(b, name)) {
+			case (?id) ({ suite = suiteKeyOf(b.name); canister_id = ?id });
+			case null nothing;
+		};
+	};
+
+	/// The suite `canister_id` is in and the canister its apps sign in
+	/// through. Open to any caller, so a page asks it for the
+	/// `derivationOrigin` it passes to Internet Identity, and a change of
+	/// the suite's sign-in app reaches every app without a rebuild.
+	public query func signInOf(args : Types.SignInOfArgs) : async Types.SignInOfResult {
+		let ?id = args.canister_id else return { suite = null; sign_in = null };
+		switch (Bundles.of(bundles, id)) {
+			case (?b) ({ suite = suiteKeyOf(b.name); sign_in = Bundles.signInOf(b) });
+			case null ({ suite = null; sign_in = null });
+		};
+	};
+
+	/// Why `name` may not move to sign in through `signIn`: Internet Identity derives each user's principal from the sign-in
+	/// canister, so a change gives every user of every app of the bundle a new identity. Only a write that says so may.
+	func signInChangeRefusal(name : Text, signIn : ?Principal, force : ?Bool) : ?Text {
+		let ?b = Bundles.get(bundles, name) else return null;
+		let ?was = Bundles.signInOf(b) else return null;
+		if (signIn == ?was or force == ?true) return null;
+		?("changing the sign-in canister of " # name # " from " # Principal.toText(was) # " gives every user of its apps a new identity; pass force_sign_in to do it all the same");
+	};
+
+	/// Why the bundle `name` may not take `canisters` and `signIn` while a
+	/// protected canister is in it: whom a protected canister trusts changes
+	/// only through proposals, so a bundle with one in it takes no new
+	/// canister and no new sign-in canister. Taking canisters out, and
+	/// names, icons and the domains of canisters that are not protected,
+	/// stay open. Put a canister in its bundle before protecting it.
+	func protectedTrustRefusal(name : Text, canisters : [Bundles.Canister], signIn : ?Principal) : ?Text {
+		let isProtected = func(c : Bundles.Canister) : Bool = protectedApi.contains(protectedCanisters, c.canister_id);
+		let ?guarded = Array.find<Bundles.Canister>(canisters, isProtected) else return null;
+		let before = switch (Bundles.get(bundles, name)) { case (?b) b.canisters; case null [] };
+		let was = func(id : Principal) : Bool = Array.any<Bundles.Canister>(before, func(o) = o.canister_id == id);
+		let wasSignIn = switch (Bundles.get(bundles, name)) {
+			case (?b) Bundles.signInOf(b);
+			case null null;
+		};
+		if (Array.any<Bundles.Canister>(canisters, func(c) = not was(c.canister_id)) or signIn != wasSignIn) {
+			return ?("the protected canister " # Principal.toText(guarded.canister_id) # " is in this bundle: whom it trusts changes only through proposals, so the bundle takes no new canister and no new sign-in canister");
+		};
+		null;
+	};
+
+	/// Ask the registry again where every canister of a bundle is, and take
+	/// out of its bundle one that moved to another subnet: its peers would
+	/// go on trusting it otherwise, as nothing else looks at a canister
+	/// without files. A canister whose answer does not come stays.
+	func recheckBundleCanisters<system>() : async* () {
+		let ids = Bundles.canisterIds(bundles);
+		var from = 0;
+		// In batches: one call to the registry per canister, out together.
+		while (from < ids.size()) {
+			let batch = Array.tabulate<Principal>(Nat.min(BUNDLE_CHECK_BATCH, ids.size() - from : Nat), func(i) = ids[from + i]);
+			from += batch.size();
+			let checks = List.empty<(Principal, async EngineCallers.Verdict)>();
+			for (id in batch.vals()) List.add(checks, (id, EngineCallers.verify(engineCallers, id, Prim.canisterSubnet())));
+			for ((id, check) in List.values(checks)) {
+				switch (await check) {
+					case (#other) forgetCanister<system>(id);
+					case (#sameEngine or #unknown(_)) ();
+				};
+			};
+		};
+	};
+
+	transient let BUNDLE_CHECK_BATCH : Nat = 50;
+
+	/// The canister this engine serves `domain` for, by its own records: what
+	/// the platform mapped and what owners or bundles added. A gateway or
+	/// Internet Identity can ask here instead of trusting a file the app's own
+	/// deploy may rewrite. Open to any caller: domains are public.
+	public query func canisterOfDomain(args : Types.CanisterOfDomainArgs) : async Types.CanisterOfDomainResult {
+		let ?raw = args.domain else return { canister_id = null };
+		let #ok(domain) = CanisterRegistry.normalizeDomain(raw) else return { canister_id = null };
+		switch (CanisterRegistry.holder(canisterRegistry, domain)) {
+			case (?(id, _)) ({ canister_id = ?id });
+			case null ({ canister_id = null });
+		};
+	};
+
+	/// The domains this engine serves `canister_id` at, sorted. Open to any
+	/// caller, so an app can link to another by its domain.
+	public query func domainsOfCanister(args : Types.DomainsOfCanisterArgs) : async Types.DomainsOfCanisterResult {
+		let ?id = args.canister_id else return { domains = null };
+		{ domains = ?CanisterRegistry.domainNamesOf(canisterRegistry, id) };
+	};
+
 	// --- app records ---
 	//
 	// Which canisters form an app, its name, main canister, links and icon
@@ -1012,6 +1833,7 @@ shared actor class EngineOperator(
 					case null ();
 				};
 				settleIcons();
+				appRecordsChanged<system>();
 				#ok(());
 			};
 			case (#err(m)) #err(#BadRequest(m));
@@ -1035,12 +1857,31 @@ shared actor class EngineOperator(
 		#ok((hash, { content_type = contentType; data; sha256 }));
 	};
 
-	/// Stop serving the icons no app or suite shows any more. Every app-record
-	/// write ends with it, so the operator keeps at most one icon per app and
-	/// suite, and those of the apps dropped since the last write.
+	/// Where the operator serves the icon `hash` it keeps, as an address a
+	/// bundle canister's siblings can load.
+	func operatorIconUrl(hash : Text) : Text = "https://" # Principal.toText(selfId) # ".icp0.io" # AppRecords.ICONS_PATH # hash;
+
+	/// Stop serving the icons no app, suite or bundle canister shows any
+	/// more. Every app-record and bundle write ends with it, so the operator
+	/// keeps at most one icon per app, suite and bundle canister, and those
+	/// of the ones dropped since the last write.
 	func settleIcons() {
 		if (Map.size(appIcons) == 0) return;
 		let named = AppRecords.iconsNamed(appRecords);
+		let own = operatorIconUrl("");
+		for (b in Bundles.list(bundles).vals()) {
+			for (c in b.canisters.vals()) {
+				switch (c.icon) {
+					case (?i) if (Text.startsWith(i, #text own)) {
+						switch (AppRecords.iconHashIn(i)) {
+							case (?hash) Set.add(named, Text.compare, hash);
+							case null ();
+						};
+					};
+					case null ();
+				};
+			};
+		};
 		var dropped = false;
 		for ((hash, icon) in Iter.toArray(Map.entries(appIcons)).vals()) {
 			if (not Set.contains(named, Text.compare, hash)) {
@@ -1067,6 +1908,7 @@ shared actor class EngineOperator(
 		};
 		ignore AppRecords.removeApp(appRecords, key);
 		settleIcons();
+		appRecordsChanged<system>();
 		#ok(());
 	};
 
@@ -1085,6 +1927,7 @@ shared actor class EngineOperator(
 		};
 		AppRecords.release(appRecords, ids, creatorOf, caller, nowNat64());
 		settleIcons();
+		appRecordsChanged<system>();
 		#ok(());
 	};
 
@@ -1134,6 +1977,7 @@ shared actor class EngineOperator(
 		if (not acl.isMember(members, caller)) return #err(#Unauthorized);
 		let outcome = AppRecords.applyImport(appRecords, Iter.toArray(Map.values(observed)), selfId, creatorOf, caller, nowNat64());
 		settleIcons();
+		appRecordsChanged<system>();
 		for ((c, reason) in outcome.failed.vals()) List.add(failures, { canister_id = c; reason });
 		#ok({
 			accepted = ?outcome.accepted;
@@ -1222,9 +2066,31 @@ shared actor class EngineOperator(
 			case null ();
 		};
 		if (suiteChanged(key, apps, keys)) return #err(#BadRequest("the suite changed while the operator checked it; try again"));
-		switch (AppRecords.setSuite(appRecords, key, args.name, apps, args.base_url, args.icon_path, caller, nowNat64())) {
+		// The apps that sign in together: checked as a bundle write is, before
+		// anything is written.
+		let wanted = suiteBundleFor(key, apps, args.sign_in_app);
+		switch (args.sign_in_app, wanted) {
+			case (?s, null) if (Array.any<Text>(apps, func(a) = a == s)) {
+				return #err(#BadRequest("the sign-in app " # s # " has no canister"));
+			};
+			case _ ();
+		};
+		switch (suiteNameRefusal(key, args.sign_in_app)) {
+			case (?m) return #err(#BadRequest(m));
+			case null ();
+		};
+		switch (suiteRefusal(key, wanted, args.force_sign_in)) {
+			case (?m) return #err(#BadRequest(m));
+			case null ();
+		};
+		switch (movedSignInRefusal(key, apps, args.force_sign_in)) {
+			case (?m) return #err(#BadRequest(m));
+			case null ();
+		};
+		switch (AppRecords.setSuite(appRecords, key, args.name, apps, args.base_url, args.icon_path, args.sign_in_app, caller, nowNat64())) {
 			case (#ok(())) {
 				settleIcons();
+				appRecordsChanged<system>();
 				#ok(());
 			};
 			case (#err(m)) #err(#BadRequest(m));
@@ -1249,7 +2115,43 @@ shared actor class EngineOperator(
 		if (suiteChanged(key, [], keys)) return #err(#BadRequest("the suite changed while the operator checked it; try again"));
 		ignore AppRecords.removeSuite(appRecords, key);
 		settleIcons();
+		appRecordsChanged<system>();
 		#ok(());
+	};
+
+	/// Why the suite `key` may not sign in together: its bundle is named after
+	/// the key's slug, so another suite that signs in together under the same
+	/// slug (`Sales` and `sales`) would share it.
+	func suiteNameRefusal(key : Text, signInApp : ?Text) : ?Text {
+		if (signInApp == null) return null;
+		let name = Bundles.slug(key);
+		for ((k, suite) in Map.entries(appRecords.suites)) {
+			if (k != key and suite.sign_in_app != null and Bundles.slug(k) == name) {
+				return ?("the suite " # k # " signs in together under the same name, " # name # "; pick another key");
+			};
+		};
+		null;
+	};
+
+	/// Why `apps` may not move into the suite `key`: one of them is the
+	/// sign-in app of the suite it is in now, which would be left without
+	/// one, and every user of its other apps would get a new identity.
+	func movedSignInRefusal(key : Text, apps : [Text], force : ?Bool) : ?Text {
+		if (force == ?true) return null;
+		for (app in apps.vals()) {
+			switch (AppRecords.suiteOf(appRecords, app)) {
+				case (?other) if (other != key) {
+					switch (Map.get(appRecords.suites, Text.compare, other)) {
+						case (?suite) if (suite.sign_in_app == ?app) {
+							return ?("moving " # app # " out of " # other # " leaves that suite without its sign-in app, which gives every user of its apps a new identity; pass force_sign_in to do it all the same");
+						};
+						case _ ();
+					};
+				};
+				case null ();
+			};
+		};
+		null;
 	};
 
 	/// The apps a write on the suite `key` touches: `apps`, and the ones it holds now.
@@ -1277,6 +2179,7 @@ shared actor class EngineOperator(
 		switch (AppRecords.resolve(appRecords, key, accept, creatorOf, caller, nowNat64())) {
 			case (#ok(_)) {
 				settleIcons();
+				appRecordsChanged<system>();
 				#ok(());
 			};
 			case (#err(m)) #err(#BadRequest(m));
@@ -1551,10 +2454,46 @@ shared actor class EngineOperator(
 		);
 		let s = Option.get(Map.get(domainFileSyncs, Principal.compare, id), DomainFiles.initSync());
 		let throughLogin = switch (Map.get(loginClaims, Principal.compare, id)) {
-			case (?{ canister; state = #confirmed }) filesWritten(canister);
+			case (?{ canister; state = #confirmed }) filesCurrent(canister);
 			case _ true;
 		};
-		let released = Array.all<Principal>(Option.get(Map.get(loginReleases, Principal.compare, id), []), filesWritten);
+		let released = Array.all<Principal>(Option.get(Map.get(loginReleases, Principal.compare, id), []), filesCurrent);
+		// A bundle member's files are its own, written from the config: they
+		// are current once every canister of the bundle took the config the
+		// operator holds now, the sign-in canister's list included.
+		let bundle = Bundles.of(bundles, id);
+		let viaAppConfig = bundle == null and appConfigEligible(id);
+		let current = switch (bundle) {
+			case (?b) bundleConfigCurrent(b) and released;
+			case null if (viaAppConfig) appConfigCurrent(id) and released else filesWritten(id) and throughLogin and released;
+		};
+		// A member's files come from the bundle's config, so its status and
+		// times do too, not from a file pass from before it joined: settled
+		// only once the whole bundle took the config the operator holds now.
+		let delivered = switch (bundle) {
+			case (?b) ?bundleConfigCurrent(b);
+			case null if (viaAppConfig) ?appConfigCurrent(id) else null;
+		};
+		let memberState = switch (delivered) {
+			case (?settled) {
+				let state = Map.get(configStates, Principal.compare, id);
+				let at = switch (state) { case (?st) st.at; case null null };
+				let status : Types.DomainFilesStatus = if (settled) {
+					switch (state) {
+						case (?{ status = ?#unsupported }) #unsupported;
+						case _ #synced;
+					};
+				} else {
+					switch (state) {
+						case (?{ status = ?#failed; message }) #failed(Option.get(message, "the canister refused the config"));
+						case (?{ status = ?#busy }) #busy;
+						case _ #pending;
+					};
+				};
+				?(status, at);
+			};
+			case null null;
+		};
 		{
 			canister_id = ?id;
 			domains = ?domainsView;
@@ -1562,11 +2501,14 @@ shared actor class EngineOperator(
 				// A write in flight settles whatever the last one found, an unsupported canister included. A protected canister says so
 				// from the set, not from a pass that may still be queued behind another canister's write.
 				status = ?(
-					if (protectedApi.contains(protectedCanisters, id)) #governed else if (domainFileWriting == ?id) #pending else s.status
+					if (protectedApi.contains(protectedCanisters, id)) #governed else switch (memberState) {
+						case (?(status, _)) status;
+						case null if (domainFileWriting == ?id) #pending else s.status;
+					}
 				);
-				written_at = s.writtenAt;
-				checked_at = s.checkedAt;
-				current = ?(filesWritten(id) and throughLogin and released);
+				written_at = switch (memberState) { case (?(_, at)) at; case null s.writtenAt };
+				checked_at = switch (memberState) { case (?(_, at)) at; case null s.checkedAt };
+				current = ?current;
 			};
 			login = switch (Map.get(loginClaims, Principal.compare, id), Map.get(derivationProblems, Principal.compare, id)) {
 				case (?c, _) ?{ canister_id = ?c.canister; state = ?c.state };
@@ -1574,6 +2516,7 @@ shared actor class EngineOperator(
 				case (null, null) null;
 			};
 			sign_in_canister = ?Set.contains(signInCanisters, Principal.compare, id);
+			config = if (delivered == null) null else Map.get(configStates, Principal.compare, id);
 		};
 	};
 
@@ -1628,6 +2571,12 @@ shared actor class EngineOperator(
 			case (?refusal) return refusal;
 			case null ();
 		};
+		if (not Array.any<Text>(CanisterRegistry.domainNamesOf(canisterRegistry, canisterId), func(d) = d == domain)) {
+			switch (bundleOriginsRefusal(func(id) = CanisterRegistry.domainNamesOf(canisterRegistry, id).size() + (if (id == canisterId) 1 else 0), [canisterId])) {
+				case (?m) return #err(#BadRequest(m));
+				case null ();
+			};
+		};
 		switch (CanisterRegistry.addOwnerDomain(canisterRegistry, canisterId, domain)) {
 			case (#ok(changed)) {
 				if (changed) queueDomainFiles<system>(withLogins([canisterId]));
@@ -1671,6 +2620,22 @@ shared actor class EngineOperator(
 				};
 			};
 			List.add(normalized, (m.canister_id, List.toArray(names)));
+		};
+		// A bundle whose sign-in list would outgrow what Internet Identity
+		// reads refuses the whole set: certified assets would refuse its config.
+		let platformOf = func(id : Principal) : Nat {
+			var n = 0;
+			for ((m, names) in List.values(normalized)) if (m == id) n += names.size();
+			n;
+		};
+		let ownerOf = func(id : Principal) : Nat {
+			var n = 0;
+			for ((_, source) in CanisterRegistry.domainsOf(canisterRegistry, id).vals()) if (source == #owner) n += 1;
+			n;
+		};
+		switch (bundleOriginsRefusal(func(id) = ownerOf(id) + platformOf(id), Array.map<(Principal, [Text]), Principal>(List.toArray(normalized), func((id, _)) = id))) {
+			case (?m) return #err(#BadRequest(m));
+			case null ();
 		};
 		let outcome = CanisterRegistry.setPlatformDomains(
 			canisterRegistry,
@@ -1736,6 +2701,8 @@ shared actor class EngineOperator(
 		// A fresh record writes whatever the state hash says (a reinstall between the two uploads can leave a file missing
 		// behind an unchanged hash), and a write in flight records into the old one, so it cannot undo the refresh.
 		Map.add(domainFileSyncs, Principal.compare, canisterId, DomainFiles.initSync());
+		// A deploy may have brought certified assets with `on_config_update`.
+		Map.remove(appConfigUnsupportedAt, Principal.compare, canisterId);
 		refreshDomainFiles<system>(canisterId);
 		#ok(());
 	};
@@ -1777,9 +2744,37 @@ shared actor class EngineOperator(
 	};
 
 	func queueDomainFiles<system>(ids : [Principal]) {
+		let bundleNames = List.empty<Text>();
 		for (id in ids.values()) {
-			if (Set.insert(domainFileQueued, Principal.compare, id)) Queue.pushBack(domainFileQueue, id);
+			switch (Bundles.of(bundles, id)) {
+				// Its own canister writes its files, from the bundle's config. A
+				// refresh (after a deploy that deleted them) sends it again even
+				// when nothing changed; `refreshDomainFiles` paces those.
+				case (?b) {
+					if (Set.contains(domainFileForced, Principal.compare, id)) {
+						Set.remove(domainFileForced, Principal.compare, id);
+						// The pace of refreshes counts from this send, as from a forced pass.
+						Map.add(domainFileForcedAt, Principal.compare, id, Time.now());
+						Set.add(bundleConfigForced, Text.compare, b.name);
+						markBundlePending(b.name);
+					};
+					if (not List.contains<Text>(bundleNames, Text.equal, b.name)) List.add(bundleNames, b.name);
+				};
+				// A canister that takes the config writes its own files from
+				// it, its app's siblings' entries included; one that does not
+				// gets them from the operator, as before.
+				case null if (appConfigEligible(id)) {
+					if (Set.contains(domainFileForced, Principal.compare, id)) {
+						Set.remove(domainFileForced, Principal.compare, id);
+						Map.add(domainFileForcedAt, Principal.compare, id, Time.now());
+						Set.add(appConfigForced, Principal.compare, id);
+						setConfigState(id, #pending, null);
+					};
+					queueAppConfig<system>(appSiblingsOf(id));
+				} else if (Set.insert(domainFileQueued, Principal.compare, id)) Queue.pushBack(domainFileQueue, id);
+			};
 		};
+		queueBundleConfig<system>(List.toArray(bundleNames));
 		if (Queue.isEmpty(domainFileQueue) or domainFileDraining) return;
 		domainFileDraining := true;
 		ignore Timer.setTimer<system>(
@@ -1829,9 +2824,9 @@ shared actor class EngineOperator(
 		List.toArray(out);
 	};
 
-	/// Whether `id`'s own list is read for the apps it names: it serves domains, or an owner marked it.
+	/// Whether `id`'s own list is read for the apps it names: it serves domains, an owner marked it, or a bundle signs in through it.
 	func readsAppsFromList(id : Principal) : Bool {
-		Set.contains(signInCanisters, Principal.compare, id) or CanisterRegistry.domainNamesOf(canisterRegistry, id).size() > 0;
+		Set.contains(signInCanisters, Principal.compare, id) or Bundles.isSignIn(bundles, id) or CanisterRegistry.domainNamesOf(canisterRegistry, id).size() > 0;
 	};
 
 	/// `l`'s own list as last read; `null` before the first read.
@@ -1895,10 +2890,15 @@ shared actor class EngineOperator(
 		let names = CanisterRegistry.domainNamesOf(canisterRegistry, id);
 		let base = domainsApi.list(baseDomains);
 		let hosts = addressHosts();
+		// Addresses, so the list need not change when a domain does.
+		let bundleAddresses = Bundles.signInAddresses(bundles, id);
 		func(members) {
 			let group = Array.concat<Principal>([id], members);
-			let origins = Array.flatten<Text>(
-				Array.map<Principal, [Text]>(group, func(m) = DomainFiles.alternativeOrigins(CanisterRegistry.domainNamesOf(canisterRegistry, m), m, base))
+			let origins = Array.concat<Text>(
+				Array.flatten<Text>(
+					Array.map<Principal, [Text]>(group, func(m) = DomainFiles.alternativeOrigins(CanisterRegistry.domainNamesOf(canisterRegistry, m), m, base))
+				),
+				bundleAddresses
 			);
 			[
 				{
@@ -1948,7 +2948,7 @@ shared actor class EngineOperator(
 
 	/// The apps whose release waited on `l` stop waiting once `l`'s files are what the operator wants there.
 	func settleReleases(l : Principal) {
-		if (CanisterRegistry.contains(canisterRegistry, l) and not filesWritten(l)) return;
+		if (CanisterRegistry.contains(canisterRegistry, l) and not filesCurrent(l)) return;
 		for ((m, held) in Iter.toArray(Map.entries(loginReleases)).values()) {
 			if (Array.any<Principal>(held, func(p) = p == l)) {
 				let rest = Array.filter<Principal>(held, func(p) = p != l);
@@ -2048,7 +3048,10 @@ shared actor class EngineOperator(
 			case _ ();
 		};
 		let state = await* claimStateOf(l);
-		// After the await: another pass may have changed the claim.
+		// After the await: a canister that joined a bundle since signs in
+		// through the bundle only.
+		if (Bundles.of(bundles, m) != null) return;
+		// Another pass may have changed the claim.
 		switch (Map.get(loginClaims, Principal.compare, m)) {
 			case (?c) if (c.canister != l) {
 				holdRelease(m, c);
@@ -2066,8 +3069,12 @@ shared actor class EngineOperator(
 	/// What `m`'s own pass read of its `ii-derivation-origin`.
 	func applyDerivation<system>(m : Principal, derivation : DomainFiles.Derivation) : async* () {
 		switch (derivation) {
-			// No file: the canister whose own list names the app, if exactly one does.
+			// No file: the canister its bundle signs in through; else the canister whose own list names the app, if exactly one does.
 			case (#none) {
+				switch (Bundles.signInFor(bundles, m)) {
+					case (?l) return await* claim<system>(m, l, #list);
+					case null ();
+				};
 				let lists = listedBy(m);
 				if (lists.size() == 1) {
 					await* claim<system>(m, lists[0], #list);
@@ -2094,6 +3101,14 @@ shared actor class EngineOperator(
 	/// Forget a canister that no longer exists. What signed in through it falls back to its own list, and reads its
 	/// `ii-derivation-origin` again at its next pass.
 	func forgetCanister<system>(id : Principal) {
+		let bundleOf = Bundles.of(bundles, id);
+		Bundles.forget(bundles, id);
+		bundleChanges += 1;
+		Map.remove(configStates, Principal.compare, id);
+		switch (bundleOf) {
+			case (?b) queueBundleConfig<system>([b.name]);
+			case null ();
+		};
 		// Its own link first: dropping it leaves a wait on that list, which counts below.
 		dropClaim<system>(id);
 		// Another list still naming one of its domains would let that name sign in wherever it goes next: the gone canister stays in
@@ -2139,6 +3154,9 @@ shared actor class EngineOperator(
 		label drain loop {
 			let ?id = Queue.popFront(domainFileQueue) else return;
 			Set.remove(domainFileQueued, Principal.compare, id);
+			// Joined a bundle since it was queued, or left one and waits for its
+			// last config: its files are not the operator's to write now.
+			if (Bundles.of(bundles, id) != null or leaving(id) or appConfigEligible(id)) continue drain;
 			let forced = Set.contains(domainFileForced, Principal.compare, id);
 			Set.remove(domainFileForced, Principal.compare, id);
 			if (not CanisterRegistry.contains(canisterRegistry, id)) continue drain;
@@ -2175,6 +3193,7 @@ shared actor class EngineOperator(
 			let base = domainsApi.list(baseDomains);
 			let listBefore = listOf(id);
 			let eligibleBefore = Map.get(listEligible, Principal.compare, id);
+			let bundlesBefore = bundleChanges;
 			let result = await* DomainFiles.sync(
 				id,
 				selfId,
@@ -2185,6 +3204,7 @@ shared actor class EngineOperator(
 					readDerivation = hasDomains;
 					claimants;
 					confirmed = confirmedOf(id);
+					consents = func(m) = Bundles.signInFor(bundles, m) == ?id;
 					wants = domainFileWants(id);
 					legacy = func(kind) {
 						let atUpgrade = Option.get(Map.get(domainsAtUpgrade, Principal.compare, id), names);
@@ -2205,6 +3225,28 @@ shared actor class EngineOperator(
 			if (result.outcome == #gone) {
 				forgetCanister<system>(id);
 				continue drain;
+			};
+			// Joined a bundle while this pass was out: the bundle's config is
+			// what it holds now. What the pass wrote or claimed is stale, so
+			// its claim goes and the config is sent again, unconditionally.
+			switch (Bundles.of(bundles, id)) {
+				case (?b) {
+					dropClaim<system>(id);
+					Map.remove(bundleConfigSent, Text.compare, b.name);
+					Set.add(bundleConfigForced, Text.compare, b.name);
+					queueBundleConfig<system>([b.name]);
+					continue drain;
+				};
+				case null ();
+			};
+			// Left a bundle while this pass was out: what it read is stale, and
+			// the leaver's files are written again once its last config lands.
+			if (leaving(id)) continue drain;
+			// A bundle changed while this pass was out: what it wrote may hold
+			// origins of a canister that has left the bundle since.
+			if (bundleChanges != bundlesBefore) {
+				readAgain(id);
+				queueDomainFiles<system>([id]);
 			};
 			switch (result.consented) {
 				case (?taken) {
@@ -3573,6 +4615,7 @@ shared actor class EngineOperator(
 			forgetCanister<system>(id);
 		};
 		settleIcons();
+		appRecordsChanged<system>();
 		outcome.result;
 	};
 
@@ -4427,20 +5470,43 @@ shared actor class EngineOperator(
 		func() : async () { await reportMembers() }
 	);
 
+	/// Every canister's files, and every bundle's config: a bundle whose
+	/// config every canister took already is skipped.
+	func sweepDomainFiles<system>() {
+		for (id in Set.values(bundleConfigLeaversOwed)) Set.add(bundleConfigLeavers, Principal.compare, id);
+		Set.clear(bundleConfigLeaversOwed);
+		queueDomainFiles<system>(CanisterRegistry.ids(canisterRegistry));
+		queueBundleConfig<system>(Array.map<Bundles.Bundle, Text>(Bundles.list(bundles), func(b) = b.name));
+	};
+
 	// --- domain-file timers: once after every install and upgrade, then every 10 min ---
 	transient let _postUpgradeDomainFiles = Timer.setTimer<system>(
 		#nanoseconds(0),
 		func() : async () {
-			queueDomainFiles<system>(CanisterRegistry.ids(canisterRegistry));
+			// A member signs in through its bundle only. A claim one made on an
+			// outside list before (an operator from before members stopped
+			// claiming) goes, and that list is written again; dropClaim keeps
+			// the release bookkeeping.
+			// Bundles follow the suites: one no suite stands for (written by an
+			// operator from before suites signed in together) goes.
+			syncSuiteBundles<system>();
+			for (id in Bundles.canisterIds(bundles).vals()) dropClaim<system>(id);
+			sweepDomainFiles<system>();
 			await* reclaimAllGoverned<system>();
 		}
 	);
 	transient let _recurringDomainFiles = Timer.recurringTimer<system>(
 		#nanoseconds(DomainFiles.SWEEP_PERIOD_NS),
 		func() : async () {
-			queueDomainFiles<system>(CanisterRegistry.ids(canisterRegistry));
+			sweepDomainFiles<system>();
 			await* reclaimAllGoverned<system>();
 		}
+	);
+
+	// --- bundle timer: every hour, a canister that left the engine leaves its bundle ---
+	transient let _recurringBundleCheck = Timer.recurringTimer<system>(
+		#nanoseconds(Int.abs(EngineCallers.CACHE_TTL_NS)),
+		func() : async () { await* recheckBundleCanisters<system>() }
 	);
 
 	// --- IIG registration timer -------------------------------------------
