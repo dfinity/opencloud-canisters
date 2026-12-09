@@ -7,7 +7,7 @@ resolver = "2"
 authors = ["DFINITY Stiftung <sdk@dfinity.org>"]
 edition = "2024"
 license = "Apache-2.0"
-repository = "https://github.com/dfinity/open-cloud"
+repository = "https://github.com/dfinity/opencloud-canisters"
 
 [workspace.dependencies]
 candid = "0.10.34"

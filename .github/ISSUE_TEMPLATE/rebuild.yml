@@ -1,0 +1,25 @@
+name: Rebuild does not match
+description: scripts/verify.sh gives a different hash from release.json.
+labels: [reproducibility]
+body:
+  - type: input
+    id: release
+    attributes:
+      label: Release
+      description: The `release` in release.json, for example v0.30.37.
+    validations:
+      required: true
+  - type: textarea
+    id: output
+    attributes:
+      label: Output of scripts/verify.sh
+      render: text
+    validations:
+      required: true
+  - type: textarea
+    id: environment
+    attributes:
+      label: Environment
+      description: Your OS and architecture, and the versions scripts/install-tools.sh installed.
+    validations:
+      required: true

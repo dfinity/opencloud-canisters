@@ -13,7 +13,7 @@ Internet Computer, as each OpenCloud release builds and deploys them:
 ## How this repository is made
 
 OpenCloud is developed in a private repository. Once a release is deployed to
-mainnet, its four canister folders are copied here as one commit, `Sync OpenCloud <release>`, with nothing of
+mainnet, its four canister folders are copied here as one commit, `Sync OpenCloud <release>`, tagged with the release, with nothing of
 that repository's history. Changes are made there, so this repository takes no
 pull requests. Paths the code and READMEs mention outside `src/canisters/`
 (`src/backend/`, `local-env/`, `docs/ai/`) are in that repository.
@@ -78,6 +78,13 @@ private repository.
 
 The [Verify](.github/workflows/verify.yml) workflow runs all three checks on
 every commit.
+
+## Reporting a bug
+
+Open an [issue](https://github.com/dfinity/opencloud-canisters/issues/new/choose):
+a bug in a canister, or a rebuild that does not match `release.json`.
+[CONTRIBUTING.md](CONTRIBUTING.md) says what happens to issues and pull
+requests here.
 
 ## Reporting a vulnerability
 

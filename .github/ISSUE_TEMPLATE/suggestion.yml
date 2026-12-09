@@ -1,0 +1,34 @@
+name: Suggest a change
+description: A change to a canister, its docs or the build scripts. We apply it in OpenCloud's own repository.
+labels: [enhancement]
+body:
+  - type: markdown
+    attributes:
+      value: Pull requests are not merged here, so describe the change in this issue. For a security problem, follow SECURITY.md instead.
+  - type: dropdown
+    id: area
+    attributes:
+      label: Area
+      options:
+        - engine-canister
+        - engine-operator
+        - payment-processor
+        - proxy-canister
+        - Build and verify scripts
+        - Docs
+        - Other
+    validations:
+      required: true
+  - type: textarea
+    id: change
+    attributes:
+      label: The change
+      description: What you would change and why.
+    validations:
+      required: true
+  - type: textarea
+    id: diff
+    attributes:
+      label: Diff
+      description: Optional. By sending code here, you agree to license it under the Apache License, Version 2.0.
+      render: diff

@@ -1,0 +1,33 @@
+name: Bug in a canister
+description: A canister does something it should not, or fails to do what it should.
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: For a security problem, do not open an issue. Follow SECURITY.md instead.
+  - type: dropdown
+    id: canister
+    attributes:
+      label: Canister
+      options:
+        - engine-canister
+        - engine-operator
+        - payment-processor
+        - proxy-canister
+        - Not sure
+    validations:
+      required: true
+  - type: input
+    id: release
+    attributes:
+      label: Release
+      description: The `release` in release.json, for example v0.30.37.
+    validations:
+      required: true
+  - type: textarea
+    id: what-happened
+    attributes:
+      label: What happened
+      description: What you did, what you expected, and what happened instead. Include the call and its reply if you have them.
+    validations:
+      required: true
