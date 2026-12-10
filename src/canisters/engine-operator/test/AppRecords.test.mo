@@ -484,6 +484,54 @@ do {
 	assert state.apps.size() == 1;
 };
 
+// --- ungroup ------------------------------------------------------------------------------------------------------------
+
+// The console ungroups an app with `setApp` and `removeApp`. Its canisters stay out of any app only while their variables say
+// what the operator last read: the console imports them first.
+do {
+	let web = appVars("Shop", "Web", true);
+	let api = appVars("Shop", "API", false);
+	let observed = [seen(frontend, web, [alice]), seen(backend, api, [alice])];
+	let members : [AppRecords.Member] = [{ canister = frontend; name = null }, { canister = backend; name = null }];
+
+	// A direct app keeps no reading of its canisters' variables, so without one the next import builds the app again.
+	let unread = AppRecords.empty();
+	assert AppRecords.setApp(unread, "Shop", noFields, members, ?frontend, noCreator, alice, 1) == #ok(());
+	assert AppRecords.setApp(unread, "Shop", noFields, [], null, noCreator, alice, 2) == #ok(());
+	assert AppRecords.removeApp(unread, "Shop");
+	ignore AppRecords.applyImport(unread, observed, operator, noCreator, alice, 3);
+	assert AppRecords.membersOf(unread, "Shop") == [frontend, backend];
+
+	let read = AppRecords.empty();
+	assert AppRecords.setApp(read, "Shop", noFields, members, ?frontend, noCreator, alice, 1) == #ok(());
+	ignore AppRecords.applyImport(read, observed, operator, noCreator, alice, 2);
+	assert AppRecords.membersOf(read, "Shop") == [frontend, backend];
+	assert AppRecords.setApp(read, "Shop", noFields, [], null, noCreator, alice, 3) == #ok(());
+	assert AppRecords.removeApp(read, "Shop");
+	let out = AppRecords.applyImport(read, observed, operator, noCreator, alice, 4);
+	assert read.apps.get("Shop") == null;
+	assert out.accepted == [];
+	assert out.pending == [];
+
+	// A member of an imported app can wait with a change. `setApp` makes the app direct, and the import then drops the request.
+	let asking = AppRecords.empty();
+	ignore AppRecords.applyImport(asking, observed, operator, noCreator, alice, 1);
+	let ?shop = asking.apps.get("Shop") else Runtime.trap("app expected");
+	assert shop.source == #imported;
+	let moved = [seen(frontend, web, [alice]), seen(backend, appVars("Shop", "API", true), [bob])];
+	ignore AppRecords.applyImport(asking, moved, operator, noCreator, alice, 2);
+	assert requestOf(asking, backend) != null;
+	assert AppRecords.setApp(asking, "Shop", noFields, members, ?frontend, noCreator, alice, 3) == #ok(());
+	ignore AppRecords.applyImport(asking, moved, operator, noCreator, alice, 4);
+	assert requestOf(asking, backend) == null;
+	assert AppRecords.setApp(asking, "Shop", noFields, [], null, noCreator, alice, 5) == #ok(());
+	assert AppRecords.removeApp(asking, "Shop");
+	let after = AppRecords.applyImport(asking, moved, operator, noCreator, alice, 6);
+	assert asking.apps.get("Shop") == null;
+	assert after.pending == [];
+	assert asking.requests.size() == 0;
+};
+
 // --- suites ---------------------------------------------------------------------------------------------------------------
 
 do {

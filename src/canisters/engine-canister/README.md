@@ -1,8 +1,8 @@
 # engine-canister (Motoko)
 
 > This folder is published as is, with every OpenCloud release, to
-> [dfinity/opencloud-public](https://github.com/dfinity/opencloud-public),
-> private for now and public later: write the code, its comments and this
+> [dfinity/opencloud-canisters](https://github.com/dfinity/opencloud-canisters),
+> which is public: write the code, its comments and this
 > README for its readers. Changes are made in OpenCloud's own repository.
 
 Authoritative record and lifecycle for engines. First step in moving

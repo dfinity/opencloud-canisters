@@ -1,8 +1,8 @@
 # engine-operator (Motoko)
 
 > This folder is published as is, with every OpenCloud release, to
-> [dfinity/opencloud-public](https://github.com/dfinity/opencloud-public),
-> private for now and public later: write the code, its comments and this
+> [dfinity/opencloud-canisters](https://github.com/dfinity/opencloud-canisters),
+> which is public: write the code, its comments and this
 > README for its readers. Changes are made in OpenCloud's own repository.
 
 Per-engine operator canister. Lives on every engine alongside the
@@ -276,8 +276,8 @@ every app of the suite. Internet Identity accepts a sign-in from an app only
 when that canister's `/.well-known/ii-alternative-origins` lists the app's
 origin. The operator writes neither file for a canister of such a suite: it
 sends every canister the suite's config (`on_config_update`), and each
-canister writes its own. Certified assets v1.1.0-beta.1 or later does: every
-canister writes `ii-derivation-origin` (`https://<sign-in canister id>.icp0.io`),
+canister writes its own. Certified assets v1.1.0-beta.2 or later does: every
+canister writes `ii-derivation-origin` (`https://<sign-in canister id>.icp.net`),
 and the sign-in canister writes `ii-alternative-origins` with every other
 canister's address and every domain of the suite. A page reads its derivation
 origin from its own `/.well-known/ii-derivation-origin` at load, never a fixed
