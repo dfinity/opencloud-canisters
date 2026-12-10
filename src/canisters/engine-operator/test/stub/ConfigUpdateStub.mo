@@ -21,11 +21,15 @@ persistent actor {
 
 	var received : [Received] = [];
 	var refusal : ?Text = null;
+	var refused : Nat = 0;
 
 	/// Answers as certified-assets does: `#Err` with the reason, having kept nothing.
 	public shared ({ caller }) func on_config_update(config : ConfigUpdate) : async ConfigUpdateResult {
 		switch (refusal) {
-			case (?m) return #Err(m);
+			case (?m) {
+				refused += 1;
+				return #Err(m);
+			};
 			case null ();
 		};
 		received := Array.concat([{ caller; config }], received);
@@ -39,4 +43,7 @@ persistent actor {
 
 	/// Newest first.
 	public query func configs() : async [Received] { received };
+
+	/// How many calls it refused.
+	public query func refusals() : async Nat { refused };
 };

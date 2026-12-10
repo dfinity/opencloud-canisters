@@ -1110,11 +1110,28 @@ shared actor class EngineOperator(
 		queueAppConfig<system>(Array.filter<Principal>(Iter.toArray(Set.values(ids)), appConfigEligible));
 	};
 
+	/// After a write: each of `before` (the canisters in an app before it)
+	/// that is in no app now is sent its own entry alone. `queueAppConfigAll`
+	/// does not find it, and the config it took last names its old app.
+	func queueAppLeavers<system>(before : [Principal]) {
+		queueAppConfig<system>(Array.filter<Principal>(before, func(id) = AppRecords.appOf(appRecords, id) == null and appConfigEligible(id)));
+	};
+
+	/// `id` is no longer the operator's (released, deleted): the send queued
+	/// for it goes, the sweep does not retry it, and a call out to it now
+	/// records nothing when it answers.
+	func forgetAppConfig(id : Principal) {
+		Set.remove(appConfigQueued, Principal.compare, id);
+		Map.remove(configStates, Principal.compare, id);
+	};
+
 	/// One canister at a time. A canister that answers it has no such method
 	/// goes back to the operator's own file writing.
 	func drainAppConfig<system>() : async* () {
 		label drain loop {
 			let ?id = Queue.popFront(appConfigQueue) else return;
+			// Forgotten since it was queued (`forgetAppConfig`).
+			if (not Set.contains(appConfigQueued, Principal.compare, id)) continue drain;
 			Set.remove(appConfigQueued, Principal.compare, id);
 			let forced = Set.contains(appConfigForced, Principal.compare, id);
 			Set.remove(appConfigForced, Principal.compare, id);
@@ -1129,6 +1146,12 @@ shared actor class EngineOperator(
 			// Joined a bundle, or became part of a sign-in link, meanwhile: the
 			// bundle or the operator's own files take it from here.
 			if (Bundles.of(bundles, id) != null) continue drain;
+			// Forgotten while the call was out (`forgetAppConfig`): its answer is
+			// kept nowhere, and nothing more goes to it.
+			if (not Map.containsKey(configStates, Principal.compare, id)) {
+				if (refused == null) settleReleases(id);
+				continue drain;
+			};
 			switch (refused) {
 				case null {
 					setConfigState(id, #applied, null);
@@ -1822,6 +1845,7 @@ shared actor class EngineOperator(
 			caffeine_chat_url = args.caffeine_chat_url;
 			description = args.description;
 		};
+		let before = AppRecords.membersOf(appRecords, key);
 		switch (AppRecords.setApp(appRecords, key, fields, List.toArray(appMembers), args.main_canister, creatorOf, caller, nowNat64())) {
 			case (#ok(())) {
 				switch (icon) {
@@ -1834,6 +1858,7 @@ shared actor class EngineOperator(
 				};
 				settleIcons();
 				appRecordsChanged<system>();
+				queueAppLeavers<system>(before);
 				#ok(());
 			};
 			case (#err(m)) #err(#BadRequest(m));
@@ -1906,9 +1931,11 @@ shared actor class EngineOperator(
 			case (?refusal) return refusal;
 			case null ();
 		};
+		let before = AppRecords.membersOf(appRecords, key);
 		ignore AppRecords.removeApp(appRecords, key);
 		settleIcons();
 		appRecordsChanged<system>();
+		queueAppLeavers<system>(before);
 		#ok(());
 	};
 
@@ -1926,6 +1953,7 @@ shared actor class EngineOperator(
 			case null ();
 		};
 		AppRecords.release(appRecords, ids, creatorOf, caller, nowNat64());
+		for (id in ids.vals()) forgetAppConfig(id);
 		settleIcons();
 		appRecordsChanged<system>();
 		#ok(());
@@ -1975,9 +2003,19 @@ shared actor class EngineOperator(
 		};
 		// The awaits let the role change.
 		if (not acl.isMember(members, caller)) return #err(#Unauthorized);
+		// A canister the management canister no longer knows is sent nothing.
+		let before = Array.filterMap<AppRecords.Observation, Principal>(
+			Iter.toArray(Map.values(observed)),
+			func(o) = switch (o.seen, AppRecords.appOf(appRecords, o.canister)) {
+				case (#status(_), ?_) ?o.canister;
+				case _ null;
+			}
+		);
 		let outcome = AppRecords.applyImport(appRecords, Iter.toArray(Map.values(observed)), selfId, creatorOf, caller, nowNat64());
+		for (o in Map.values(observed)) if (o.seen == #gone) forgetAppConfig(o.canister);
 		settleIcons();
 		appRecordsChanged<system>();
+		queueAppLeavers<system>(before);
 		for ((c, reason) in outcome.failed.vals()) List.add(failures, { canister_id = c; reason });
 		#ok({
 			accepted = ?outcome.accepted;
@@ -3104,7 +3142,7 @@ shared actor class EngineOperator(
 		let bundleOf = Bundles.of(bundles, id);
 		Bundles.forget(bundles, id);
 		bundleChanges += 1;
-		Map.remove(configStates, Principal.compare, id);
+		forgetAppConfig(id);
 		switch (bundleOf) {
 			case (?b) queueBundleConfig<system>([b.name]);
 			case null ();
@@ -5477,6 +5515,14 @@ shared actor class EngineOperator(
 		Set.clear(bundleConfigLeaversOwed);
 		queueDomainFiles<system>(CanisterRegistry.ids(canisterRegistry));
 		queueBundleConfig<system>(Array.map<Bundles.Bundle, Text>(Bundles.list(bundles), func(b) = b.name));
+		// A canister with no domain is in no list above, so one that refused its
+		// app's config (busy with a deploy, a failed call) is found here.
+		queueAppConfig<system>(
+			Array.filterMap<(Principal, Types.ConfigState), Principal>(
+				Iter.toArray(Map.entries(configStates)),
+				func((id, s)) = if ((s.status == ?#busy or s.status == ?#failed) and appConfigEligible(id)) ?id else null
+			)
+		);
 	};
 
 	// --- domain-file timers: once after every install and upgrade, then every 10 min ---
