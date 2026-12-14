@@ -2808,6 +2808,33 @@ shared actor class EngineOperator(
 				case (#err(message)) return #err(#BadRequest(message));
 			};
 		};
+		// The canisters of an app sign in through its main canister by the
+		// app's config, and a mark would take that canister off the config
+		// and send the others back to their own address. The console marks
+		// the canister an app's list names after every domain change, which
+		// for such an app is this one. So a main canister that takes the
+		// config is left unmarked: asked now, since what it answered before
+		// is not kept across an upgrade. One without the method is marked as
+		// before, and the operator keeps writing its list.
+		let signsItsAppIn = switch (AppRecords.appOf(appRecords, canisterId)) {
+			case (?key) appSignInOf(key) == ?canisterId;
+			case null false;
+		};
+		if (signsItsAppIn) {
+			let takesConfig = switch (await* sendConfig(canisterId, to_candid (appConfigOf(canisterId)))) {
+				case null true;
+				case (?message) Bundles.refusalStatus(message) != #unsupported;
+			};
+			// Again: the role or the protection may have changed during the await.
+			if (not canManageCanisterDomains(caller)) return #err(#Unauthorized);
+			if (protectedApi.contains(protectedCanisters, canisterId)) return protectedRefusal();
+			// The app may have changed while the call was out, and this send
+			// went outside the queue: what the queue remembers having sent is
+			// dropped, so its next pass sends the config as it stands now.
+			Map.remove(appConfigSent, Principal.compare, canisterId);
+			if (appConfigEligible(canisterId)) queueAppConfig<system>([canisterId]);
+			if (takesConfig) return #ok(());
+		};
 		Set.add(signInCanisters, Principal.compare, canisterId);
 		readAgain(canisterId);
 		queueDomainFiles<system>([canisterId]);
