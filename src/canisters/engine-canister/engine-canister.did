@@ -513,6 +513,23 @@ type AvailableNodes = record {
 	registry_version : nat64;
 };
 
+// Why the backend keeps a free node out of the offers (setExcludedNodes):
+// its monitoring reads the node down, or its data center is being shut down.
+type ExclusionReason = variant { Down; Withdrawn };
+
+type ExcludedNode = record {
+	node_id : principal;
+	reason : ExclusionReason;
+};
+
+// The free nodes kept out of the offers (getExcludedNodes).
+type ExcludedNodes = record {
+	nodes : vec ExcludedNode;
+	// When the backend made the report; null before its first one since the
+	// canister was installed or upgraded.
+	reported_at : opt Timestamp;
+};
+
 // A node of an engine's subnet (getEngineNodes), in an AvailableNode's shape.
 type EngineMember = record {
 	node_id : principal;
@@ -1556,9 +1573,10 @@ service : (InitArgs) -> {
 	// their guarantee). Platform admin.
 	listHeldNodeIds : (opt EngineId) -> (PrincipalListResult) query;
 	// The nodes a new engine can take: the registry copy's free nodes, less
-	// every node listHeldNodeIds names. With an engine id, as that engine's
-	// own membership change sees them. null until the copy has caught up with
-	// the registry. Open to anyone; with an engine id, to its owner and admins.
+	// every node listHeldNodeIds or getExcludedNodes names. With an engine id,
+	// as that engine's own membership change sees them. null until the copy
+	// has caught up with the registry. Open to anyone; with an engine id, to
+	// its owner and admins.
 	// As a query only: run as an update it is refused (BadRequest), as are the
 	// registry reads below, since the canister would pay for the walk.
 	listAvailableNodes : (opt EngineId) -> (AvailableNodesResult) query;
@@ -1572,6 +1590,14 @@ service : (InitArgs) -> {
 	// listAvailableNodes' shape. A reservation's nodes are not listed. null
 	// until the copy has caught up. Open to anyone, as a query only.
 	listTakenNodes : () -> (AvailableNodesResult) query;
+	// Replace the backend's report of the free nodes kept out of the offers.
+	// A down node is kept out only while the report is under an hour old; an
+	// upgrade clears the report. Platform-admin only.
+	setExcludedNodes : (vec ExcludedNode) -> (UnitResult);
+	// The free nodes kept out of the offers now, and why: left out of
+	// listAvailableNodes and refused to quoteEngine and changeEngineNodes.
+	// Open to anyone.
+	getExcludedNodes : () -> (ExcludedNodes) query;
 	// How far the registry copy has got: cheap, to poll before reading the
 	// copy again. Open to anyone.
 	registryCopyStatus : () -> (RegistryCopyStatus) query;

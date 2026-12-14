@@ -1347,7 +1347,8 @@ it does.
   the copy replays its history: it answers nothing until then, and a second
   replay would only double the reads.
 - **`listAvailableNodes(rejoining)`** answers the copy's free nodes less
-  every node held here (`Lifecycle.heldNodeIds`): in no subnet that
+  every node held here (`Lifecycle.heldNodeIds`) and every node the backend
+  keeps out (`getExcludedNodes`): in no subnet that
   `subnet_list` names, not an API boundary node, type4.1 to type4.5, with an
   `http` address, and with an operator that names a provider. These are the
   backend's own rules (`RegistryManager::extract_nodes`). `null` until the
@@ -1367,6 +1368,16 @@ it does.
   take in one reply: the ICP MCP connector cut it near 35 KB and could not
   decode the rest. A walk reads the node keys only from `start`, and decodes
   only the nodes it answers and the one after them.
+- **`setExcludedNodes(nodes)`** (platform admin) replaces the free nodes
+  kept out of the offers (`ExcludedNodes.mo`). Every minute the backend
+  reports the ones its monitoring reads down (`#Down`) and the ones in a
+  data center being withdrawn (`#Withdrawn`). `quoteEngine` and
+  `changeEngineNodes` refuse them, so a caller of the API who never asked
+  the backend cannot take one either; a quote made before a node was kept
+  out stands. It fails open: a down node counts only while the report is
+  under an hour old, and the report is transient, so an upgrade clears it
+  until the next one. **`getExcludedNodes()`** answers the nodes kept out
+  now, with their reasons, to anyone.
 - **`listTakenNodes()`** answers the other side: the nodes of the offered
   types that are already part of an engine, i.e. the members of every live
   engine's subnet off the copy, in `listAvailableNodes`' shape. The console's

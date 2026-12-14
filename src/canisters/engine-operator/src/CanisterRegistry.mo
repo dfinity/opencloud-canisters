@@ -22,6 +22,14 @@ module {
 
 	public type Registry = Map.Map<Principal, Entry>;
 
+	/// A copy to try a change on: what it leaves is what the change would
+	/// leave in `r`, refusals and names kept in place included.
+	public func clone(r : Registry) : Registry {
+		let copy = Map.empty<Principal, Entry>();
+		for ((id, entry) in Map.entries(r)) Map.add(copy, Principal.compare, id, { domains = Map.clone(entry.domains) });
+		copy;
+	};
+
 	/// A canister's own limit. The apps of a suite also share the origins of the list they sign in through, which Internet Identity
 	/// caps (`DomainFiles.MAX_ALTERNATIVE_ORIGINS`).
 	public let MAX_DOMAINS_PER_CANISTER : Nat = 100;

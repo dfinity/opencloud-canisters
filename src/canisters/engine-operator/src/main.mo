@@ -963,21 +963,34 @@ shared actor class EngineOperator(
 		queueBundleConfig<system>([name]);
 	};
 
-	/// Why a domain change would make a bundle of one of `ids` list more
-	/// origins than Internet Identity reads, with `domainsOf` the number of
-	/// domains each canister would hold after it; `null` if none would.
-	func bundleOriginsRefusal(domainsOf : Principal -> Nat, ids : [Principal]) : ?Text {
+	/// Why a domain change would make one of `ids`, or the canister it signs
+	/// in through, list more origins than Internet Identity reads, with
+	/// `domainsOf` the domains each canister would hold after it; `null` if
+	/// none would. A canister signs in through its bundle's sign-in canister,
+	/// else its app's main canister (`appSignInOf`), else itself.
+	func originsRefusal(domainsOf : Principal -> [Text], ids : [Principal]) : ?Text {
+		let listed = func(id : Principal) : Nat = Bundles.listedOf(id, domainsOf(id)).size();
 		let seen = Set.empty<Text>();
 		for (id in ids.vals()) {
-			switch (Bundles.of(bundles, id)) {
-				case (?b) if (Set.insert(seen, Text.compare, b.name)) {
-					let counts = Array.map<Bundles.Canister, Nat>(b.canisters, func(c) = domainsOf(c.canister_id));
+			switch (Bundles.of(bundles, id), AppRecords.appOf(appRecords, id)) {
+				case (?b, _) if (Set.insert(seen, Text.compare, "bundle " # b.name)) {
+					let counts = Array.map<Bundles.Canister, Nat>(b.canisters, func(c) = listed(c.canister_id));
 					switch (Bundles.originsRefusal(b.sign_in != null, counts)) {
 						case (?m) return ?("the bundle " # b.name # ": " # m);
 						case null ();
 					};
 				};
-				case null ();
+				case (null, ?key) if (Set.insert(seen, Text.compare, "app " # key)) {
+					let counts = Array.map<Principal, Nat>(AppRecords.membersOf(appRecords, key), listed);
+					switch (Bundles.originsRefusal(appSignInOf(key) != null, counts)) {
+						case (?m) return ?("the app " # key # ": " # m);
+						case null ();
+					};
+				};
+				case (null, null) switch (Bundles.originsRefusal(false, [listed(id)])) {
+					case (?m) return ?(Principal.toText(id) # ": " # m);
+					case null ();
+				};
 			};
 		};
 		null;
@@ -986,26 +999,70 @@ shared actor class EngineOperator(
 	// --- app config ------------------------------------------------------------
 	//
 	// A canister outside a bundle is sent its app's config the same way: one
-	// entry per canister of its app (or its own alone), no derivation origin,
-	// so certified assets writes what the operator would (its own domains, its
-	// own sign-in list), and a backend can read its siblings' domains. A
-	// canister without the method keeps the operator's own file writing.
+	// entry per canister of its app (or its own alone). The canisters of an
+	// app sign in through its main canister, which lists them all; an app
+	// without one, or a canister alone, keeps its own address, so certified
+	// assets writes what the operator would (its own domains, its own sign-in
+	// list). A backend can read its siblings' domains. A canister without the
+	// method keeps the operator's own file writing.
 
-	/// Whether `id` is sent its app's config rather than having its files
-	/// written by the operator: outside a bundle and not leaving one, not
-	/// protected (its files change by proposal), in no sign-in link of the
+	/// Whether `id`'s files are its app's config to set rather than the
+	/// operator's to write: outside a bundle and not leaving one, not
+	/// protected (its files change by proposal), and in no sign-in link of the
 	/// operator's own (`loginClaims`, `signInCanisters`: those lists name other
-	/// apps, which a bundle now does), and not known to lack the method in the
+	/// apps, which a bundle now does).
+	func appConfigApplies(id : Principal) : Bool {
+		Bundles.of(bundles, id) == null and not leaving(id) and not keepsOwnFiles(id);
+	};
+
+	/// Whether the operator writes `id`'s files itself whatever app or
+	/// bundle it is in: a protected canister, or one in a sign-in link of the
+	/// operator's own.
+	func keepsOwnFiles(id : Principal) : Bool {
+		if (protectedApi.contains(protectedCanisters, id)) return true;
+		if (Set.contains(signInCanisters, Principal.compare, id)) return true;
+		Map.containsKey(loginClaims, Principal.compare, id) or claimantsOf(id).size() > 0;
+	};
+
+	/// Whether `id` is sent its app's config: the config is its to take
+	/// (`appConfigApplies`), and it is not known to lack the method in the
 	/// last hour.
 	func appConfigEligible(id : Principal) : Bool {
-		if (Bundles.of(bundles, id) != null or leaving(id)) return false;
-		if (protectedApi.contains(protectedCanisters, id)) return false;
-		if (Set.contains(signInCanisters, Principal.compare, id)) return false;
-		if (Map.containsKey(loginClaims, Principal.compare, id) or claimantsOf(id).size() > 0) return false;
+		if (not appConfigApplies(id)) return false;
 		switch (Map.get(appConfigUnsupportedAt, Principal.compare, id)) {
 			case (?at) Time.now() - at >= APP_CONFIG_RETRY_NS;
 			case null true;
 		};
+	};
+
+	/// The canister every canister of the app `key` signs in through: its
+	/// main canister, as long as that one takes the app's config, since only
+	/// then does it list the others for Internet Identity. `null` leaves each
+	/// canister its own address. A main canister known to lack the method
+	/// stays out until it takes a config, not only for the hour before the
+	/// next try: the others would be refused at sign-in each time it is asked.
+	func appSignInOf(key : Text) : ?Principal {
+		let ?app = Map.get(appRecords.apps, Text.compare, key) else return null;
+		let ?main = app.main_canister else return null;
+		if (takesAppSignIn(main)) ?main else null;
+	};
+
+	/// Whether an app with `main` as its main canister signs in through it.
+	func takesAppSignIn(main : Principal) : Bool {
+		appConfigApplies(main) and not Map.containsKey(appConfigUnsupportedAt, Principal.compare, main);
+	};
+
+	/// `id` took a config or turned out to lack the method: when its app signs
+	/// in through it, the app's other canisters are sent whom they sign in
+	/// through now. One whose config did not change is skipped when its turn
+	/// comes.
+	func queueAppSignInChange<system>(id : Principal) {
+		let ?key = AppRecords.appOf(appRecords, id) else return;
+		switch (Map.get(appRecords.apps, Text.compare, key)) {
+			case (?{ main_canister = ?main }) if (main != id) return;
+			case _ return;
+		};
+		queueAppConfig<system>(Array.filter<Principal>(appSiblingsOf(id), func(m) = m != id));
 	};
 
 	/// A canister without the method is asked again after this long.
@@ -1050,6 +1107,10 @@ shared actor class EngineOperator(
 			case (?k) Map.get(appRecords.apps, Text.compare, k);
 			case null null;
 		};
+		let signIn = switch (key) {
+			case (?k) appSignInOf(k);
+			case null null;
+		};
 		let used = Set.empty<Text>();
 		Array.map<Principal, (Text, Bundles.CanisterConfig)>(
 			members,
@@ -1065,13 +1126,13 @@ shared actor class EngineOperator(
 				};
 				(
 					name,
-					{
-						canister_id = m;
-						domains = CanisterRegistry.domainNamesOf(canisterRegistry, m);
-						derivation_origin_canister = ?false;
-						display_name = switch (app) { case (?a) ?a.name; case null null };
-						icon = switch (app) { case (?a) appIconUrl(a); case null null };
-					}
+					Bundles.entryOf(
+						m,
+						CanisterRegistry.domainNamesOf(canisterRegistry, m),
+						signIn,
+						switch (app) { case (?a) ?a.name; case null null },
+						switch (app) { case (?a) appIconUrl(a); case null null }
+					)
 				);
 			}
 		);
@@ -1156,6 +1217,8 @@ shared actor class EngineOperator(
 				case null {
 					setConfigState(id, #applied, null);
 					Map.add(appConfigSent, Principal.compare, id, arg);
+					Map.remove(appConfigUnsupportedAt, Principal.compare, id);
+					queueAppSignInChange<system>(id);
 					settleReleases(id);
 				};
 				case (?message) {
@@ -1165,6 +1228,7 @@ shared actor class EngineOperator(
 					if (status == #unsupported) {
 						Map.add(appConfigUnsupportedAt, Principal.compare, id, Time.now());
 						queueLegacyFiles<system>(id);
+						queueAppSignInChange<system>(id);
 					};
 				};
 			};
@@ -1190,7 +1254,13 @@ shared actor class EngineOperator(
 	/// A leaver took its last config: its files are the operator's to write
 	/// again, read afresh.
 	func handBackToFiles<system>(id : Principal) {
-		if (not CanisterRegistry.contains(canisterRegistry, id)) return;
+		if (not CanisterRegistry.contains(canisterRegistry, id)) {
+			// No file pass reaches a canister outside the registry, so its
+			// app's config, which names whom its app signs in through, is
+			// queued here.
+			if (appConfigEligible(id)) queueAppConfig<system>([id]);
+			return;
+		};
 		readAgain(id);
 		queueDomainFiles<system>([id]);
 	};
@@ -1327,9 +1397,11 @@ shared actor class EngineOperator(
 					};
 					// Took it: when that is also the config of its app, it is
 					// not sent again by the app path.
+					// Otherwise what the app path sent it before it joined is not
+					// what it holds any more, and must not pass for it.
 					if (refused == null) {
 						setConfigState(id, #applied, null);
-						if (to_candid (appConfigOf(id)) == arg) Map.add(appConfigSent, Principal.compare, id, arg);
+						if (to_candid (appConfigOf(id)) == arg) Map.add(appConfigSent, Principal.compare, id, arg) else Map.remove(appConfigSent, Principal.compare, id);
 					};
 					// Took it, or has no method and never listed anyone: the
 					// operator writes its files from now on, from a fresh read.
@@ -1844,6 +1916,21 @@ shared actor class EngineOperator(
 			site_protection_secret_path = args.site_protection_secret_path;
 			caffeine_chat_url = args.caffeine_chat_url;
 			description = args.description;
+		};
+		// An app that signs in through its main canister lists every canister's
+		// domains there: certified assets would refuse more than Internet
+		// Identity reads. Asked of the app as it will be: a main canister this
+		// write takes out of a suite's bundle signs its app in afterwards. One
+		// that stays in a bundle lists at least as much there.
+		switch (args.main_canister) {
+			case (?main) if (not keepsOwnFiles(main) and not Map.containsKey(appConfigUnsupportedAt, Principal.compare, main)) {
+				let counts = Array.map<Principal, Nat>(ids, func(id) = Bundles.listedOf(id, CanisterRegistry.domainNamesOf(canisterRegistry, id)).size());
+				switch (Bundles.originsRefusal(true, counts)) {
+					case (?m) return #err(#BadRequest("the app " # key # ": " # m));
+					case null ();
+				};
+			};
+			case null ();
 		};
 		let before = AppRecords.membersOf(appRecords, key);
 		switch (AppRecords.setApp(appRecords, key, fields, List.toArray(appMembers), args.main_canister, creatorOf, caller, nowNat64())) {
@@ -2610,7 +2697,7 @@ shared actor class EngineOperator(
 			case null ();
 		};
 		if (not Array.any<Text>(CanisterRegistry.domainNamesOf(canisterRegistry, canisterId), func(d) = d == domain)) {
-			switch (bundleOriginsRefusal(func(id) = CanisterRegistry.domainNamesOf(canisterRegistry, id).size() + (if (id == canisterId) 1 else 0), [canisterId])) {
+			switch (originsRefusal(func(id) = Array.concat(CanisterRegistry.domainNamesOf(canisterRegistry, id), if (id == canisterId)[domain] else []), [canisterId])) {
 				case (?m) return #err(#BadRequest(m));
 				case null ();
 			};
@@ -2659,30 +2746,26 @@ shared actor class EngineOperator(
 			};
 			List.add(normalized, (m.canister_id, List.toArray(names)));
 		};
-		// A bundle whose sign-in list would outgrow what Internet Identity
-		// reads refuses the whole set: certified assets would refuse its config.
-		let platformOf = func(id : Principal) : Nat {
-			var n = 0;
-			for ((m, names) in List.values(normalized)) if (m == id) n += names.size();
-			n;
-		};
-		let ownerOf = func(id : Principal) : Nat {
-			var n = 0;
-			for ((_, source) in CanisterRegistry.domainsOf(canisterRegistry, id).vals()) if (source == #owner) n += 1;
-			n;
-		};
-		switch (bundleOriginsRefusal(func(id) = ownerOf(id) + platformOf(id), Array.map<(Principal, [Text]), Principal>(List.toArray(normalized), func((id, _)) = id))) {
+		let pinned = func(id : Principal) : Bool = protectedApi.contains(protectedCanisters, id) or Array.any<Text>(
+			CanisterRegistry.domainNamesOf(canisterRegistry, id),
+			func(d) = heldByProtectedLogin(id, d)
+		);
+		// A sign-in list that would outgrow what Internet Identity reads
+		// refuses the whole set: certified assets would refuse its config.
+		// Counted on a copy the set is applied to first, so a name the
+		// registry moves, keeps in place or refuses is where it will be.
+		let after = CanisterRegistry.clone(canisterRegistry);
+		ignore CanisterRegistry.setPlatformDomains(after, List.toArray(normalized), pinned);
+		switch (
+			originsRefusal(
+				func(id) = CanisterRegistry.domainNamesOf(after, id),
+				Array.map<(Principal, [Text]), Principal>(List.toArray(normalized), func((id, _)) = id)
+			)
+		) {
 			case (?m) return #err(#BadRequest(m));
 			case null ();
 		};
-		let outcome = CanisterRegistry.setPlatformDomains(
-			canisterRegistry,
-			List.toArray(normalized),
-			func(id) = protectedApi.contains(protectedCanisters, id) or Array.any<Text>(
-				CanisterRegistry.domainNamesOf(canisterRegistry, id),
-				func(d) = heldByProtectedLogin(id, d)
-			)
-		);
+		let outcome = CanisterRegistry.setPlatformDomains(canisterRegistry, List.toArray(normalized), pinned);
 		// A refused set may still have taken names away, and the files must follow: the canisters that lost a name, and the lists
 		// they sign in through, first.
 		queueDomainFiles<system>(withLogins(outcome.changed));

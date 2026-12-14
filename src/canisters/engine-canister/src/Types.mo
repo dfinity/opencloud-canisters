@@ -521,6 +521,28 @@ module {
 		registry_version : Nat64;
 	};
 
+	/// Why the backend keeps a free node out of its offers
+	/// (`setExcludedNodes`).
+	public type ExclusionReason = {
+		/// Its monitoring reads the node down.
+		#Down;
+		/// Its data center is being shut down.
+		#Withdrawn;
+	};
+
+	public type ExcludedNode = {
+		node_id : Principal;
+		reason : ExclusionReason;
+	};
+
+	/// The free nodes kept out of the offers (`getExcludedNodes`).
+	public type ExcludedNodes = {
+		nodes : [ExcludedNode];
+		/// When the backend made the report; `null` before its first one
+		/// since the canister was installed or upgraded.
+		reported_at : ?Timestamp;
+	};
+
 	/// A node of an engine's subnet (`getEngineNodes`), in an
 	/// `AvailableNode`'s shape.
 	public type EngineMember = AvailableNode and {

@@ -32,6 +32,7 @@ import Controller "./Controller";
 import Deferrals "./Deferrals";
 import EndedQuotes "./EndedQuotes";
 import Engines "./Engines";
+import ExcludedNodes "./ExcludedNodes";
 import Halts "./Halts";
 import Ingress "./Ingress";
 import Ledger "./Ledger";
@@ -305,6 +306,7 @@ shared ({ caller = installer }) actor class EngineCanister(
 	transient let haltService = Halts.Service(haltDays);
 	transient let rateService = Rates.Service(rates);
 	transient let registryMirror = RegistryMirror.Service(registryCopy);
+	transient let excludedNodes = ExcludedNodes.Service();
 	transient let writeClaims = Claims.Service(subscriptionService);
 	// What `/metrics` and `/logs` serve (`http_request`); every line the
 	// canister logs goes through it.
@@ -843,20 +845,20 @@ shared ({ caller = installer }) actor class EngineCanister(
 
 	/// The nodes a new engine can take: the registry copy's free nodes
 	/// (`RegistryMirror.freeNodes`) less every node held here
-	/// (`Lifecycle.heldNodeIds`), so never one a create or a join would be
-	/// refused as held. With `rejoining`, as that engine's own membership
-	/// change sees them, as `listHeldNodeIds`. `null` until the copy has
-	/// caught up with the registry. Open to anyone, as the registry is;
-	/// `rejoining` only to the engine's owner and admins. As a query only
-	/// (`QUERY_ONLY`).
+	/// (`Lifecycle.heldNodeIds`) and every node the backend keeps out
+	/// ([ExcludedNodes]), so never one a create or a join would refuse.
+	/// With `rejoining`, as that engine's own membership change sees them,
+	/// as `listHeldNodeIds`. `null` until the copy has caught up with the
+	/// registry. Open to anyone, as the registry is; `rejoining` only to the
+	/// engine's owner and admins. As a query only (`QUERY_ONLY`).
 	public shared query ({ caller }) func listAvailableNodes(rejoining : ?Types.EngineId) : async Types.Result<?Types.AvailableNodes> {
 		if (IC.isReplicated()) return #err(QUERY_ONLY);
-		let held = switch (heldAgainst(caller, rejoining)) {
+		let unavailable = switch (unavailableTo(caller, rejoining)) {
 			case (#err e) return #err(e);
-			case (#ok h) h;
+			case (#ok u) u;
 		};
 		if (not registryMirror.caughtUp()) return #ok(null);
-		switch (registryMirror.freeNodes(held)) {
+		switch (registryMirror.freeNodes(unavailable)) {
 			case null #ok(null);
 			case (?nodes) #ok(?{ nodes; registry_version = registryMirror.version() });
 		};
@@ -869,12 +871,12 @@ shared ({ caller = installer }) actor class EngineCanister(
 	/// pages. Same gates, and the same `null` until the copy has caught up.
 	public shared query ({ caller }) func listAvailableNodesPage(args : Types.ListAvailableNodesPageArgs) : async Types.Result<?Types.AvailableNodesPage> {
 		if (IC.isReplicated()) return #err(QUERY_ONLY);
-		let held = switch (heldAgainst(caller, args.rejoining)) {
+		let unavailable = switch (unavailableTo(caller, args.rejoining)) {
 			case (#err e) return #err(e);
-			case (#ok h) h;
+			case (#ok u) u;
 		};
 		if (not registryMirror.caughtUp()) return #ok(null);
-		switch (registryMirror.freeNodesPage(held, args.start, args.limit)) {
+		switch (registryMirror.freeNodesPage(unavailable, args.start, args.limit)) {
 			case null #ok(null);
 			case (?page) #ok(?{ page with registry_version = registryMirror.version() });
 		};
@@ -894,6 +896,21 @@ shared ({ caller = installer }) actor class EngineCanister(
 			func(engine) = if (Option.isNull(engine.deleted_at)) engine.subnet_id else null
 		);
 		#ok(?{ nodes = registryMirror.subnetNodes(subnetIds); registry_version = registryMirror.version() });
+	};
+
+	/// Replace the backend's report of the free nodes kept out of the offers
+	/// ([ExcludedNodes]). Platform-admin only.
+	public shared ({ caller }) func setExcludedNodes(nodes : [Types.ExcludedNode]) : async Types.Result<()> {
+		if (not authService.isPlatformAdmin(caller)) return #err(#Unauthorized);
+		excludedNodes.set(nodes, now());
+		#ok(());
+	};
+
+	/// The free nodes kept out of the offers now, and why: left out of
+	/// `listAvailableNodes` and refused to `quoteEngine` and
+	/// `changeEngineNodes`. Open to anyone.
+	public query func getExcludedNodes() : async Types.ExcludedNodes {
+		excludedNodes.current(now());
 	};
 
 	/// How far the registry copy has got: cheap, for a reader that keeps its
@@ -947,10 +964,11 @@ shared ({ caller = installer }) actor class EngineCanister(
 	// walk, so anyone could spend its cycles; as a query, nobody pays.
 	transient let QUERY_ONLY : Types.EngineError = #BadRequest("call this method as a query, not as an update");
 
-	/// Whether a node is held against the available-nodes reader: by any
-	/// engine, or with `rejoining`, as that engine's own membership change
-	/// sees it, which only its owner and admins may ask.
-	private func heldAgainst(caller : Principal, rejoining : ?Types.EngineId) : Types.Result<Principal -> Bool> {
+	/// Whether a free node is out of the available-nodes reader's list: held
+	/// by any engine (with `rejoining`, as that engine's own membership change
+	/// sees it, which only its owner and admins may ask), or kept out by the
+	/// backend ([ExcludedNodes]).
+	private func unavailableTo(caller : Principal, rejoining : ?Types.EngineId) : Types.Result<Principal -> Bool> {
 		let own = switch (rejoining) {
 			case null null;
 			case (?engineId) {
@@ -962,7 +980,8 @@ shared ({ caller = installer }) actor class EngineCanister(
 			};
 		};
 		let held = Set.fromIter(lifecycle.heldNodeIds(own).vals(), Principal.compare);
-		#ok(func(id) = Set.contains(held, Principal.compare, id));
+		let at = now();
+		#ok(func(id) = Set.contains(held, Principal.compare, id) or Option.isSome(excludedNodes.reason(id, at)));
 	};
 
 	/// The engines the caller owns or administers, each with its
@@ -2922,6 +2941,12 @@ shared ({ caller = installer }) actor class EngineCanister(
 				case (#ok()) ();
 			};
 		};
+		// Below the standing reservation, so a quote made before its node was
+		// kept out still stands. Rechecked where the quote is persisted.
+		switch (excludedNodes.refusal(args.node_ids, now())) {
+			case (?e) return #err(e);
+			case null ();
+		};
 		// A standing reservation was answered above; a new one — or one
 		// moved, counted in place of the one it replaces — counts against the
 		// user's limits, with their other reserves in flight, and joins those
@@ -3024,6 +3049,10 @@ shared ({ caller = installer }) actor class EngineCanister(
 			case (?{ state = #Pending }, ?q) q;
 			case _ return #err(#BadRequest("the reservation ended meanwhile; reserve the engine again"));
 		};
+		switch (excludedNodes.refusal(args.node_ids, now())) {
+			case (?e) return #err(e);
+			case null ();
+		};
 		let covered = lifecycle.covered(old);
 		if (Option.isSome(ticket)) switch (reservationRefusal(owner, args.id, args.node_ids.size(), ticket, covered)) {
 			case (?e) return #err(e);
@@ -3113,6 +3142,10 @@ shared ({ caller = installer }) actor class EngineCanister(
 			case (#ok null) ();
 		};
 		if (takenByAnother(args.id, owner)) return #err(#AlreadyExists);
+		switch (excludedNodes.refusal(args.node_ids, now())) {
+			case (?e) return #err(e);
+			case null ();
+		};
 		if (Option.isSome(ticket)) switch (reservationRefusal(owner, args.id, args.node_ids.size(), ticket, false)) {
 			case (?e) return #err(e);
 			case null ();
@@ -3514,11 +3547,12 @@ shared ({ caller = installer }) actor class EngineCanister(
 	/// (`NodeChanges`) for a change already in one of the offered shapes: a
 	/// removal of a node in the subnet, the replicas left, a joining node
 	/// `listAvailableNodes` would offer this engine (free in the registry
-	/// copy, of an offered type, not held by another engine: what the backend
-	/// offered owners), and its class against the node it replaces or, for a
-	/// plain add, the engine's slowest node. Members and their classes are
-	/// read off the open cycle, the joining node off the registry copy, which
-	/// refuses while it catches up, as `previewFunding` does.
+	/// copy, of an offered type, not held by another engine, not kept out by
+	/// the backend: what the backend offered owners), and its class against
+	/// the node it replaces or, for a plain add, the engine's slowest node.
+	/// Members and their classes are read off the open cycle, the joining
+	/// node off the registry copy, which refuses while it catches up, as
+	/// `previewFunding` does.
 	private func validateOwnerNodeChange(
 		sub : Types.Subscription,
 		args : Types.ManagedMembershipArgs
@@ -3538,6 +3572,10 @@ shared ({ caller = installer }) actor class EngineCanister(
 		switch (NodeChanges.limits(List.size(members), args.node_ids_remove.size(), args.node_ids_add.size())) {
 			case (#err e) return #err(e);
 			case (#ok()) ();
+		};
+		switch (excludedNodes.refusal(args.node_ids_add, now())) {
+			case (?e) return #err(e);
+			case null ();
 		};
 		// As `listAvailableNodes` answers this engine: its own holds — the
 		// addition's reservation, a node it removed inside its guarantee —
@@ -5731,6 +5769,8 @@ shared ({ caller = installer }) actor class EngineCanister(
 			#listAvailableNodes : Any;
 			#listAvailableNodesPage : Any;
 			#listTakenNodes : Any;
+			#setExcludedNodes : Any;
+			#getExcludedNodes : Any;
 			#registryCopyStatus : Any;
 			#getRegistrySubnets : Any;
 			#getRegistryNodes : Any;
@@ -5890,6 +5930,7 @@ shared ({ caller = installer }) actor class EngineCanister(
 				#listAvailableNodes _ or
 				#listAvailableNodesPage _ or
 				#listTakenNodes _ or
+				#getExcludedNodes _ or
 				#registryCopyStatus _ or
 				#getRegistrySubnets _ or
 				#getRegistryNodes _ or
@@ -6026,6 +6067,7 @@ shared ({ caller = installer }) actor class EngineCanister(
 				#upgradeEngineOperator _ or
 				#setProxySubnet _ or
 				#setPlatformBaseDomain _ or
+				#setExcludedNodes _ or
 				#upgradeProxy _ or
 				#upgradeProxies _ or
 				#setHaltDays _ or

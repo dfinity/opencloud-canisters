@@ -115,8 +115,8 @@ do {
 };
 
 // What every canister of a bundle is sent in `on_config_update`: each
-// canister's domains as they stand, its display name and icon, and which one
-// the others sign in through.
+// canister's domains as they stand and its own address, its display name and
+// icon, and the address of the one they all sign in through.
 do {
 	let s = Bundles.empty();
 	let canisters = [
@@ -138,19 +138,26 @@ do {
 	assert sent.size() == 3;
 	// A path icon is served by the canister itself.
 	let launcherIcon = "https://" # Principal.toText(launcher) # ".icp0.io/icon.svg";
-	assert sent[0] == ("launchpad/frontend", { canister_id = launcher; domains = []; derivation_origin_canister = ?true; display_name = ?"Launchpad"; icon = ?launcherIcon });
-	assert sent[1] == ("open-team/frontend", { canister_id = team; domains = ["team.example.com", "team.mydomain.com"]; derivation_origin_canister = ?false; display_name = ?"OpenTeams"; icon = ?"https://cdn.example.com/team.png" });
-	assert sent[2] == ("open-hr/backend", { canister_id = hr; domains = []; derivation_origin_canister = ?false; display_name = null; icon = null });
+	let host = Bundles.hostOf;
+	assert host(launcher) == Principal.toText(launcher) # ".icp.net";
+	// Every canister derives principals for the sign-in canister's address,
+	// which that canister serves: it is the last of its domains.
+	assert sent[0] == ("launchpad/frontend", { canister_id = launcher; domains = [host(launcher)]; derivation_origin = ?host(launcher); display_name = ?"Launchpad"; icon = ?launcherIcon });
+	assert sent[1] == ("open-team/frontend", { canister_id = team; domains = ["team.example.com", "team.mydomain.com", host(team)]; derivation_origin = ?host(launcher); display_name = ?"OpenTeams"; icon = ?"https://cdn.example.com/team.png" });
+	assert sent[2] == ("open-hr/backend", { canister_id = hr; domains = [host(hr)]; derivation_origin = ?host(launcher); display_name = null; icon = null });
 
-	// A canister that leaves is sent its own entry alone.
-	assert Bundles.leaverConfig(hr, ["hr.example.com"]) == [(Principal.toText(hr), { canister_id = hr; domains = ["hr.example.com"]; derivation_origin_canister = ?false; display_name = null; icon = null })];
+	// A canister that leaves is sent its own entry alone, deriving principals for its own address.
+	assert Bundles.leaverConfig(hr, ["hr.example.com"]) == [(Principal.toText(hr), { canister_id = hr; domains = ["hr.example.com", host(hr)]; derivation_origin = ?host(hr); display_name = null; icon = null })];
 
-	// With no sign-in canister, no canister is the derivation origin.
+	// With no sign-in canister, each canister derives principals for its own address.
 	assert ok(Bundles.set(s, "open-saas", null, canisters, writer, 2));
 	let ?b2 = Bundles.get(s, "open-saas") else Runtime.trap("no bundle");
 	for ((_, entry) in Bundles.configUpdate(b2, served).vals()) {
-		assert entry.derivation_origin_canister == ?false;
+		assert entry.derivation_origin == ?host(entry.canister_id);
 	};
+
+	// A canister's own address is listed once, even when its domains name it too.
+	assert Bundles.entryOf(team, [host(team), "team.example.com"], null, null, null).domains == ["team.example.com", host(team)];
 };
 
 // How a canister's refusal of `on_config_update` reads.
@@ -158,10 +165,10 @@ do {
 	assert Bundles.refusalStatus("Canister abc has no update method 'on_config_update'") == #unsupported;
 	assert Bundles.refusalStatus("Canister abc contains no Wasm module.") == #unsupported;
 	assert Bundles.refusalStatus("Canister abc is empty") == #unsupported;
-	assert Bundles.refusalStatus("Batch 3 is in progress") == #busy;
-	assert Bundles.refusalStatus("a sync by abc is in progress; retry once it finishes") == #busy;
-	assert Bundles.refusalStatus("sync is finalizing") == #busy;
 	assert Bundles.refusalStatus("Caller is not authorized to sync assets and is not a controller.") == #failed;
+	// certified-assets' code for a sync or another upload under way.
+	assert Bundles.refusalStatus("CAC-007: a sync by abc is in progress; retry once it finishes") == #busy;
+	assert Bundles.refusalStatus("CAC-005: abc would have to list 101 alternative origins") == #failed;
 };
 
 // A bundle whose sign-in canister would list more alternative origins than
@@ -169,12 +176,15 @@ do {
 do {
 	let s = Bundles.empty();
 	let many = func(prefix : Text, n : Nat) : [Text] = Array.tabulate<Text>(n, func(i) = prefix # Nat.toText(i) # ".example.com");
-	// The sign-in canister lists the other canister and every domain: 1 + 99 + 1.
-	let over = [{ c("launchpad/frontend", launcher) with domains = many("a", 99) }, { c("open-team/frontend", team) with domains = ["team.example.com"] }];
+	// The sign-in canister lists both canisters' addresses and every domain: 2 + 98 + 1.
+	let over = [{ c("launchpad/frontend", launcher) with domains = many("a", 98) }, { c("open-team/frontend", team) with domains = ["team.example.com"] }];
 	assert not ok(Bundles.set(s, "open-saas", ?"launchpad/frontend", over, writer, 1));
-	let atLimit = [{ c("launchpad/frontend", launcher) with domains = many("a", 98) }, { c("open-team/frontend", team) with domains = ["team.example.com"] }];
+	let atLimit = [{ c("launchpad/frontend", launcher) with domains = many("a", 97) }, { c("open-team/frontend", team) with domains = ["team.example.com"] }];
 	assert ok(Bundles.set(s, "open-saas", ?"launchpad/frontend", atLimit, writer, 1));
-	// Without one, each canister lists its own domains only.
+	// A canister's own address among its domains is sent once, so it counts once: 98 + 2.
+	let named = [{ c("launchpad/frontend", launcher) with domains = Array.concat([Bundles.hostOf(launcher)], many("a", 97)) }, { c("open-team/frontend", team) with domains = ["team.example.com"] }];
+	assert ok(Bundles.set(s, "open-saas", ?"launchpad/frontend", named, writer, 1));
+	// Without one, each canister lists its own address and domains only.
 	assert ok(Bundles.set(s, "open-saas", null, over, writer, 2));
 };
 

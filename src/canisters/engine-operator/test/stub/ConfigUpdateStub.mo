@@ -8,14 +8,14 @@ persistent actor {
 	public type CanisterConfig = {
 		canister_id : Principal;
 		domains : [Text];
-		derivation_origin_canister : ?Bool;
+		derivation_origin : ?Text;
 		display_name : ?Text;
 		icon : ?Text;
 	};
 
 	public type ConfigUpdate = [(Text, CanisterConfig)];
 
-	public type ConfigUpdateResult = { #Ok; #Err : Text };
+	public type ConfigUpdateResult = { #Ok; #Err : { code : Text; message : Text } };
 
 	public type Received = { caller : Principal; config : ConfigUpdate };
 
@@ -23,12 +23,13 @@ persistent actor {
 	var refusal : ?Text = null;
 	var refused : Nat = 0;
 
-	/// Answers as certified-assets does: `#Err` with the reason, having kept nothing.
+	/// Answers as certified-assets does: `#Err` with a code and the reason, having kept nothing. The code is the one for a
+	/// sync or another upload under way, the refusal the tests stage.
 	public shared ({ caller }) func on_config_update(config : ConfigUpdate) : async ConfigUpdateResult {
 		switch (refusal) {
 			case (?m) {
 				refused += 1;
-				return #Err(m);
+				return #Err({ code = "CAC-007"; message = m });
 			};
 			case null ();
 		};

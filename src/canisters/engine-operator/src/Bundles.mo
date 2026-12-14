@@ -39,16 +39,22 @@ module {
 	};
 
 	/// One canister's entry in `on_config_update`, as certified-assets takes
-	/// it from 1.1.0-beta.1 (`CanisterConfig` in its `certified-assets.did`).
-	/// `derivation_origin_canister` is true for the bundle's sign-in canister
-	/// only: certified-assets writes every canister's `ii-derivation-origin`
-	/// from it, and that canister's `ii-alternative-origins`. `display_name`
-	/// and `icon` are for a canister that shows its siblings, such as a
-	/// launcher; certified-assets does not declare them, so Candid drops them.
+	/// it from 1.1.0-beta.5 (`CanisterConfig` in its `certified-assets.did`).
+	/// That release writes only what the payload lists, so `domains` ends
+	/// with the canister's own address (`<id>.icp.net`), after the domains a
+	/// reader such as a backend takes the first of, and
+	/// `derivation_origin` is the hostname the canister's pages derive their
+	/// Internet Identity principals for: the address of the canister the
+	/// group signs in through, else its own. The canister that serves that
+	/// hostname lists the domains of every canister that names it. Earlier
+	/// releases read the field as another type or not at all, and take every
+	/// canister as its own origin. `display_name` and `icon` are for a
+	/// canister that shows its siblings, such as a launcher; certified-assets
+	/// does not declare them, so Candid drops them.
 	public type CanisterConfig = {
 		canister_id : Principal;
 		domains : [Text];
-		derivation_origin_canister : ?Bool;
+		derivation_origin : ?Text;
 		display_name : ?Text;
 		icon : ?Text;
 	};
@@ -59,8 +65,13 @@ module {
 	public type ConfigUpdate = [(Text, CanisterConfig)];
 
 	/// What certified-assets answers `on_config_update`; `#Err` says why it
-	/// wrote nothing.
-	public type ConfigUpdateResult = { #Ok; #Err : Text };
+	/// wrote nothing, under a `CAC-` code that keeps its meaning across
+	/// releases.
+	public type ConfigUpdateResult = { #Ok; #Err : { code : Text; message : Text } };
+
+	/// certified-assets' code for a write refused while a sync or another
+	/// upload holds the canister; the same call goes through later.
+	let BUSY_CODE : Text = "CAC-007";
 
 	/// Internet Identity reads at most this many `ii-alternative-origins`,
 	/// and certified-assets refuses a config that would list more.
@@ -204,22 +215,18 @@ module {
 			case (?s) if (not Set.contains(names, Text.compare, s)) return ?("sign_in names " # s # ", which is not one of the canisters");
 			case null ();
 		};
-		originsRefusal(signIn != null, Array.map<Canister, Nat>(canisters, func(c) = c.domains.size()));
+		originsRefusal(signIn != null, Array.map<Canister, Nat>(canisters, func(c) = listedOf(c.canister_id, c.domains).size()));
 	};
 
-	/// Why certified assets would refuse a config with these many domains
-	/// per canister, counted as it counts them: with a sign-in canister,
-	/// every other canister plus every domain; without, each canister's own.
-	public func originsRefusal(hasSignIn : Bool, domainCounts : [Nat]) : ?Text {
+	/// Why certified assets would refuse a config in which the canisters list
+	/// these many names each (`listedOf`), counted as it counts them: signing
+	/// in through one canister, that one lists them all; without, each lists
+	/// its own.
+	public func originsRefusal(together : Bool, listed : [Nat]) : ?Text {
 		var origins = 0;
-		if (hasSignIn) {
-			origins := domainCounts.size() - 1;
-			for (n in domainCounts.vals()) origins += n;
-		} else {
-			for (n in domainCounts.vals()) origins := Nat.max(origins, n);
-		};
+		for (n in listed.vals()) origins := if (together) origins + n else Nat.max(origins, n);
 		if (origins > MAX_ALTERNATIVE_ORIGINS) {
-			return ?("Internet Identity takes at most " # Nat.toText(MAX_ALTERNATIVE_ORIGINS) # " alternative origins, and this bundle would list " # Nat.toText(origins));
+			return ?("Internet Identity takes at most " # Nat.toText(MAX_ALTERNATIVE_ORIGINS) # " alternative origins, and this one would list " # Nat.toText(origins));
 		};
 		null;
 	};
@@ -361,6 +368,30 @@ module {
 		found;
 	};
 
+	/// A canister's own address as a bare hostname, the form
+	/// `on_config_update` takes names in.
+	public func hostOf(id : Principal) : Text = Principal.toText(id) # ".icp.net";
+
+	/// The names a canister with these `domains` lists in `on_config_update`:
+	/// each domain, then its own address, the address not twice.
+	public func listedOf(id : Principal, domains : [Text]) : [Text] {
+		let own = hostOf(id);
+		Array.concat(Array.filter<Text>(domains, func(d) = d != own), [own]);
+	};
+
+	/// One canister's entry in `on_config_update`. `group` is the canister
+	/// every canister of the payload signs in through, when there is one;
+	/// without it each canister derives principals for its own address.
+	public func entryOf(id : Principal, domains : [Text], group : ?Principal, display_name : ?Text, icon : ?Text) : CanisterConfig {
+		{
+			canister_id = id;
+			domains = listedOf(id, domains);
+			derivation_origin = ?hostOf(Option.get(group, id));
+			display_name;
+			icon;
+		};
+	};
+
 	/// What the operator sends every canister of `b` in `on_config_update`.
 	/// `domainsOf` is what a canister is served at now, whoever gave it the
 	/// name, so a domain the platform mapped reaches the canister too.
@@ -373,42 +404,44 @@ module {
 	/// none: an app's name and icon are set on the app, once, whether or not
 	/// it is in a bundle.
 	public func configUpdateWith(b : Bundle, domainsOf : Principal -> [Text], appOf : Principal -> { name : ?Text; icon : ?Text }) : ConfigUpdate {
+		let signIn = signInOf(b);
 		Array.map<Canister, (Text, CanisterConfig)>(
 			b.canisters,
 			func(c) {
 				let app = appOf(c.canister_id);
 				(
 					c.name,
-					{
-						canister_id = c.canister_id;
-						domains = domainsOf(c.canister_id);
-						derivation_origin_canister = ?(b.sign_in == ?c.name);
-						display_name = switch (c.display_name) { case (?d) ?d; case null app.name };
-						icon = switch (c.icon) {
+					entryOf(
+						c.canister_id,
+						domainsOf(c.canister_id),
+						signIn,
+						switch (c.display_name) { case (?d) ?d; case null app.name },
+						switch (c.icon) {
 							case (?i) ?iconUrl(c.canister_id, i);
 							case null app.icon;
-						};
-					}
+						}
+					)
 				);
 			}
 		);
 	};
 
 	/// What a canister that left its bundle is sent once: its own entry
-	/// alone, as the derivation origin of nothing, so a canister that listed
-	/// the bundle's apps for sign-in stops listing them. It has no name in a
-	/// bundle any more, and certified-assets does not read the name.
+	/// alone, deriving principals for its own address, so a canister that
+	/// listed the bundle's apps for sign-in stops listing them. It has no name
+	/// in a bundle any more, and certified-assets does not read the name.
 	public func leaverConfig(id : Principal, domains : [Text]) : ConfigUpdate {
-		[(Principal.toText(id), { canister_id = id; domains; derivation_origin_canister = ?false; display_name = null; icon = null })];
+		[(Principal.toText(id), entryOf(id, domains, null, null, null))];
 	};
 
 	/// Why a canister refused `on_config_update`, from its reply, or `null`
-	/// if it took it. certified-assets answers `#Err` and writes nothing; a
-	/// canister that answers anything else, such as a launcher's `()`, took it.
+	/// if it took it. certified-assets answers `#Err` and writes nothing: a
+	/// code and a message, read here as "CAC-005: ...". A canister that
+	/// answers anything else, such as a launcher's `()`, took it.
 	public func replyRefusal(reply : Blob) : ?Text {
 		let result : ?ConfigUpdateResult = from_candid (reply);
 		switch (result) {
-			case (?#Err(message)) ?message;
+			case (?#Err({ code; message })) ?(code # ": " # message);
 			case _ null;
 		};
 	};
@@ -420,7 +453,7 @@ module {
 		for (missing in ["has no update method", "no Wasm module", "is empty"].values()) {
 			if (Text.contains(message, #text missing)) return #unsupported;
 		};
-		if (Text.contains(message, #text "is in progress") or Text.contains(message, #text "is finalizing")) return #busy;
+		if (Text.startsWith(message, #text BUSY_CODE)) return #busy;
 		#failed;
 	};
 };
