@@ -259,6 +259,20 @@ shared actor class EngineOperator(
 	// 1.1.0-beta.1), with when they said so: the operator writes their files
 	// itself, and asks again after an hour or a refresh.
 	transient let appConfigUnsupportedAt = Map.empty<Principal, Int>();
+	// Per canister of an app with no sign-in of its own, the canister of the
+	// app its own `ii-derivation-origin` names, as last read (`null`: none).
+	// An app deployed from a bundle may have set its sign-in up itself, and
+	// the operator has no record of it: what the canisters say is kept, not
+	// replaced by each one's own address. Read again after a deploy and after
+	// a change to the app records.
+	transient let appSignInRead = Map.empty<Principal, ?Principal>();
+	// Counts every time a read is thrown away, so a read still out when that
+	// happened is not kept: it asked about canisters the app may not have any
+	// more.
+	transient var appSignInEpoch : Nat = 0;
+	// The canisters whose config waits on a read now. A canister released
+	// meanwhile leaves the set, and is sent nothing when the read answers.
+	transient let appSignInReading = Set.empty<Principal>();
 	transient let bundleConfigSent = Map.empty<Text, Blob>();
 	// Canisters that left a bundle and still get one last config naming only
 	// themselves. Transient: lost on an upgrade, as a queued send is.
@@ -982,7 +996,7 @@ shared actor class EngineOperator(
 				};
 				case (null, ?key) if (Set.insert(seen, Text.compare, "app " # key)) {
 					let counts = Array.map<Principal, Nat>(AppRecords.membersOf(appRecords, key), listed);
-					switch (Bundles.originsRefusal(appSignInOf(key) != null, counts)) {
+					switch (Bundles.originsRefusal(appSignsInTogether(key), counts)) {
 						case (?m) return ?("the app " # key # ": " # m);
 						case null ();
 					};
@@ -1068,6 +1082,50 @@ shared actor class EngineOperator(
 	/// A canister without the method is asked again after this long.
 	transient let APP_CONFIG_RETRY_NS : Int = 60 * 60 * 1_000_000_000;
 
+	/// Before `id` is sent its app's config: when the app has no sign-in of
+	/// its own, ask each of its canisters not asked yet which canister of the
+	/// app its `ii-derivation-origin` names. Only a canister of the same app
+	/// counts, so no app can be pointed at another's identity this way.
+	///
+	/// `#stale` when the reads were thrown away meanwhile (the app records
+	/// changed, a canister was deployed), `#failed` when a canister could not
+	/// be asked. A canister without code or without the method has no such
+	/// file: that is an answer, not a failure.
+	func readAppSignIns(id : Principal) : async* { #ok; #stale; #failed : Text } {
+		let ?key = AppRecords.appOf(appRecords, id) else return #ok;
+		if (appSignInOf(key) != null) return #ok;
+		let members = AppRecords.membersOf(appRecords, key);
+		let epoch = appSignInEpoch;
+		for (m in members.vals()) {
+			if (not Map.containsKey(appSignInRead, Principal.compare, m)) {
+				let answer = await* DomainFiles.derivationAmong(m, members, DomainFiles.GATEWAY_DOMAINS);
+				if (appSignInEpoch != epoch) return #stale;
+				switch (answer) {
+					case (#ok(named)) Map.add(appSignInRead, Principal.compare, m, named);
+					case (#err(r)) {
+						if (Bundles.refusalStatus(r.message) != #unsupported) return #failed(Principal.toText(m) # ": " # r.message);
+						Map.add(appSignInRead, Principal.compare, m, null);
+					};
+				};
+			};
+		};
+		#ok;
+	};
+
+	/// Whether the canisters of the app `key` list their origins on one of
+	/// them: the app signs in through its main canister, or a canister's own
+	/// file names another one of the app.
+	func appSignsInTogether(key : Text) : Bool {
+		if (appSignInOf(key) != null) return true;
+		Array.any<Principal>(
+			AppRecords.membersOf(appRecords, key),
+			func(m) = switch (Map.get(appSignInRead, Principal.compare, m)) {
+				case (??named) named != m;
+				case _ false;
+			}
+		);
+	};
+
 	/// `id` and the other canisters of its app that take the app's config.
 	func appSiblingsOf(id : Principal) : [Principal] {
 		let ?key = AppRecords.appOf(appRecords, id) else return [id];
@@ -1111,6 +1169,17 @@ shared actor class EngineOperator(
 			case (?k) appSignInOf(k);
 			case null null;
 		};
+		// Without a sign-in of the app's own, each canister keeps the one its
+		// own file names among the app's canisters.
+		let signInOf = func(m : Principal) : ?Principal {
+			if (signIn != null) return signIn;
+			switch (Map.get(appSignInRead, Principal.compare, m)) {
+				// One that takes no config lists nobody, whoever wrote its name
+				// there: Internet Identity would refuse the canister.
+				case (??named) if (Array.any<Principal>(members, func(c) = c == named) and (named == m or takesAppSignIn(named))) ?named else null;
+				case _ null;
+			};
+		};
 		let used = Set.empty<Text>();
 		Array.map<Principal, (Text, Bundles.CanisterConfig)>(
 			members,
@@ -1129,7 +1198,7 @@ shared actor class EngineOperator(
 					Bundles.entryOf(
 						m,
 						CanisterRegistry.domainNamesOf(canisterRegistry, m),
-						signIn,
+						signInOf(m),
 						switch (app) { case (?a) ?a.name; case null null },
 						switch (app) { case (?a) appIconUrl(a); case null null }
 					)
@@ -1183,6 +1252,7 @@ shared actor class EngineOperator(
 	/// records nothing when it answers.
 	func forgetAppConfig(id : Principal) {
 		Set.remove(appConfigQueued, Principal.compare, id);
+		Set.remove(appSignInReading, Principal.compare, id);
 		Map.remove(configStates, Principal.compare, id);
 	};
 
@@ -1199,6 +1269,30 @@ shared actor class EngineOperator(
 			if (not appConfigEligible(id)) {
 				if (Bundles.of(bundles, id) == null and not leaving(id)) queueLegacyFiles<system>(id);
 				continue drain;
+			};
+			Set.add(appSignInReading, Principal.compare, id);
+			let read = await* readAppSignIns(id);
+			// Forgotten while the read was out (`forgetAppConfig`): nothing more goes to it.
+			if (not Set.contains(appSignInReading, Principal.compare, id)) continue drain;
+			Set.remove(appSignInReading, Principal.compare, id);
+			// The read let the app change, and this canister with it.
+			if (not appConfigEligible(id)) continue drain;
+			switch (read) {
+				case (#ok) ();
+				// The app changed under the read: ask again with the canisters it has now.
+				case (#stale) {
+					if (forced) Set.add(appConfigForced, Principal.compare, id);
+					queueAppConfig<system>([id]);
+					continue drain;
+				};
+				// A canister could not be asked. Sending now would put each
+				// canister's own address over a sign-in the app may have set
+				// up, so nothing is sent: the sweep tries again.
+				case (#failed(message)) {
+					setConfigState(id, #busy, ?("could not read the app's sign-in: " # message));
+					Map.remove(appConfigSent, Principal.compare, id);
+					continue drain;
+				};
 			};
 			let arg = to_candid (appConfigOf(id));
 			if (not forced and appConfigCurrent(id)) continue drain;
@@ -1589,6 +1683,9 @@ shared actor class EngineOperator(
 	/// After a write to the app records: suites' bundles follow, and every
 	/// canister outside a bundle is sent its app's config if it changed.
 	func appRecordsChanged<system>() {
+		// Which canisters an app has decides whom a file may name.
+		Map.clear(appSignInRead);
+		appSignInEpoch += 1;
 		syncSuiteBundles<system>();
 		queueAppConfigAll<system>();
 	};
@@ -2817,7 +2914,12 @@ shared actor class EngineOperator(
 		// is not kept across an upgrade. One without the method is marked as
 		// before, and the operator keeps writing its list.
 		let signsItsAppIn = switch (AppRecords.appOf(appRecords, canisterId)) {
-			case (?key) appSignInOf(key) == ?canisterId;
+			// Its main canister, or the one another canister of the app names
+			// in its own file.
+			case (?key) appSignInOf(key) == ?canisterId or Array.any<Principal>(
+				AppRecords.membersOf(appRecords, key),
+				func(m) = m != canisterId and Map.get(appSignInRead, Principal.compare, m) == ??canisterId
+			);
 			case null false;
 		};
 		if (signsItsAppIn) {
@@ -2833,6 +2935,18 @@ shared actor class EngineOperator(
 			// dropped, so its next pass sends the config as it stands now.
 			Map.remove(appConfigSent, Principal.compare, canisterId);
 			if (appConfigEligible(canisterId)) queueAppConfig<system>([canisterId]);
+			// Joined a suite that signs in together meanwhile: that suite's
+			// config goes out again over what this send may have written.
+			switch (Bundles.of(bundles, canisterId)) {
+				case (?b) {
+					Map.remove(bundleConfigSent, Text.compare, b.name);
+					// Forced, so a pass of the suite already under way does not
+					// leave it skipped as unchanged.
+					Set.add(bundleConfigForced, Text.compare, b.name);
+					queueBundleConfig<system>([b.name]);
+				};
+				case null ();
+			};
 			if (takesConfig) return #ok(());
 		};
 		Set.add(signInCanisters, Principal.compare, canisterId);
@@ -2845,6 +2959,23 @@ shared actor class EngineOperator(
 	public shared ({ caller }) func refreshCanister(args : Types.RefreshCanisterArgs) : async Types.Result<()> {
 		if (not acl.isMember(members, caller)) return #err(#Unauthorized);
 		let ?canisterId = args.canister_id else return #err(#BadRequest("canister_id is required"));
+		// A deploy may have written another sign-in file, on a canister without
+		// a domain too: it is read again, and the canisters of its app sent
+		// what it says now.
+		Map.remove(appSignInRead, Principal.compare, canisterId);
+		appSignInEpoch += 1;
+		// A deploy may have brought certified assets with `on_config_update`.
+		Map.remove(appConfigUnsupportedAt, Principal.compare, canisterId);
+		if (AppRecords.appOf(appRecords, canisterId) != null and appConfigEligible(canisterId)) {
+			// The deploy may have deleted the files too, with the config
+			// unchanged: sent again all the same, at most once a minute.
+			// A canister with domains is forced by its own refresh below.
+			if (not CanisterRegistry.contains(canisterRegistry, canisterId) and DomainFiles.refreshDelay(Map.get(domainFileForcedAt, Principal.compare, canisterId), Time.now()) == 0) {
+				Map.add(domainFileForcedAt, Principal.compare, canisterId, Time.now());
+				Set.add(appConfigForced, Principal.compare, canisterId);
+			};
+			queueAppConfig<system>(appSiblingsOf(canisterId));
+		};
 		if (not CanisterRegistry.contains(canisterRegistry, canisterId)) return #err(#NotFound);
 		// A fresh record writes whatever the state hash says (a reinstall between the two uploads can leave a file missing
 		// behind an unchanged hash), and a write in flight records into the old one, so it cannot undo the refresh.

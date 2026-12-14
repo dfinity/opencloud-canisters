@@ -643,6 +643,29 @@ module {
 		};
 	};
 
+	/// Which of `candidates` the canister's own `ii-derivation-origin` names, as `https://<canister-id>.<host>` under one of
+	/// `hosts`, with or without a closing newline. Told from the file's hash alone: the canister reports hashes and no content, and
+	/// the content would take an HTTPS outcall. `#ok(null)` when it serves no such file or names none of them; `#err` when the
+	/// canister could not be asked, which says nothing about the file.
+	public func derivationAmong(canisterId : Principal, candidates : [Principal], hosts : [Text]) : async* {
+		#ok : ?Principal;
+		#err : Reject;
+	} {
+		let details = switch (await* detailsOf(at(canisterId), DERIVATION_ORIGIN_KEY)) {
+			case (#ok(?d)) d;
+			case (#ok(null)) return #ok(null);
+			case (#err(r)) return #err(r);
+		};
+		let ?sha = identitySha(details) else return #ok(null);
+		for (candidate in candidates.values()) {
+			for (host in hosts.values()) {
+				let origin = "https://" # Principal.toText(candidate) # "." # host;
+				if (sha256(Text.encodeUtf8(origin)) == sha or sha256(Text.encodeUtf8(origin # "\n")) == sha) return #ok(?candidate);
+			};
+		};
+		#ok(null);
+	};
+
 	/// The file from the gateway, at the first of `hosts` that serves the bytes whose sha256 the canister reports. Certified-assets
 	/// gives a canister no content, only hashes, and the hash is what makes one replica's answer trustworthy.
 	func fetch(canisterId : Principal, key : Text, hosts : [Text], sha : Blob) : async* ?Text {
