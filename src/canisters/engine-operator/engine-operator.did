@@ -457,6 +457,38 @@ type SetSuiteArgs = record {
 
 type RemoveSuiteArgs = record { key : opt text };
 
+// A canister of an app in a manifest. name is its name in icp.yaml, which
+// the app's main refers to. label is the name the app shows for it.
+type ManifestCanister = record {
+	name : opt text;
+	label : opt text;
+	canister_id : opt principal;
+};
+
+// One app of a manifest. main is the name of one of canisters.
+type ManifestApp = record {
+	key : opt text;
+	name : opt text;
+	description : opt text;
+	icon_path : opt text;
+	main : opt text;
+	canisters : opt vec ManifestCanister;
+};
+
+// sign_in is the key of one of the manifest's apps.
+type ManifestSuite = record {
+	key : opt text;
+	name : opt text;
+	sign_in : opt text;
+};
+
+// A bundle's icp_appmanifest.yaml with the ids of its deployed canisters:
+// every app, and the suite they form when there is one.
+type ApplyManifestArgs = record {
+	suite : opt ManifestSuite;
+	apps : opt vec ManifestApp;
+};
+
 // canisters: the canisters outside any app the operator keeps an entry for:
 // named alone, waiting, or taken out of an app with setApp.
 type GetAppsResult = record {
@@ -1385,6 +1417,10 @@ service : (opt InitArgs) -> {
 	// setApp on every app the suite lists or held.
 	setSuite : (SetSuiteArgs) -> (UnitResult);
 	removeSuite : (RemoveSuiteArgs) -> (UnitResult);
+	// A whole manifest in one call: every app as setApp writes it, then the
+	// suite as setSuite writes it, or nothing when any of them is refused. The
+	// same right as setApp on every app and setSuite on the suite.
+	applyManifest : (ApplyManifestArgs) -> (UnitResult);
 
 	// All-in-one node config: what a node needs to run its ic-gateway and
 	// terminate TLS. None of this touches the certified

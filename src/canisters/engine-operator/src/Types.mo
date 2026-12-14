@@ -548,6 +548,39 @@ module {
 
 	public type RemoveSuiteArgs = { key : ?Text };
 
+	/// A canister of an app in a manifest. `name` is its name in `icp.yaml`,
+	/// which the app's `main` refers to. `label_` (`label` in Candid) is the
+	/// name the app shows for it ("Frontend").
+	public type ManifestCanister = {
+		name : ?Text;
+		label_ : ?Text;
+		canister_id : ?Principal;
+	};
+
+	/// One app of a manifest. `main` is the `name` of one of `canisters`.
+	public type ManifestApp = {
+		key : ?Text;
+		name : ?Text;
+		description : ?Text;
+		icon_path : ?Text;
+		main : ?Text;
+		canisters : ?[ManifestCanister];
+	};
+
+	/// `sign_in` is the key of one of the manifest's apps.
+	public type ManifestSuite = {
+		key : ?Text;
+		name : ?Text;
+		sign_in : ?Text;
+	};
+
+	/// A bundle's `icp_appmanifest.yaml` with the ids of its deployed
+	/// canisters: every app, and the suite they form when there is one.
+	public type ApplyManifestArgs = {
+		suite : ?ManifestSuite;
+		apps : ?[ManifestApp];
+	};
+
 	/// `canisters`: the canisters outside any app the operator keeps an entry
 	/// for: named alone, waiting, or taken out of an app with `setApp`.
 	public type GetAppsResult = {

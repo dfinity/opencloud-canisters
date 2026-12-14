@@ -2014,19 +2014,8 @@ shared actor class EngineOperator(
 			caffeine_chat_url = args.caffeine_chat_url;
 			description = args.description;
 		};
-		// An app that signs in through its main canister lists every canister's
-		// domains there: certified assets would refuse more than Internet
-		// Identity reads. Asked of the app as it will be: a main canister this
-		// write takes out of a suite's bundle signs its app in afterwards. One
-		// that stays in a bundle lists at least as much there.
-		switch (args.main_canister) {
-			case (?main) if (not keepsOwnFiles(main) and not Map.containsKey(appConfigUnsupportedAt, Principal.compare, main)) {
-				let counts = Array.map<Principal, Nat>(ids, func(id) = Bundles.listedOf(id, CanisterRegistry.domainNamesOf(canisterRegistry, id)).size());
-				switch (Bundles.originsRefusal(true, counts)) {
-					case (?m) return #err(#BadRequest("the app " # key # ": " # m));
-					case null ();
-				};
-			};
+		switch (appOriginsRefusal(key, args.main_canister, ids)) {
+			case (?m) return #err(#BadRequest(m));
 			case null ();
 		};
 		let before = AppRecords.membersOf(appRecords, key);
@@ -2046,6 +2035,22 @@ shared actor class EngineOperator(
 				#ok(());
 			};
 			case (#err(m)) #err(#BadRequest(m));
+		};
+	};
+
+	/// Why the app `key` may not hold `ids` with `main` as its main canister:
+	/// an app that signs in through its main canister lists every canister's
+	/// domains there, and certified assets would refuse more than Internet
+	/// Identity reads. Asked of the app as it will be: a main canister the
+	/// write takes out of a suite's bundle signs its app in afterwards. One
+	/// that stays in a bundle lists at least as much there.
+	func appOriginsRefusal(key : Text, main : ?Principal, ids : [Principal]) : ?Text {
+		let ?m = main else return null;
+		if (keepsOwnFiles(m) or Map.containsKey(appConfigUnsupportedAt, Principal.compare, m)) return null;
+		let counts = Array.map<Principal, Nat>(ids, func(id) = Bundles.listedOf(id, CanisterRegistry.domainNamesOf(canisterRegistry, id)).size());
+		switch (Bundles.originsRefusal(true, counts)) {
+			case (?refusal) ?("the app " # key # ": " # refusal);
+			case null null;
 		};
 	};
 
@@ -2288,24 +2293,7 @@ shared actor class EngineOperator(
 			case null ();
 		};
 		if (suiteChanged(key, apps, keys)) return #err(#BadRequest("the suite changed while the operator checked it; try again"));
-		// The apps that sign in together: checked as a bundle write is, before
-		// anything is written.
-		let wanted = suiteBundleFor(key, apps, args.sign_in_app);
-		switch (args.sign_in_app, wanted) {
-			case (?s, null) if (Array.any<Text>(apps, func(a) = a == s)) {
-				return #err(#BadRequest("the sign-in app " # s # " has no canister"));
-			};
-			case _ ();
-		};
-		switch (suiteNameRefusal(key, args.sign_in_app)) {
-			case (?m) return #err(#BadRequest(m));
-			case null ();
-		};
-		switch (suiteRefusal(key, wanted, args.force_sign_in)) {
-			case (?m) return #err(#BadRequest(m));
-			case null ();
-		};
-		switch (movedSignInRefusal(key, apps, args.force_sign_in)) {
+		switch (suiteWriteRefusal(key, apps, args.sign_in_app, args.force_sign_in)) {
 			case (?m) return #err(#BadRequest(m));
 			case null ();
 		};
@@ -2313,6 +2301,178 @@ shared actor class EngineOperator(
 			case (#ok(())) {
 				settleIcons();
 				appRecordsChanged<system>();
+				#ok(());
+			};
+			case (#err(m)) #err(#BadRequest(m));
+		};
+	};
+
+	/// Why the suite `key` may not be written with `apps` and `signInApp`: the
+	/// apps that sign in together are checked as a bundle write is, before
+	/// anything is written.
+	func suiteWriteRefusal(key : Text, apps : [Text], signInApp : ?Text, force : ?Bool) : ?Text {
+		let wanted = suiteBundleFor(key, apps, signInApp);
+		switch (signInApp, wanted) {
+			case (?s, null) if (Array.any<Text>(apps, func(a) = a == s)) {
+				return ?("the sign-in app " # s # " has no canister");
+			};
+			case _ ();
+		};
+		switch (suiteNameRefusal(key, signInApp)) {
+			case (?m) return ?m;
+			case null ();
+		};
+		switch (suiteRefusal(key, wanted, force)) {
+			case (?m) return ?m;
+			case null ();
+		};
+		movedSignInRefusal(key, apps, force);
+	};
+
+	/// The apps a write of `manifest` touches: its own, the apps its canisters
+	/// leave, and the ones its suite holds now.
+	func manifestKeys(manifest : AppRecords.Manifest) : [Text] {
+		let keys = Set.empty<Text>();
+		for (app in manifest.apps.vals()) {
+			let ids = Array.map<AppRecords.Member, Principal>(app.members, func(m) = m.canister);
+			for (k in appsTouched(app.key, ids).vals()) Set.add(keys, Text.compare, k);
+		};
+		switch (manifest.suite) {
+			case (?suite) for (k in suiteKeys(suite.key, []).vals()) Set.add(keys, Text.compare, k);
+			case null ();
+		};
+		Iter.toArray(Set.values(keys));
+	};
+
+	/// Write every app of `manifest` and then its suite, as `setApp` and
+	/// `setSuite` would one after the other, or write nothing. Gives the
+	/// canisters that were in the apps before. There is no await here, so no
+	/// other call sees the records between two of the writes, and a refusal
+	/// puts back the records as they were. The suite is checked against the
+	/// apps as just written.
+	///
+	/// A field the manifest has no word for (an app's `base_url`, `open_url`,
+	/// `site_protection_secret_path` and `caffeine_chat_url`, a suite's
+	/// `base_url` and `icon_path`) keeps the value it has.
+	func writeManifest(manifest : AppRecords.Manifest, by : Principal) : {
+		#ok : [Principal];
+		#err : Text;
+	} {
+		let saved = AppRecords.clone(appRecords);
+		let before = List.empty<Principal>();
+		let now = nowNat64();
+		let refusal : ?Text = label attempt : ?Text {
+			// Asked before the apps are written: a write that takes the last
+			// canister of the suite's sign-in app drops it from the suite, and
+			// the check would then find nothing to refuse.
+			switch (manifest.suite) {
+				case (?{ key; sign_in = null }) switch (suiteRefusal(key, null, null)) {
+					case (?m) break attempt(?m);
+					case null ();
+				};
+				case _ ();
+			};
+			for (app in manifest.apps.vals()) {
+				let ids = Array.map<AppRecords.Member, Principal>(app.members, func(m) = m.canister);
+				switch (appOriginsRefusal(app.key, app.main, ids)) {
+					case (?m) break attempt(?m);
+					case null ();
+				};
+				for (c in AppRecords.membersOf(appRecords, app.key).vals()) List.add(before, c);
+				// From the copy: an earlier app of the manifest that took this app's last canister dropped its record.
+				let held = Map.get(saved.apps, Text.compare, app.key);
+				let fields : AppRecords.Fields = {
+					name = app.name;
+					base_url = Option.chain<AppRecords.App, Text>(held, func(a) = a.base_url);
+					open_url = Option.chain<AppRecords.App, Text>(held, func(a) = a.open_url);
+					icon_path = app.icon_path;
+					site_protection_secret_path = Option.chain<AppRecords.App, Text>(held, func(a) = a.site_protection_secret_path);
+					caffeine_chat_url = Option.chain<AppRecords.App, Text>(held, func(a) = a.caffeine_chat_url);
+					description = app.description;
+				};
+				switch (AppRecords.setApp(appRecords, app.key, fields, app.members, app.main, creatorOf, by, now)) {
+					case (#ok(())) ();
+					case (#err(m)) break attempt(?("the app " # app.key # ": " # m));
+				};
+			};
+			// `setApp` drops an app left with no canister, and its place in a
+			// suite with it. An app of the manifest that a later write brought
+			// back is the same app: it stays where it was, so no suite loses
+			// its sign-in app to the order the apps were written in.
+			AppRecords.keepSuites(appRecords, saved);
+			switch (manifest.suite) {
+				case (?suite) {
+					let apps = Array.map<AppRecords.ManifestApp, Text>(manifest.apps, func(a) = a.key);
+					switch (suiteWriteRefusal(suite.key, apps, suite.sign_in, null)) {
+						case (?m) break attempt(?m);
+						case null ();
+					};
+					let held = Map.get(saved.suites, Text.compare, suite.key);
+					let baseUrl = Option.chain<AppRecords.Suite, Text>(held, func(s) = s.base_url);
+					let iconPath = Option.chain<AppRecords.Suite, Text>(held, func(s) = s.icon_path);
+					switch (AppRecords.setSuite(appRecords, suite.key, suite.name, apps, baseUrl, iconPath, suite.sign_in, by, now)) {
+						case (#ok(())) ();
+						case (#err(m)) break attempt(?m);
+					};
+				};
+				case null ();
+			};
+			null;
+		};
+		switch (refusal) {
+			case (?m) {
+				AppRecords.restore(appRecords, saved);
+				#err(m);
+			};
+			case null #ok(List.toArray(before));
+		};
+	};
+
+	/// Record a whole manifest in one call: every app as `setApp` writes it,
+	/// then the suite as `setSuite` writes it, with the manifest's apps and
+	/// the sign-in app it names. Without a suite, no suite is touched. All or
+	/// nothing: when any app or the suite is refused, no record changes (see
+	/// `writeManifest`). The same right as `setApp` on every app and `setSuite`
+	/// on the suite, checked together before anything is written.
+	///
+	/// The checks read the suites' bundles as they are before the call. So a
+	/// canister that is in another suite's sign-in group now is refused here,
+	/// where `setApp` followed by `setSuite` would take it: move it out first.
+	/// A suite's sign-in app changes only through `setSuite` with
+	/// `force_sign_in`.
+	public shared ({ caller }) func applyManifest(args : Types.ApplyManifestArgs) : async Types.Result<()> {
+		// Before the engine check below, which costs the operator a call.
+		if (not acl.isMember(members, caller) and not Caffeine.isAuthorized(caller)) return #err(#Unauthorized);
+		let manifest = switch (AppRecords.manifestOf(args)) {
+			case (#ok(m)) m;
+			case (#err(m)) return #err(#BadRequest(m));
+		};
+		let ids = Array.flatten<Principal>(
+			Array.map<AppRecords.ManifestApp, [Principal]>(
+				manifest.apps,
+				func(app) = Array.map<AppRecords.Member, Principal>(app.members, func(m) = m.canister)
+			)
+		);
+		switch (await* appCanisterRefusal(ids)) {
+			case (?refusal) return refusal;
+			case null ();
+		};
+		let keys = manifestKeys(manifest);
+		switch (await* appWriteRefusal(caller, keys, ids)) {
+			case (?refusal) return refusal;
+			case null ();
+		};
+		// The awaits let a canister move into another app, or the suite take in another one, which was not checked.
+		for (k in manifestKeys(manifest).vals()) {
+			if (not Array.any<Text>(keys, func(c) = c == k)) {
+				return #err(#BadRequest("the apps changed while the operator checked them; try again"));
+			};
+		};
+		switch (writeManifest(manifest, caller)) {
+			case (#ok(before)) {
+				settleIcons();
+				appRecordsChanged<system>();
+				queueAppLeavers<system>(before);
 				#ok(());
 			};
 			case (#err(m)) #err(#BadRequest(m));

@@ -67,8 +67,8 @@ The operator has grown past the original skeleton. Today it hosts:
     "Principal names" below.
 17. **App records** (`AppRecords.mo`): which canisters form an app, its
     name, main canister, links and icon, and the suites that show apps
-    together (`getApps`, `setApp`, `setSuite`, `importAppRecords`,
-    `resolveAppRequest`). A picture `setApp` takes as an app's icon is
+    together (`getApps`, `setApp`, `setSuite`, `applyManifest`,
+    `importAppRecords`, `resolveAppRequest`). A picture `setApp` takes as an app's icon is
     served certified at `/icons/<its SHA-256 in hex>` while an app or suite
     shows it. Only PNG, JPEG and WebP, at most 64 KB: the operator's origin
     is the one agents sign in through, so it serves nothing that could run a
@@ -232,6 +232,18 @@ says which apps sign in together. It is the first step of
   which must be one of its apps and have a canister. Who may: the same right
   as `setApp` on every app the suite lists or held. An app is in one suite at
   most.
+- `applyManifest` records a bundle's whole `icp_appmanifest.yaml` in one
+  call: every app as `setApp` writes it, then the suite (when the manifest
+  has one) as `setSuite` writes it, with the manifest's apps and its
+  `sign_in` as `sign_in_app`. The rights are those of `setApp` on every app
+  and `setSuite` on the suite, checked together before any write. The writes
+  run with no await between them and a refusal puts the records back
+  (`writeManifest`), so the manifest is recorded whole or not at all. A field
+  the manifest has no word for (an app's `base_url`, a suite's `icon_path`)
+  keeps its value. The checks read the bundles as they are before the call:
+  a canister in another suite's bundle is refused until it leaves it, and a
+  new sign-in app for a suite that has one needs `setSuite` with
+  `force_sign_in`.
 - After every write to the app records (`appRecordsChanged`) and after an
   upgrade, `syncSuiteBundles` makes the bundles match: every canister of the
   suite's apps, named `<app>/<canister>` (lowercased by `Bundles.slug`),

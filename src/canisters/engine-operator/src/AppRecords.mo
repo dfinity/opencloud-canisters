@@ -45,6 +45,8 @@ module {
 
 	public let MAX_SUITES : Nat = 200;
 	public let MAX_APPS_PER_SUITE : Nat = 100;
+	/// A manifest is written in one call, which checks each canister with a call of its own.
+	public let MAX_CANISTERS_PER_MANIFEST : Nat = 100;
 
 	public let MAX_KEY_CHARS : Nat = 200;
 	public let MAX_NAME_CHARS : Nat = 100;
@@ -718,6 +720,139 @@ module {
 			state.requests.remove(c);
 		};
 		rebuild(state, touched, creatorOf, by, now);
+	};
+
+	// --- manifests ----------------------------------------------------------------------------------------------------------
+
+	public type ManifestApp = {
+		key : Text;
+		name : ?Text;
+		description : ?Text;
+		icon_path : ?Text;
+		members : [Member];
+		main : ?Principal;
+	};
+
+	public type Manifest = {
+		apps : [ManifestApp];
+		suite : ?{ key : Text; name : ?Text; sign_in : ?Text };
+	};
+
+	/// What `args` asks for, with each `main` and the suite's `sign_in` resolved, or what is wrong with it. Only what the manifest
+	/// says of itself is checked here; `setApp` and `setSuite` check each record when it is written.
+	public func manifestOf(args : Types.ApplyManifestArgs) : Outcome<Manifest> {
+		let listed = switch (args.apps) { case (?a) a; case null [] };
+		if (listed.size() == 0) return #err("the manifest lists no app");
+		if (args.suite != null and listed.size() > MAX_APPS_PER_SUITE) {
+			return #err("a suite holds at most " # MAX_APPS_PER_SUITE.toText() # " apps");
+		};
+		let apps = List.empty<ManifestApp>();
+		let keys = Set.empty<Text>();
+		let owners = Map.empty<Principal, Text>();
+		for (a in listed.values()) {
+			let key = switch (cleanText(a.key, "key", MAX_KEY_CHARS)) {
+				case (#ok(?k)) k;
+				case (#ok(null)) return #err("every app needs a key");
+				case (#err(m)) return #err(m);
+			};
+			if (keys.contains(key)) return #err("the app " # key # " is listed twice");
+			keys.add(key);
+			let canisters = switch (a.canisters) { case (?c) c; case null [] };
+			if (canisters.size() == 0) return #err("the app " # key # " lists no canister");
+			if (canisters.size() > MAX_CANISTERS_PER_APP) {
+				return #err("the app " # key # ": an app holds at most " # MAX_CANISTERS_PER_APP.toText() # " canisters");
+			};
+			let named = Map.empty<Text, Principal>();
+			let members = List.empty<Member>();
+			for (c in canisters.values()) {
+				let ?id = c.canister_id else return #err("the app " # key # ": every canister needs a canister_id");
+				switch (owners.get(id)) {
+					case (?other) {
+						return #err(if (other == key) "the app " # key # " lists " # id.toText() # " twice" else id.toText() # " is in two apps, " # other # " and " # key);
+					};
+					case null owners.add(id, key);
+				};
+				switch (cleanText(c.name, "the name of " # id.toText(), MAX_NAME_CHARS)) {
+					case (#ok(?n)) {
+						if (named.containsKey(n)) return #err("the app " # key # " names two canisters " # n);
+						named.add(n, id);
+					};
+					case (#ok(null)) ();
+					case (#err(m)) return #err(m);
+				};
+				members.add({ canister = id; name = c.label_ });
+			};
+			if (owners.size() > MAX_CANISTERS_PER_MANIFEST) {
+				return #err("a manifest lists at most " # MAX_CANISTERS_PER_MANIFEST.toText() # " canisters");
+			};
+			let main = switch (cleanText(a.main, "main", MAX_NAME_CHARS)) {
+				case (#ok(?m)) switch (named.get(m)) {
+					case (?id) ?id;
+					case null return #err("the app " # key # ": main names " # m # ", which is not one of its canisters");
+				};
+				case (#ok(null)) null;
+				case (#err(m)) return #err(m);
+			};
+			apps.add({
+				key;
+				name = a.name;
+				description = a.description;
+				icon_path = a.icon_path;
+				members = members.toArray();
+				main;
+			});
+		};
+		let suite = switch (args.suite) {
+			case (?s) {
+				let key = switch (cleanText(s.key, "the suite's key", MAX_KEY_CHARS)) {
+					case (#ok(?k)) k;
+					case (#ok(null)) return #err("the suite needs a key");
+					case (#err(m)) return #err(m);
+				};
+				let sign_in = switch (cleanText(s.sign_in, "sign_in", MAX_KEY_CHARS)) {
+					case (#ok(?k)) if (keys.contains(k)) ?k else return #err("sign_in names " # k # ", which is not one of the manifest's apps");
+					case (#ok(null)) null;
+					case (#err(m)) return #err(m);
+				};
+				?{ key; name = s.name; sign_in };
+			};
+			case null null;
+		};
+		#ok({ apps = apps.toArray(); suite });
+	};
+
+	/// A copy that later writes to `state` leave as it is. The records themselves are immutable, so the maps are all there is to copy.
+	public func clone(state : State) : State = {
+		suites = state.suites.clone();
+		apps = state.apps.clone();
+		canisters = state.canisters.clone();
+		requests = state.requests.clone();
+	};
+
+	/// Make `state` hold what `saved` holds: `state` is the one the actor keeps, so it is refilled where it stands.
+	public func restore(state : State, saved : State) {
+		state.suites.clear();
+		for ((k, v) in saved.suites.entries()) state.suites.add(k, v);
+		state.apps.clear();
+		for ((k, v) in saved.apps.entries()) state.apps.add(k, v);
+		state.canisters.clear();
+		for ((k, v) in saved.canisters.entries()) state.canisters.add(k, v);
+		state.requests.clear();
+		for ((k, v) in saved.requests.entries()) state.requests.add(k, v);
+	};
+
+	/// Put every app `state` still holds back into the suite it had in `saved`. An app that loses its last canister goes, and its
+	/// place in a suite with it; one that is written again in the same batch is the same app and keeps that place.
+	public func keepSuites(state : State, saved : State) {
+		state.suites.clear();
+		for ((key, suite) in saved.suites.entries()) {
+			let rest = suite.apps.filter(func a = state.apps.containsKey(a));
+			if (rest.size() == suite.apps.size()) {
+				state.suites.add(key, suite);
+			} else if (rest.size() > 0) {
+				state.suites.add(key, { suite with apps = rest; sign_in_app = keptSignIn(suite.sign_in_app, rest) });
+			};
+		};
 	};
 
 	// --- the import ---------------------------------------------------------------------------------------------------------

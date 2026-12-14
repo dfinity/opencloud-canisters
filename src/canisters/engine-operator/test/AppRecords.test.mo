@@ -623,4 +623,121 @@ do {
 	assert not AppRecords.iconsNamed(state).contains(hash);
 };
 
+// --- manifests ----------------------------------------------------------------------------------------------------------
+
+do {
+	type Canister = { name : ?Text; label_ : ?Text; canister_id : ?Principal };
+	let app = func(key : Text, main : ?Text, canisters : [Canister]) : {
+		key : ?Text;
+		name : ?Text;
+		description : ?Text;
+		icon_path : ?Text;
+		main : ?Text;
+		canisters : ?[Canister];
+	} = {
+		key = ?key;
+		name = ?key;
+		description = null;
+		icon_path = null;
+		main;
+		canisters = ?canisters;
+	};
+	let one = func(name : Text, id : Principal) : Canister = {
+		name = ?name;
+		label_ = ?"Frontend";
+		canister_id = ?id;
+	};
+	let errOf = func(r : AppRecords.Outcome<AppRecords.Manifest>) : Text {
+		switch (r) {
+			case (#err(m)) m;
+			case (#ok(_)) "";
+		};
+	};
+
+	// `main` and `sign_in` are resolved, keys and names trimmed, and the label is the canister's name in the app.
+	let #ok(m) = AppRecords.manifestOf({
+		suite = ?{ key = ?" sso "; name = ?"SSO"; sign_in = ?"launchpad " };
+		apps = ?[
+			app(" launchpad ", ?"web", [one("web", frontend), { name = ?"api"; label_ = ?"Backend"; canister_id = ?backend }]),
+			app("openhr", null, [{ name = null; label_ = null; canister_id = ?solo }])
+		];
+	}) else Runtime.trap("a whole manifest is taken");
+	assert m.apps.size() == 2;
+	assert m.apps[0].key == "launchpad" and m.apps[0].main == ?frontend;
+	assert m.apps[0].members == [{ canister = frontend; name = ?"Frontend" }, { canister = backend; name = ?"Backend" }];
+	assert m.apps[1].main == null;
+	assert m.suite == ?{ key = "sso"; name = ?"SSO"; sign_in = ?"launchpad" };
+
+	// Without a suite, and a suite whose apps each sign in on their own.
+	let #ok(alone) = AppRecords.manifestOf({
+		suite = null;
+		apps = ?[app("a", ?"web", [one("web", frontend)])];
+	}) else Runtime.trap("no suite is fine");
+	assert alone.suite == null;
+	let #ok(grouped) = AppRecords.manifestOf({
+		suite = ?{ key = ?"s"; name = null; sign_in = null };
+		apps = ?[app("a", ?"web", [one("web", frontend)])];
+	}) else Runtime.trap("a suite needs no sign-in app");
+	assert grouped.suite == ?{ key = "s"; name = null; sign_in = null };
+
+	assert errOf(AppRecords.manifestOf({ suite = null; apps = null })) == "the manifest lists no app";
+	assert errOf(AppRecords.manifestOf({ suite = null; apps = ?[] })) == "the manifest lists no app";
+	assert errOf(AppRecords.manifestOf({ suite = null; apps = ?[{ app("a", null, [one("web", frontend)]) with key = ?"  " }] })) == "every app needs a key";
+	assert errOf(AppRecords.manifestOf({ suite = null; apps = ?[app("a", null, [])] })) == "the app a lists no canister";
+	assert errOf(AppRecords.manifestOf({ suite = null; apps = ?[app("a", null, [one("web", frontend)]), app("a ", null, [one("web", backend)])] })) == "the app a is listed twice";
+	assert errOf(AppRecords.manifestOf({ suite = null; apps = ?[app("a", null, [{ name = ?"web"; label_ = null; canister_id = null }])] })) == "the app a: every canister needs a canister_id";
+	assert errOf(AppRecords.manifestOf({ suite = null; apps = ?[app("a", null, [one("web", frontend)]), app("b", null, [one("web", frontend)])] })) == frontend.toText() # " is in two apps, a and b";
+	assert errOf(AppRecords.manifestOf({ suite = null; apps = ?[app("a", null, [one("web", frontend), one("api", frontend)])] })) == "the app a lists " # frontend.toText() # " twice";
+	assert errOf(AppRecords.manifestOf({ suite = null; apps = ?[app("a", null, [one("web", frontend), one("web", backend)])] })) == "the app a names two canisters web";
+	assert errOf(AppRecords.manifestOf({ suite = null; apps = ?[app("a", ?"api", [one("web", frontend)])] })) == "the app a: main names api, which is not one of its canisters";
+	// A name in another app is not this app's.
+	assert isErr(AppRecords.manifestOf({ suite = null; apps = ?[app("a", ?"web", [one("web", frontend)]), app("b", ?"web", [one("api", backend)])] }));
+	assert errOf(AppRecords.manifestOf({ suite = ?{ key = null; name = ?"S"; sign_in = ?"a" }; apps = ?[app("a", null, [one("web", frontend)])] })) == "the suite needs a key";
+	assert errOf(AppRecords.manifestOf({ suite = ?{ key = ?"s"; name = null; sign_in = ?"b" }; apps = ?[app("a", null, [one("web", frontend)])] })) == "sign_in names b, which is not one of the manifest's apps";
+
+	// More canisters than one call checks.
+	let many = Array.tabulate<Canister>(
+		AppRecords.MAX_CANISTERS_PER_APP,
+		func(i) = {
+			name = null;
+			label_ = null;
+			canister_id = ?Principal.fromBlob(Blob.fromArray([3, Nat8.fromNat(i)]));
+		}
+	);
+	let more = Array.tabulate<Canister>(
+		AppRecords.MAX_CANISTERS_PER_APP,
+		func(i) = {
+			name = null;
+			label_ = null;
+			canister_id = ?Principal.fromBlob(Blob.fromArray([4, Nat8.fromNat(i)]));
+		}
+	);
+	assert not isErr(AppRecords.manifestOf({ suite = null; apps = ?[app("a", null, many), app("b", null, more)] }));
+	assert errOf(AppRecords.manifestOf({ suite = null; apps = ?[app("a", null, many), app("b", null, more), app("c", null, [one("web", frontend)])] })) == "a manifest lists at most 100 canisters";
+
+	// A copy is untouched by later writes, and `restore` puts it back into the same state.
+	let state = AppRecords.empty();
+	assert AppRecords.setApp(state, "HR", noFieldsFor("HR"), [{ canister = frontend; name = ?"Frontend" }], ?frontend, noCreator, alice, 1) == #ok(());
+	assert AppRecords.setSuite(state, "suite", null, ["HR"], null, null, ?"HR", alice, 1) == #ok(());
+	let saved = AppRecords.clone(state);
+	assert AppRecords.setApp(state, "Mail", noFieldsFor("Mail"), [{ canister = frontend; name = ?"Moved" }, { canister = solo; name = null }], ?solo, noCreator, bob, 2) == #ok(());
+	// HR lost its only canister, so it went, and its suite with it.
+	assert state.apps.get("HR") == null and state.suites.size() == 0;
+	assert saved.apps.containsKey("HR") and saved.suites.size() == 1 and AppRecords.membersOf(saved, "HR") == [frontend];
+	// HR written again is the same app: it is back in its suite, as the suite's sign-in app.
+	assert AppRecords.setApp(state, "HR", noFieldsFor("HR"), [{ canister = backend; name = null }], ?backend, noCreator, bob, 3) == #ok(());
+	assert AppRecords.suiteOf(state, "HR") == null;
+	AppRecords.keepSuites(state, saved);
+	assert state.suites.get("suite") == saved.suites.get("suite");
+	// An app that stays gone leaves the suite, and a suite left empty goes.
+	assert AppRecords.removeApp(state, "HR");
+	AppRecords.keepSuites(state, saved);
+	assert state.suites.size() == 0;
+	AppRecords.restore(state, saved);
+	assert AppRecords.view(state) == AppRecords.view(saved);
+	assert state.apps.get("Mail") == null and AppRecords.appOf(state, solo) == null;
+	assert AppRecords.membersOf(state, "HR") == [frontend];
+	assert AppRecords.suiteOf(state, "HR") == ?"suite";
+};
+
 Debug.print("APP RECORDS OK");
