@@ -260,6 +260,22 @@ says which apps sign in together. It is the first step of
   canisters, their domains (every domain each holds now, whoever gave it) and
   how each took the last config; `pushSuiteConfig` sends one again, with the
   right of `setSuite`.
+- `listActivity` (any member) lists what the operator did to the engine's
+  canisters, newest first: each `on_config_update` it sent, to an app's
+  canister or a suite's (what sent it, the `derivation_origin` and domains of
+  the canister's own entry, and whether the canister applied it, was busy, has
+  no such method or failed, with the canister's message), a config held back
+  because a canister of the app could not be asked where the app signs in,
+  the `.well-known` files the operator wrote itself on a canister without
+  `on_config_update` (or why the write failed), each time the operator added
+  itself to a canister's controllers to do either, the `addCanisterDomain`,
+  `removeCanisterDomain`, `setPlatformDomains`, `setApp`, `removeApp`,
+  `setSuite`, `removeSuite` and `applyManifest` calls that changed something
+  (who called, which app and suite keys), and every `setSignInCanister` call
+  an owner or admin made (marked, unmarked, or left as it was and why). An
+  entry holds a canister id, the caller and one line of at most 300
+  characters, never a payload. It is a ring of the most recent 500 entries
+  (`ActivityLog.mo`), kept in memory only: an upgrade empties it.
 - `suiteMember` answers the calling canister whether another principal is in
   its suite, `suitePeers` gives it its suite (names, ids, domains, and the id
   of the sign-in canister), and `resolve` gives any caller, anonymous

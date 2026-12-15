@@ -624,6 +624,42 @@ module {
 
 	public type GetSuiteConfigsResult = { suites : ?[SuiteConfigView] };
 
+	/// What an entry of the activity log is about (`ActivityLog.Kind`).
+	public type ActivityKind = {
+		#configSent;
+		#domainAdded;
+		#domainRemoved;
+		#platformDomainsSet;
+		#signInCanisterSet;
+		#appSet;
+		#appRemoved;
+		#suiteSet;
+		#suiteRemoved;
+		#manifestApplied;
+		#signInReadFailed;
+		#controllerJoined;
+		#filesWritten;
+	};
+
+	/// One thing the operator did: when (nanoseconds), to which canister when
+	/// it concerns one, for which caller (`null` on the operator's own
+	/// timers), and a line of detail. `id` grows by one per entry and starts
+	/// again at zero after an upgrade.
+	public type ActivityEntry = {
+		id : ?Nat;
+		at : ?Int;
+		kind : ?ActivityKind;
+		canister_id : ?Principal;
+		caller : ?Principal;
+		detail : ?Text;
+	};
+
+	/// `listActivity` argument: newest first, at most `limit` entries (100
+	/// when null), older than `before_id` when given.
+	public type ListActivityArgs = { before_id : ?Nat; limit : ?Nat };
+
+	public type ListActivityResult = { entries : ?[ActivityEntry] };
+
 	public type SuiteMemberArgs = { canister_id : ?Principal };
 
 	public type SuiteMemberResult = { member : ?Bool };

@@ -338,6 +338,42 @@ type GetSuiteConfigsResult = record { suites : opt vec SuiteConfigView };
 
 type GetSuiteConfigsResponse = variant { ok : GetSuiteConfigsResult; err : Error };
 
+// What an entry of the activity log is about.
+type ActivityKind = variant {
+	configSent;
+	domainAdded;
+	domainRemoved;
+	platformDomainsSet;
+	signInCanisterSet;
+	appSet;
+	appRemoved;
+	suiteSet;
+	suiteRemoved;
+	manifestApplied;
+	signInReadFailed;
+	controllerJoined;
+	filesWritten;
+};
+
+// One thing the operator did: when (nanoseconds), to which canister when it
+// concerns one, for which caller (null on the operator's own timers), and a
+// line of detail. id grows by one per entry and starts again at zero after an
+// upgrade.
+type ActivityEntry = record {
+	id : opt nat;
+	at : opt int;
+	kind : opt ActivityKind;
+	canister_id : opt principal;
+	caller : opt principal;
+	detail : opt text;
+};
+
+// Newest first, at most limit entries (100 when null), older than before_id
+// when given.
+type ListActivityArgs = record { before_id : opt nat; limit : opt nat };
+type ListActivityResult = record { entries : opt vec ActivityEntry };
+type ListActivityResponse = variant { ok : ListActivityResult; err : Error };
+
 type SuiteMemberArgs = record { canister_id : opt principal };
 
 type SuiteMemberResult = record { member : opt bool };
@@ -1395,6 +1431,13 @@ service : (opt InitArgs) -> {
 	suiteMember : (SuiteMemberArgs) -> (SuiteMemberResult) query;
 	suitePeers : () -> (SuitePeersResult) query;
 	resolve : (ResolveArgs) -> (ResolveResult) query;
+
+	// What the operator did to the engine's canisters: the configs it sent
+	// and how each canister took them, the files it wrote itself, the
+	// controllers it joined, and the domain, sign-in, app, suite and manifest
+	// changes behind them. The most recent 500 since the last upgrade. Any
+	// member.
+	listActivity : (ListActivityArgs) -> (ListActivityResponse) query;
 	canisterOfDomain : (CanisterOfDomainArgs) -> (CanisterOfDomainResult) query;
 	signInOf : (SignInOfArgs) -> (SignInOfResult) query;
 	domainsOfCanister : (DomainsOfCanisterArgs) -> (DomainsOfCanisterResult) query;

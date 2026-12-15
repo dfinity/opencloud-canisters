@@ -456,7 +456,9 @@ module {
 
 	/// The upload of each file after the first goes only while the state hash is still the one the last upload left: a deploy
 	/// that lands between two uploads would otherwise have the later one replace what it shipped with an older merge.
-	func writeFiles(canister : AssetCanister, files : [UploadAssetArguments]) : async* {
+	///
+	/// `uploaded` is told the key of each file the canister took, so a batch that stops halfway still says what it wrote.
+	func writeFiles(canister : AssetCanister, files : [UploadAssetArguments], uploaded : Text -> ()) : async* {
 		#ok : ?Blob;
 		#err : Reject;
 		#moved;
@@ -469,6 +471,7 @@ module {
 					case null ();
 				};
 				last := ?(await (with timeout = CALL_TIMEOUT_SECONDS) canister.upload_asset(f));
+				uploaded(f.key);
 			} catch (e) {
 				return #err(rejectOf(e));
 			};
@@ -546,7 +549,8 @@ module {
 	/// Holds the canister in `locks` from the read to the check, so a relayed `update_settings` can't land in between. A change made straight
 	/// on the management canister still can: the history shows it, and the operator puts back what its write replaced (checking each write back the same way) rather than keep a list
 	/// read before it.
-	public func becomeController(canister : AssetCanister, canisterId : Principal, selfId : Principal, locks : Proxy.Locks) : async* {
+	/// `joined` is called when the operator's write of the list went through, before the checks of it, and not when it was on the list already.
+	public func becomeController(canister : AssetCanister, canisterId : Principal, selfId : Principal, locks : Proxy.Locks, joined : () -> ()) : async* {
 		#ok;
 		#err : Status;
 	} {
@@ -564,7 +568,7 @@ module {
 			if (Array.any<Principal>(read.controllers, func(c) = c == selfId)) return #ok;
 			let written = Array.concat<Principal>(read.controllers, [selfId]);
 			switch (await* Management.setControllers(canisterId, written)) {
-				case (#ok(())) ();
+				case (#ok(())) joined();
 				case (#err(e)) return #err(cannotJoin(e));
 			};
 			// Each write back is checked like the first: it too can land after a change it then replaces.
@@ -797,6 +801,8 @@ module {
 		fetchHosts : [Text];
 		/// The domains a canister address is spelled with.
 		addressHosts : [Text];
+		/// Called when the pass added the operator to the canister's controllers.
+		joinedControllers : () -> ();
 	};
 
 	public type Result = {
@@ -805,6 +811,8 @@ module {
 		derivation : ?Derivation;
 		/// The claimants the app's own list names, when this pass read it.
 		consented : ?[Principal];
+		/// The keys of the files this pass uploaded.
+		written : [Text];
 	};
 
 	func merged(want : Want, shipped : [Text]) : [Text] = merge(kept(want, shipped), want.entries(shipped));
@@ -814,7 +822,11 @@ module {
 		let canister = at(canisterId);
 		var derivation : ?Derivation = null;
 		var consented : ?[Principal] = null;
-		func result(outcome : Outcome) : Result = { outcome; derivation; consented };
+		var written : [Text] = [];
+		func uploaded(key : Text) {
+			written := Array.concat(written, [key]);
+		};
+		func result(outcome : Outcome) : Result = { outcome; derivation; consented; written };
 
 		if (s.status == #unsupported) {
 			switch (s.checkedAt) {
@@ -923,20 +935,20 @@ module {
 				};
 				putRecord(records, canisterId, pending);
 			};
-			var written = await* writeFiles(canister, uploads);
-			switch (written) {
+			var wrote = await* writeFiles(canister, uploads, uploaded);
+			switch (wrote) {
 				case (#err(r)) if (isUnauthorized(r.message)) {
-					switch (await* becomeController(canister, canisterId, selfId, locks)) {
+					switch (await* becomeController(canister, canisterId, selfId, locks, pass.joinedControllers)) {
 						case (#ok) {
 							switch (await* unchangedSince()) { case (?o) return result(o); case null () };
-							written := await* writeFiles(canister, uploads);
+							wrote := await* writeFiles(canister, uploads, uploaded);
 						};
 						case (#err(status)) return result(finish(s, status));
 					};
 				};
 				case (#ok(_) or #moved) ();
 			};
-			last := switch (written) {
+			last := switch (wrote) {
 				case (#ok(l)) l;
 				case (#err(r)) {
 					// An upload with no clear answer may have landed, so what the canister serves is unknown.

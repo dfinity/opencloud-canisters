@@ -35,6 +35,7 @@ import AppRecords "./AppRecords";
 import Bundles "./Bundles";
 import ApiDoc "./ApiDoc";
 import Actions "./Actions";
+import ActivityLog "./ActivityLog";
 import Caffeine "./Caffeine";
 import CanisterRegistry "./CanisterRegistry";
 import DnsApi "./DnsApi";
@@ -248,6 +249,9 @@ shared actor class EngineOperator(
 	// How each canister took the last config sent to it: a bundle's, or its
 	// app's (`on_config_update` outside a bundle).
 	transient let configStates = Map.empty<Principal, Types.ConfigState>();
+	// Transient like the queues above: an upgrade starts it empty, and the
+	// configs the operator sends again afterwards are the first entries.
+	transient let activityLog = ActivityLog.empty();
 	// --- app config: `on_config_update` for a canister outside a bundle ---
 	transient let appConfigQueue = Queue.empty<Principal>();
 	transient let appConfigQueued = Set.empty<Principal>();
@@ -1289,15 +1293,24 @@ shared actor class EngineOperator(
 				// canister's own address over a sign-in the app may have set
 				// up, so nothing is sent: the sweep tries again.
 				case (#failed(message)) {
-					setConfigState(id, #busy, ?("could not read the app's sign-in: " # message));
+					let note = "could not read the app's sign-in: " # message;
+					// The sweep asks again every period: one entry per failure, not one per try.
+					let known = switch (Map.get(configStates, Principal.compare, id)) {
+						case (?state) state.message == ?note;
+						case null false;
+					};
+					if (not known) logActivity(#signInReadFailed, ?id, null, message # "; its app's config was not sent");
+					setConfigState(id, #busy, ?note);
 					Map.remove(appConfigSent, Principal.compare, id);
 					continue drain;
 				};
 			};
-			let arg = to_candid (appConfigOf(id));
+			let config = appConfigOf(id);
+			let arg = to_candid (config);
 			if (not forced and appConfigCurrent(id)) continue drain;
 			setConfigState(id, #pending, null);
 			let refused = await* sendConfig(id, arg);
+			logConfigSent(id, "app", null, config, refused);
 			// Joined a bundle, or became part of a sign-in link, meanwhile: the
 			// bundle or the operator's own files take it from here.
 			if (Bundles.of(bundles, id) != null) continue drain;
@@ -1400,7 +1413,8 @@ shared actor class EngineOperator(
 		switch (first) {
 			case (?message) if (DomainFiles.isUnauthorized(message)) {
 				let canister : DomainFiles.AssetCanister = actor (Principal.toText(id));
-				switch (await* DomainFiles.becomeController(canister, id, selfId, proxyLocks)) {
+				let joined = func() = logActivity(#controllerJoined, ?id, null, "to send it its config");
+				switch (await* DomainFiles.becomeController(canister, id, selfId, proxyLocks, joined)) {
 					case (#ok) return await* call();
 					case (#err(_)) return first;
 				};
@@ -1426,6 +1440,33 @@ shared actor class EngineOperator(
 
 	func setConfigState(id : Principal, status : Types.ConfigStatus, message : ?Text) {
 		Map.add(configStates, Principal.compare, id, { status = ?status; message; at = ?Time.now() });
+	};
+
+	func logActivity(kind : ActivityLog.Kind, canisterId : ?Principal, caller : ?Principal, detail : Text) {
+		ActivityLog.record(activityLog, Time.now(), kind, canisterId, caller, detail);
+	};
+
+	/// Log one `on_config_update` call on `id`: `source` is what sent it,
+	/// `caller` who asked for it (`null` on a timer), `refused` what
+	/// `sendConfig` answered.
+	func logConfigSent(id : Principal, source : Text, caller : ?Principal, config : Bundles.ConfigUpdate, refused : ?Text) {
+		let result = switch (refused) {
+			case null "applied";
+			case (?m) switch (Bundles.refusalStatus(m)) {
+				case (#unsupported) "unsupported";
+				case (#busy) "busy";
+				case (#failed) "failed";
+			};
+		};
+		let own = Option.map<(Text, Bundles.CanisterConfig), { derivation_origin : ?Text; domains : [Text] }>(
+			Array.find<(Text, Bundles.CanisterConfig)>(config, func((_, c)) = c.canister_id == id),
+			func((_, c)) = { derivation_origin = c.derivation_origin; domains = c.domains }
+		);
+		logActivity(#configSent, ?id, caller, ActivityLog.configDetail(source, result, refused, own));
+	};
+
+	func textOf(id : ?Principal) : Text {
+		switch (id) { case (?p) Principal.toText(p); case null "none" };
 	};
 
 	/// What every canister of `b` is sent: domains as they stand, and the name
@@ -1475,9 +1516,11 @@ shared actor class EngineOperator(
 					Set.remove(bundleConfigLeavers, Principal.compare, id);
 					// Joined a bundle again since: that bundle's config reaches it.
 					if (Bundles.of(bundles, id) != null) continue drain;
-					let arg = to_candid (Bundles.leaverConfig(id, CanisterRegistry.domainNamesOf(canisterRegistry, id)));
+					let config = Bundles.leaverConfig(id, CanisterRegistry.domainNamesOf(canisterRegistry, id));
+					let arg = to_candid (config);
 					Set.add(bundleConfigLeaverInFlight, Principal.compare, id);
 					let refused = await* sendConfig(id, arg);
+					logConfigSent(id, "left its suite: own", null, config, refused);
 					Set.remove(bundleConfigLeaverInFlight, Principal.compare, id);
 					if (Bundles.of(bundles, id) != null) continue drain;
 					switch (refused) {
@@ -1512,13 +1555,15 @@ shared actor class EngineOperator(
 				Map.remove(bundleConfigSent, Text.compare, name);
 				continue drain;
 			};
-			let arg = to_candid (bundleConfig(b));
+			let config = bundleConfig(b);
+			let arg = to_candid (config);
 			if (not forced and Map.get(bundleConfigSent, Text.compare, name) == ?arg and bundleConfigSettled(b)) continue drain;
 			var allTook = true;
 			for (c in b.canisters.vals()) {
 				let id = c.canister_id;
 				setConfigState(id, #pending, null);
 				let refused = await* sendConfig(id, arg);
+				logConfigSent(id, "suite " # Option.get(suiteKeyOf(name), name), null, config, refused);
 				switch (refused) {
 					case null setConfigState(id, #applied, null);
 					case (?message) {
@@ -1733,6 +1778,28 @@ shared actor class EngineOperator(
 					suite = suiteKeyOf(b.name);
 					sign_in = Bundles.signInOf(b);
 					canisters = ?suiteCanisters(b);
+				}
+			);
+		});
+	};
+
+	/// What the operator did to the engine's canisters, newest first: the
+	/// configs it sent and how each canister took them, the files it wrote
+	/// itself, the controllers it joined, and the domain, sign-in, app, suite
+	/// and manifest changes behind them. The most recent
+	/// `ActivityLog.CAPACITY` since the last upgrade. Members.
+	public shared query ({ caller }) func listActivity(args : Types.ListActivityArgs) : async Types.Result<Types.ListActivityResult> {
+		if (not acl.isMember(members, caller)) return #err(#Unauthorized);
+		#ok({
+			entries = ?Array.map<ActivityLog.Entry, Types.ActivityEntry>(
+				ActivityLog.page(activityLog, args.before_id, args.limit),
+				func(e) = {
+					id = ?e.id;
+					at = ?e.at;
+					kind = ?e.kind;
+					canister_id = e.canister_id;
+					caller = e.caller;
+					detail = ?e.detail;
 				}
 			);
 		});
@@ -2030,6 +2097,7 @@ shared actor class EngineOperator(
 					case null ();
 				};
 				settleIcons();
+				logActivity(#appSet, args.main_canister, ?caller, "app " # key # "; main canister " # textOf(args.main_canister) # "; canisters " # ActivityLog.listOf(Array.map<Principal, Text>(ids, Principal.toText)));
 				appRecordsChanged<system>();
 				queueAppLeavers<system>(before);
 				#ok(());
@@ -2121,7 +2189,12 @@ shared actor class EngineOperator(
 			case null ();
 		};
 		let before = AppRecords.membersOf(appRecords, key);
-		ignore AppRecords.removeApp(appRecords, key);
+		let main = switch (Map.get(appRecords.apps, Text.compare, key)) {
+			case (?app) app.main_canister;
+			case null null;
+		};
+		// False when another call removed it during the checks above: that call logged it.
+		if (AppRecords.removeApp(appRecords, key)) logActivity(#appRemoved, main, ?caller, "app " # key # "; main canister was " # textOf(main));
 		settleIcons();
 		appRecordsChanged<system>();
 		queueAppLeavers<system>(before);
@@ -2300,6 +2373,7 @@ shared actor class EngineOperator(
 		switch (AppRecords.setSuite(appRecords, key, args.name, apps, args.base_url, args.icon_path, args.sign_in_app, caller, nowNat64())) {
 			case (#ok(())) {
 				settleIcons();
+				logActivity(#suiteSet, null, ?caller, "suite " # key # "; sign-in app " # Option.get(args.sign_in_app, "none") # "; apps " # ActivityLog.listOf(apps));
 				appRecordsChanged<system>();
 				#ok(());
 			};
@@ -2471,6 +2545,17 @@ shared actor class EngineOperator(
 		switch (writeManifest(manifest, caller)) {
 			case (#ok(before)) {
 				settleIcons();
+				logActivity(
+					#manifestApplied,
+					null,
+					?caller,
+					"apps " # ActivityLog.listOf(Array.map<AppRecords.ManifestApp, Text>(manifest.apps, func(a) = a.key)) # (
+						switch (manifest.suite) {
+							case (?suite) "; suite " # suite.key # "; sign-in app " # Option.get(suite.sign_in, "none");
+							case null "; no suite";
+						}
+					)
+				);
 				appRecordsChanged<system>();
 				queueAppLeavers<system>(before);
 				#ok(());
@@ -2495,7 +2580,12 @@ shared actor class EngineOperator(
 			case null ();
 		};
 		if (suiteChanged(key, [], keys)) return #err(#BadRequest("the suite changed while the operator checked it; try again"));
-		ignore AppRecords.removeSuite(appRecords, key);
+		let signInApp = switch (Map.get(appRecords.suites, Text.compare, key)) {
+			case (?suite) suite.sign_in_app;
+			case null null;
+		};
+		// False when another call removed it during the checks above: that call logged it.
+		if (AppRecords.removeSuite(appRecords, key)) logActivity(#suiteRemoved, null, ?caller, "suite " # key # "; sign-in app was " # Option.get(signInApp, "none"));
 		settleIcons();
 		appRecordsChanged<system>();
 		#ok(());
@@ -2961,7 +3051,10 @@ shared actor class EngineOperator(
 		};
 		switch (CanisterRegistry.addOwnerDomain(canisterRegistry, canisterId, domain)) {
 			case (#ok(changed)) {
-				if (changed) queueDomainFiles<system>(withLogins([canisterId]));
+				if (changed) {
+					logActivity(#domainAdded, ?canisterId, ?caller, domain);
+					queueDomainFiles<system>(withLogins([canisterId]));
+				};
 				#ok(());
 			};
 			case (#err(message)) #err(#BadRequest(message));
@@ -2980,7 +3073,10 @@ shared actor class EngineOperator(
 		};
 		switch (CanisterRegistry.removeOwnerDomain(canisterRegistry, canisterId, Text.toLower(raw))) {
 			case (#ok(changed)) {
-				if (changed) queueDomainFiles<system>(withLogins([canisterId]));
+				if (changed) {
+					logActivity(#domainRemoved, ?canisterId, ?caller, Text.toLower(raw));
+					queueDomainFiles<system>(withLogins([canisterId]));
+				};
 				#ok(());
 			};
 			case (#err(message)) #err(#BadRequest(message));
@@ -3023,6 +3119,10 @@ shared actor class EngineOperator(
 			case null ();
 		};
 		let outcome = CanisterRegistry.setPlatformDomains(canisterRegistry, List.toArray(normalized), pinned);
+		for (id in outcome.changed.values()) {
+			logActivity(#platformDomainsSet, ?id, ?caller, "domains now " # ActivityLog.listOf(CanisterRegistry.domainNamesOf(canisterRegistry, id)));
+		};
+		if (outcome.refused.size() > 0) logActivity(#platformDomainsSet, null, ?caller, "left out: " # Text.join(outcome.refused.values(), "; "));
 		// A refused set may still have taken names away, and the files must follow: the canisters that lost a name, and the lists
 		// they sign in through, first.
 		queueDomainFiles<system>(withLogins(outcome.changed));
@@ -3039,30 +3139,53 @@ shared actor class EngineOperator(
 		let ?canisterId = args.canister_id else return #err(#BadRequest("canister_id is required"));
 		let ?enabled = args.enabled else return #err(#BadRequest("enabled is required"));
 		if (canisterId == selfId) return #err(#BadRequest("the operator is not an app canister"));
+		// A refusal changes nothing, so it says how the canister stands, which may be marked from an earlier call.
+		let leftUnmarked = func(why : Text) = logActivity(
+			#signInCanisterSet,
+			?canisterId,
+			?caller,
+			(if (Set.contains(signInCanisters, Principal.compare, canisterId)) "left marked: " else "left unmarked: ") # why
+		);
 		if (not enabled) {
 			if (Set.contains(signInCanisters, Principal.compare, canisterId)) {
 				Set.remove(signInCanisters, Principal.compare, canisterId);
+				logActivity(#signInCanisterSet, ?canisterId, ?caller, "unmarked");
 				// Its standing changed: its next pass must not take the unchanged-files shortcut.
 				readAgain(canisterId);
 				// The apps linked through its list look again; one that names it in its own file stays.
 				for (m in claimantsOf(canisterId).values()) readAgain(m);
 				queueDomainFiles<system>(Array.concat(claimantsOf(canisterId), [canisterId]));
-			};
+			} else leftUnmarked("it was not marked");
 			return #ok(());
 		};
-		if (protectedApi.contains(protectedCanisters, canisterId)) return protectedRefusal();
+		if (protectedApi.contains(protectedCanisters, canisterId)) {
+			leftUnmarked("a protected canister changes only through proposals");
+			return protectedRefusal();
+		};
 		if (not CanisterRegistry.contains(canisterRegistry, canisterId)) {
 			switch (await EngineCallers.verify(engineCallers, canisterId, Prim.canisterSubnet())) {
 				case (#sameEngine) ();
-				case (#other) return #err(#BadRequest(Principal.toText(canisterId) # " is not a canister on this engine"));
-				case (#unknown(message)) return #err(#Internal("could not check the canister: " # message));
+				case (#other) {
+					leftUnmarked("it is not a canister on this engine");
+					return #err(#BadRequest(Principal.toText(canisterId) # " is not a canister on this engine"));
+				};
+				case (#unknown(message)) {
+					leftUnmarked("could not check the canister: " # message);
+					return #err(#Internal("could not check the canister: " # message));
+				};
 			};
 			// Again: the role or the protection may have changed during the await.
 			if (not canManageCanisterDomains(caller)) return #err(#Unauthorized);
-			if (protectedApi.contains(protectedCanisters, canisterId)) return protectedRefusal();
+			if (protectedApi.contains(protectedCanisters, canisterId)) {
+				leftUnmarked("a protected canister changes only through proposals");
+				return protectedRefusal();
+			};
 			switch (CanisterRegistry.ensure(canisterRegistry, canisterId)) {
 				case (#ok(_)) ();
-				case (#err(message)) return #err(#BadRequest(message));
+				case (#err(message)) {
+					leftUnmarked(message);
+					return #err(#BadRequest(message));
+				};
 			};
 		};
 		// The canisters of an app sign in through its main canister by the
@@ -3083,13 +3206,19 @@ shared actor class EngineOperator(
 			case null false;
 		};
 		if (signsItsAppIn) {
-			let takesConfig = switch (await* sendConfig(canisterId, to_candid (appConfigOf(canisterId)))) {
+			let config = appConfigOf(canisterId);
+			let refused = await* sendConfig(canisterId, to_candid (config));
+			logConfigSent(canisterId, "app (asked by setSignInCanister)", ?caller, config, refused);
+			let takesConfig = switch (refused) {
 				case null true;
 				case (?message) Bundles.refusalStatus(message) != #unsupported;
 			};
 			// Again: the role or the protection may have changed during the await.
 			if (not canManageCanisterDomains(caller)) return #err(#Unauthorized);
-			if (protectedApi.contains(protectedCanisters, canisterId)) return protectedRefusal();
+			if (protectedApi.contains(protectedCanisters, canisterId)) {
+				leftUnmarked("a protected canister changes only through proposals");
+				return protectedRefusal();
+			};
 			// The app may have changed while the call was out, and this send
 			// went outside the queue: what the queue remembers having sent is
 			// dropped, so its next pass sends the config as it stands now.
@@ -3107,8 +3236,12 @@ shared actor class EngineOperator(
 				};
 				case null ();
 			};
-			if (takesConfig) return #ok(());
+			if (takesConfig) {
+				leftUnmarked("its app signs in through it by the app's config");
+				return #ok(());
+			};
 		};
+		logActivity(#signInCanisterSet, ?canisterId, ?caller, if (Set.contains(signInCanisters, Principal.compare, canisterId)) "marked (it already was)" else "marked");
 		Set.add(signInCanisters, Principal.compare, canisterId);
 		readAgain(canisterId);
 		queueDomainFiles<system>([canisterId]);
@@ -3633,6 +3766,7 @@ shared actor class EngineOperator(
 			let listBefore = listOf(id);
 			let eligibleBefore = Map.get(listEligible, Principal.compare, id);
 			let bundlesBefore = bundleChanges;
+			let statusBefore = s.status;
 			let result = await* DomainFiles.sync(
 				id,
 				selfId,
@@ -3658,9 +3792,16 @@ shared actor class EngineOperator(
 					};
 					fetchHosts = fetchHosts();
 					addressHosts = addressHosts();
+					joinedControllers = func() = logActivity(#controllerJoined, ?id, null, "to write its files");
 				}
 			);
 			endDomainFilePass();
+			if (result.written.size() > 0) logActivity(#filesWritten, ?id, null, ActivityLog.listOf(result.written));
+			// A failure the sweep meets again at every pass is logged once.
+			switch (s.status) {
+				case (#failed(message)) if (s.status != statusBefore) logActivity(#filesWritten, ?id, null, "failed (" # message # ")");
+				case _ ();
+			};
 			if (result.outcome == #gone) {
 				forgetCanister<system>(id);
 				continue drain;
