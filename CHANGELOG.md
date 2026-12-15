@@ -4,6 +4,10 @@ Which canisters each OpenCloud release changed, newest first. A canister changed
 
 Each sync writes this file again from the history of this repository.
 
+## v0.30.50 (2026-12-15)
+
+No canister changed.
+
 ## v0.30.49 (2026-12-15)
 
 No canister changed.
