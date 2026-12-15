@@ -232,6 +232,14 @@ says which apps sign in together. It is the first step of
   which must be one of its apps and have a canister. Who may: the same right
   as `setApp` on every app the suite lists or held. An app is in one suite at
   most.
+- `subdomain` (on `setSuite`, and on the suite of `applyManifest`; stable
+  since the `AddSuiteSubdomain` migration) says the suite's apps want a
+  platform subdomain each. The operator only records it and gives it back in
+  `getApps`: platform subdomains are the backend's, which reads the switch
+  there, builds the names and sends them with `setPlatformDomains` (see
+  [`docs/ai/backend/custom-domains.md`](../../../docs/ai/backend/custom-domains.md)).
+  Left out is `false`, on both calls, so a write that does not repeat it
+  turns it off.
 - `applyManifest` records a bundle's whole `icp_appmanifest.yaml` in one
   call: every app as `setApp` writes it, then the suite (when the manifest
   has one) as `setSuite` writes it, with the manifest's apps and its
@@ -240,7 +248,8 @@ says which apps sign in together. It is the first step of
   run with no await between them and a refusal puts the records back
   (`writeManifest`), so the manifest is recorded whole or not at all. A field
   the manifest has no word for (an app's `base_url`, a suite's `icon_path`)
-  keeps its value. The checks read the bundles as they are before the call:
+  keeps its value; `subdomain` is one it has a word for, so a manifest
+  without it turns it off. The checks read the bundles as they are before the call:
   a canister in another suite's bundle is refused until it leaves it, and a
   new sign-in app for a suite that has one needs `setSuite` with
   `force_sign_in`.

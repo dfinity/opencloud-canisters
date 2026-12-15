@@ -539,28 +539,29 @@ do {
 	for ((key, c) in [("HR", frontend), ("CRM", backend), ("Mail", solo)].values()) {
 		assert AppRecords.setApp(state, key, noFields, [{ canister = c; name = null }], ?c, noCreator, alice, 1) == #ok(());
 	};
-	assert AppRecords.setSuite(state, "open-saas", ?"Open SaaS", ["HR", "CRM"], ?"https://launchpad.example", ?"/logo.svg", null, alice, 2) == #ok(());
+	assert AppRecords.setSuite(state, "open-saas", ?"Open SaaS", ["HR", "CRM"], ?"https://launchpad.example", ?"/logo.svg", null, false, alice, 2) == #ok(());
 	assert AppRecords.suiteOf(state, "HR") == ?"open-saas";
 	assert AppRecords.suiteOf(state, "Mail") == null;
 	let ?view = AppRecords.view(state).suites else Runtime.trap("suites expected");
 	assert view.size() == 1;
 	assert view[0].name == ?"Open SaaS";
 	assert view[0].apps == ?["HR", "CRM"];
+	assert view[0].subdomain == ?false;
 
 	// Refused input.
-	assert isErr(AppRecords.setSuite(state, "s", null, [], null, null, null, alice, 3));
-	assert isErr(AppRecords.setSuite(state, "s", null, ["Nope"], null, null, null, alice, 3));
-	assert isErr(AppRecords.setSuite(state, "s", null, ["HR", "HR"], null, null, null, alice, 3));
-	assert isErr(AppRecords.setSuite(state, "s", null, ["HR"], ?"http://plain.example", null, null, alice, 3));
+	assert isErr(AppRecords.setSuite(state, "s", null, [], null, null, null, false, alice, 3));
+	assert isErr(AppRecords.setSuite(state, "s", null, ["Nope"], null, null, null, false, alice, 3));
+	assert isErr(AppRecords.setSuite(state, "s", null, ["HR", "HR"], null, null, null, false, alice, 3));
+	assert isErr(AppRecords.setSuite(state, "s", null, ["HR"], ?"http://plain.example", null, null, false, alice, 3));
 
 	// An app moves to the suite that lists it; a suite left empty goes.
-	assert AppRecords.setSuite(state, "mine", null, ["CRM", "Mail"], null, null, null, alice, 4) == #ok(());
+	assert AppRecords.setSuite(state, "mine", null, ["CRM", "Mail"], null, null, null, false, alice, 4) == #ok(());
 	assert AppRecords.suiteOf(state, "CRM") == ?"mine";
 	assert AppRecords.suiteOf(state, "HR") == ?"open-saas";
-	assert AppRecords.setSuite(state, "mine", ?"Mine", ["HR", "CRM", "Mail"], null, null, null, alice, 5) == #ok(());
+	assert AppRecords.setSuite(state, "mine", ?"Mine", ["HR", "CRM", "Mail"], null, null, null, false, alice, 5) == #ok(());
 	// The sign-in app is one of the suite's apps, and goes when its app leaves the suite.
-	assert isErr(AppRecords.setSuite(state, "mine", ?"Mine", ["HR", "CRM"], null, null, ?"Nope", alice, 5));
-	assert AppRecords.setSuite(state, "mine", ?"Mine", ["HR", "CRM", "Mail"], null, null, ?"Mail", alice, 5) == #ok(());
+	assert isErr(AppRecords.setSuite(state, "mine", ?"Mine", ["HR", "CRM"], null, null, ?"Nope", false, alice, 5));
+	assert AppRecords.setSuite(state, "mine", ?"Mine", ["HR", "CRM", "Mail"], null, null, ?"Mail", false, alice, 5) == #ok(());
 	switch (state.suites.get("mine")) {
 		case (?suite) assert suite.sign_in_app == ?"Mail";
 		case null assert false;
@@ -572,6 +573,14 @@ do {
 	let ?mine = state.suites.get("mine") else Runtime.trap("suite expected");
 	assert mine.apps == ["HR", "Mail"];
 	assert mine.sign_in_app == ?"Mail";
+
+	// The subdomain switch is written with the suite, and a write without it turns it off.
+	assert AppRecords.setSuite(state, "mine", ?"Mine", ["HR", "Mail"], null, null, ?"Mail", true, alice, 6) == #ok(());
+	let ?asked = AppRecords.view(state).suites else Runtime.trap("suites expected");
+	assert asked[0].subdomain == ?true;
+	assert AppRecords.setSuite(state, "mine", ?"Mine", ["HR", "Mail"], null, null, ?"Mail", false, alice, 7) == #ok(());
+	let ?cleared = AppRecords.view(state).suites else Runtime.trap("suites expected");
+	assert cleared[0].subdomain == ?false;
 
 	// Removing the suite keeps its apps.
 	assert AppRecords.removeSuite(state, "mine");
@@ -614,7 +623,7 @@ do {
 	};
 	assert AppRecords.setApp(state, "HR", withIcon("https://op.icp.net/icons/" # hash), [{ canister = frontend; name = null }], ?frontend, noCreator, alice, 1) == #ok(());
 	assert AppRecords.setApp(state, "Mail", withIcon("/favicon.svg"), [{ canister = solo; name = null }], ?solo, noCreator, alice, 1) == #ok(());
-	assert AppRecords.setSuite(state, "suite", null, ["Mail"], null, ?("https://op.icp.net/icons/" # other), null, alice, 2) == #ok(());
+	assert AppRecords.setSuite(state, "suite", null, ["Mail"], null, ?("https://op.icp.net/icons/" # other), null, false, alice, 2) == #ok(());
 	let named = AppRecords.iconsNamed(state);
 	assert named.size() == 2;
 	assert named.contains(hash);
@@ -656,7 +665,7 @@ do {
 
 	// `main` and `sign_in` are resolved, keys and names trimmed, and the label is the canister's name in the app.
 	let #ok(m) = AppRecords.manifestOf({
-		suite = ?{ key = ?" sso "; name = ?"SSO"; sign_in = ?"launchpad " };
+		suite = ?{ key = ?" sso "; name = ?"SSO"; sign_in = ?"launchpad "; subdomain = ?true };
 		apps = ?[
 			app(" launchpad ", ?"web", [one("web", frontend), { name = ?"api"; label_ = ?"Backend"; canister_id = ?backend }]),
 			app("openhr", null, [{ name = null; label_ = null; canister_id = ?solo }])
@@ -666,7 +675,7 @@ do {
 	assert m.apps[0].key == "launchpad" and m.apps[0].main == ?frontend;
 	assert m.apps[0].members == [{ canister = frontend; name = ?"Frontend" }, { canister = backend; name = ?"Backend" }];
 	assert m.apps[1].main == null;
-	assert m.suite == ?{ key = "sso"; name = ?"SSO"; sign_in = ?"launchpad" };
+	assert m.suite == ?{ key = "sso"; name = ?"SSO"; sign_in = ?"launchpad"; subdomain = true };
 
 	// Without a suite, and a suite whose apps each sign in on their own.
 	let #ok(alone) = AppRecords.manifestOf({
@@ -675,10 +684,11 @@ do {
 	}) else Runtime.trap("no suite is fine");
 	assert alone.suite == null;
 	let #ok(grouped) = AppRecords.manifestOf({
-		suite = ?{ key = ?"s"; name = null; sign_in = null };
+		suite = ?{ key = ?"s"; name = null; sign_in = null; subdomain = null };
 		apps = ?[app("a", ?"web", [one("web", frontend)])];
 	}) else Runtime.trap("a suite needs no sign-in app");
-	assert grouped.suite == ?{ key = "s"; name = null; sign_in = null };
+	// A manifest that does not ask for subdomains gets none.
+	assert grouped.suite == ?{ key = "s"; name = null; sign_in = null; subdomain = false };
 
 	assert errOf(AppRecords.manifestOf({ suite = null; apps = null })) == "the manifest lists no app";
 	assert errOf(AppRecords.manifestOf({ suite = null; apps = ?[] })) == "the manifest lists no app";
@@ -692,8 +702,8 @@ do {
 	assert errOf(AppRecords.manifestOf({ suite = null; apps = ?[app("a", ?"api", [one("web", frontend)])] })) == "the app a: main names api, which is not one of its canisters";
 	// A name in another app is not this app's.
 	assert isErr(AppRecords.manifestOf({ suite = null; apps = ?[app("a", ?"web", [one("web", frontend)]), app("b", ?"web", [one("api", backend)])] }));
-	assert errOf(AppRecords.manifestOf({ suite = ?{ key = null; name = ?"S"; sign_in = ?"a" }; apps = ?[app("a", null, [one("web", frontend)])] })) == "the suite needs a key";
-	assert errOf(AppRecords.manifestOf({ suite = ?{ key = ?"s"; name = null; sign_in = ?"b" }; apps = ?[app("a", null, [one("web", frontend)])] })) == "sign_in names b, which is not one of the manifest's apps";
+	assert errOf(AppRecords.manifestOf({ suite = ?{ key = null; name = ?"S"; sign_in = ?"a"; subdomain = null }; apps = ?[app("a", null, [one("web", frontend)])] })) == "the suite needs a key";
+	assert errOf(AppRecords.manifestOf({ suite = ?{ key = ?"s"; name = null; sign_in = ?"b"; subdomain = null }; apps = ?[app("a", null, [one("web", frontend)])] })) == "sign_in names b, which is not one of the manifest's apps";
 
 	// More canisters than one call checks.
 	let many = Array.tabulate<Canister>(
@@ -718,7 +728,7 @@ do {
 	// A copy is untouched by later writes, and `restore` puts it back into the same state.
 	let state = AppRecords.empty();
 	assert AppRecords.setApp(state, "HR", noFieldsFor("HR"), [{ canister = frontend; name = ?"Frontend" }], ?frontend, noCreator, alice, 1) == #ok(());
-	assert AppRecords.setSuite(state, "suite", null, ["HR"], null, null, ?"HR", alice, 1) == #ok(());
+	assert AppRecords.setSuite(state, "suite", null, ["HR"], null, null, ?"HR", false, alice, 1) == #ok(());
 	let saved = AppRecords.clone(state);
 	assert AppRecords.setApp(state, "Mail", noFieldsFor("Mail"), [{ canister = frontend; name = ?"Moved" }, { canister = solo; name = null }], ?solo, noCreator, bob, 2) == #ok(());
 	// HR lost its only canister, so it went, and its suite with it.

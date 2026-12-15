@@ -470,6 +470,9 @@ type AppSuite = record {
 	icon_path : opt text;
 	// The app the others sign in through; null when each signs in on its own.
 	sign_in_app : opt text;
+	// Each app of the suite gets a platform subdomain made from its key and
+	// the suite's. The platform maps the names; see SetSuiteArgs.
+	subdomain : opt bool;
 	updated_by : opt principal;
 	updated_at : opt nat64;
 };
@@ -489,6 +492,10 @@ type SetSuiteArgs = record {
 	// take in another suite's sign-in app: every user of the suite's apps
 	// gets a new identity.
 	force_sign_in : opt bool;
+	// true: the platform gives each app of the suite a subdomain of the
+	// engine's domain, made from the app's key and the suite's. Left out or
+	// false: it gives none, and keeps the ones it gave.
+	subdomain : opt bool;
 };
 
 type RemoveSuiteArgs = record { key : opt text };
@@ -516,6 +523,8 @@ type ManifestSuite = record {
 	key : opt text;
 	name : opt text;
 	sign_in : opt text;
+	// As SetSuiteArgs.subdomain.
+	subdomain : opt bool;
 };
 
 // A bundle's icp_appmanifest.yaml with the ids of its deployed canisters:

@@ -128,6 +128,10 @@ module {
 		/// Internet Identity principal in every app of the suite. `null`: each
 		/// app signs in on its own.
 		sign_in_app : ?Text;
+		/// Each app of the suite asks for a platform subdomain made from its
+		/// key and the suite's. The operator only keeps the answer: the
+		/// platform, which owns those names, reads it here and maps them.
+		subdomain : Bool;
 		updated_by : Principal;
 		updated_at : Nat64;
 	};
@@ -640,6 +644,7 @@ module {
 		base_url : ?Text,
 		icon_path : ?Text,
 		sign_in_app : ?Text,
+		subdomain : Bool,
 		by : Principal,
 		now : Nat64
 	) : Outcome<()> {
@@ -689,6 +694,7 @@ module {
 				base_url = cleanBase;
 				icon_path = cleanIcon;
 				sign_in_app;
+				subdomain;
 				updated_by = by;
 				updated_at = now;
 			}
@@ -735,7 +741,7 @@ module {
 
 	public type Manifest = {
 		apps : [ManifestApp];
-		suite : ?{ key : Text; name : ?Text; sign_in : ?Text };
+		suite : ?{ key : Text; name : ?Text; sign_in : ?Text; subdomain : Bool };
 	};
 
 	/// What `args` asks for, with each `main` and the suite's `sign_in` resolved, or what is wrong with it. Only what the manifest
@@ -814,7 +820,7 @@ module {
 					case (#ok(null)) null;
 					case (#err(m)) return #err(m);
 				};
-				?{ key; name = s.name; sign_in };
+				?{ key; name = s.name; sign_in; subdomain = s.subdomain == ?true };
 			};
 			case null null;
 		};
@@ -1221,6 +1227,7 @@ module {
 					base_url = p.1.base_url;
 					icon_path = p.1.icon_path;
 					sign_in_app = p.1.sign_in_app;
+					subdomain = ?p.1.subdomain;
 					updated_by = ?p.1.updated_by;
 					updated_at = ?p.1.updated_at;
 				} : Types.AppSuite

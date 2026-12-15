@@ -526,6 +526,9 @@ module {
 		icon_path : ?Text;
 		/// The app the others sign in through; null when each signs in on its own.
 		sign_in_app : ?Text;
+		/// Each app of the suite gets a platform subdomain made from its key
+		/// and the suite's. The platform maps the names; see `setSuite`.
+		subdomain : ?Bool;
 		updated_by : ?Principal;
 		updated_at : ?Nat64;
 	};
@@ -544,6 +547,10 @@ module {
 		/// Needed to change or drop the sign-in app of a suite that has one:
 		/// every user of the suite's apps gets a new identity.
 		force_sign_in : ?Bool;
+		/// `true`: the platform gives each app of the suite a subdomain of
+		/// the engine's domain, made from the app's key and the suite's.
+		/// Left out or `false`: it gives none, and keeps the ones it gave.
+		subdomain : ?Bool;
 	};
 
 	public type RemoveSuiteArgs = { key : ?Text };
@@ -572,6 +579,8 @@ module {
 		key : ?Text;
 		name : ?Text;
 		sign_in : ?Text;
+		/// As `SetSuiteArgs.subdomain`.
+		subdomain : ?Bool;
 	};
 
 	/// A bundle's `icp_appmanifest.yaml` with the ids of its deployed

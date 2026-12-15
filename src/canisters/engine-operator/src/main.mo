@@ -2370,7 +2370,7 @@ shared actor class EngineOperator(
 			case (?m) return #err(#BadRequest(m));
 			case null ();
 		};
-		switch (AppRecords.setSuite(appRecords, key, args.name, apps, args.base_url, args.icon_path, args.sign_in_app, caller, nowNat64())) {
+		switch (AppRecords.setSuite(appRecords, key, args.name, apps, args.base_url, args.icon_path, args.sign_in_app, args.subdomain == ?true, caller, nowNat64())) {
 			case (#ok(())) {
 				settleIcons();
 				logActivity(#suiteSet, null, ?caller, "suite " # key # "; sign-in app " # Option.get(args.sign_in_app, "none") # "; apps " # ActivityLog.listOf(apps));
@@ -2427,7 +2427,8 @@ shared actor class EngineOperator(
 	///
 	/// A field the manifest has no word for (an app's `base_url`, `open_url`,
 	/// `site_protection_secret_path` and `caffeine_chat_url`, a suite's
-	/// `base_url` and `icon_path`) keeps the value it has.
+	/// `base_url` and `icon_path`) keeps the value it has. `subdomain` is one
+	/// it has a word for, so a manifest without it turns it off.
 	func writeManifest(manifest : AppRecords.Manifest, by : Principal) : {
 		#ok : [Principal];
 		#err : Text;
@@ -2484,7 +2485,7 @@ shared actor class EngineOperator(
 					let held = Map.get(saved.suites, Text.compare, suite.key);
 					let baseUrl = Option.chain<AppRecords.Suite, Text>(held, func(s) = s.base_url);
 					let iconPath = Option.chain<AppRecords.Suite, Text>(held, func(s) = s.icon_path);
-					switch (AppRecords.setSuite(appRecords, suite.key, suite.name, apps, baseUrl, iconPath, suite.sign_in, by, now)) {
+					switch (AppRecords.setSuite(appRecords, suite.key, suite.name, apps, baseUrl, iconPath, suite.sign_in, suite.subdomain, by, now)) {
 						case (#ok(())) ();
 						case (#err(m)) break attempt(?m);
 					};
