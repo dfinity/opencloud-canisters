@@ -3250,6 +3250,7 @@ shared actor class EngineOperator(
 	};
 
 	/// Write the canister's files now, as after a deploy, or a minute after the last refresh of it. Any member; `NotFound` if the registry lacks it.
+	/// A canister of an app or of a suite that signs in together is sent its config again all the same, in the registry or not.
 	public shared ({ caller }) func refreshCanister(args : Types.RefreshCanisterArgs) : async Types.Result<()> {
 		if (not acl.isMember(members, caller)) return #err(#Unauthorized);
 		let ?canisterId = args.canister_id else return #err(#BadRequest("canister_id is required"));
@@ -3270,7 +3271,21 @@ shared actor class EngineOperator(
 			};
 			queueAppConfig<system>(appSiblingsOf(canisterId));
 		};
-		if (not CanisterRegistry.contains(canisterRegistry, canisterId)) return #err(#NotFound);
+		if (not CanisterRegistry.contains(canisterRegistry, canisterId)) {
+			// A suite's canister with no domain (a backend) is in no file pass, and
+			// a reinstall lost the config it held: its suite's goes out again, at
+			// most once a minute.
+			switch (Bundles.of(bundles, canisterId)) {
+				case (?b) if (DomainFiles.refreshDelay(Map.get(domainFileForcedAt, Principal.compare, canisterId), Time.now()) == 0) {
+					Map.add(domainFileForcedAt, Principal.compare, canisterId, Time.now());
+					Set.add(bundleConfigForced, Text.compare, b.name);
+					markBundlePending(b.name);
+					queueBundleConfig<system>([b.name]);
+				};
+				case null ();
+			};
+			return #err(#NotFound);
+		};
 		// A fresh record writes whatever the state hash says (a reinstall between the two uploads can leave a file missing
 		// behind an unchanged hash), and a write in flight records into the old one, so it cannot undo the refresh.
 		Map.add(domainFileSyncs, Principal.compare, canisterId, DomainFiles.initSync());
@@ -3344,7 +3359,12 @@ shared actor class EngineOperator(
 						setConfigState(id, #pending, null);
 					};
 					queueAppConfig<system>(appSiblingsOf(id));
-				} else if (Set.insert(domainFileQueued, Principal.compare, id)) Queue.pushBack(domainFileQueue, id);
+				} else {
+					if (Set.insert(domainFileQueued, Principal.compare, id)) Queue.pushBack(domainFileQueue, id);
+					// The operator writes this canister's files, but the other
+					// canisters of its app read its domains from the app's config.
+					queueAppConfig<system>(Array.filter<Principal>(appSiblingsOf(id), func(m) = m != id));
+				};
 			};
 		};
 		queueBundleConfig<system>(List.toArray(bundleNames));
