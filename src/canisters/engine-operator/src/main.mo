@@ -1030,7 +1030,8 @@ shared actor class EngineOperator(
 	/// operator's own (`loginClaims`, `signInCanisters`: those lists name other
 	/// apps, which a bundle now does).
 	func appConfigApplies(id : Principal) : Bool {
-		Bundles.of(bundles, id) == null and not leaving(id) and not keepsOwnFiles(id);
+		// A canister that no longer exists takes nothing: the file pass releases its entry once no list holds its names.
+		Bundles.of(bundles, id) == null and not leaving(id) and not keepsOwnFiles(id) and not Map.containsKey(goneButPinned, Principal.compare, id);
 	};
 
 	/// Whether the operator writes `id`'s files itself whatever app or
@@ -1095,7 +1096,7 @@ shared actor class EngineOperator(
 	/// changed, a canister was deployed), `#failed` when a canister could not
 	/// be asked. A canister without code or without the method has no such
 	/// file: that is an answer, not a failure.
-	func readAppSignIns(id : Principal) : async* { #ok; #stale; #failed : Text } {
+	func readAppSignIns(id : Principal) : async* { #ok; #stale; #failed : Text; #gone : Principal } {
 		let ?key = AppRecords.appOf(appRecords, id) else return #ok;
 		if (appSignInOf(key) != null) return #ok;
 		let members = AppRecords.membersOf(appRecords, key);
@@ -1107,6 +1108,8 @@ shared actor class EngineOperator(
 				switch (answer) {
 					case (#ok(named)) Map.add(appSignInRead, Principal.compare, m, named);
 					case (#err(r)) {
+						if (mayBeGone(r.message) and (await* Management.presence(m)) == #gone) return #gone(m);
+						if (appSignInEpoch != epoch) return #stale;
 						if (Bundles.refusalStatus(r.message) != #unsupported) return #failed(Principal.toText(m) # ": " # r.message);
 						Map.add(appSignInRead, Principal.compare, m, null);
 					};
@@ -1283,6 +1286,12 @@ shared actor class EngineOperator(
 			if (not appConfigEligible(id)) continue drain;
 			switch (read) {
 				case (#ok) ();
+				// A canister of the app no longer exists: it leaves the app, and the app is asked again without it.
+				case (#gone(m)) {
+					canisterGone<system>(m);
+					if (m != id) queueAppConfig<system>([id]);
+					continue drain;
+				};
 				// The app changed under the read: ask again with the canisters it has now.
 				case (#stale) {
 					if (forced) Set.add(appConfigForced, Principal.compare, id);
@@ -1309,8 +1318,12 @@ shared actor class EngineOperator(
 			let arg = to_candid (config);
 			if (not forced and appConfigCurrent(id)) continue drain;
 			setConfigState(id, #pending, null);
-			let refused = await* sendConfig(id, arg);
+			let { refused; gone } = await* sendConfig(id, arg);
 			logConfigSent(id, "app", null, config, refused);
+			if (gone) {
+				canisterGone<system>(id);
+				continue drain;
+			};
 			// Joined a bundle, or became part of a sign-in link, meanwhile: the
 			// bundle or the operator's own files take it from here.
 			if (Bundles.of(bundles, id) != null) continue drain;
@@ -1398,19 +1411,33 @@ shared actor class EngineOperator(
 	// launcher keeps its siblings' names). The operator writes no file of a
 	// bundle canister itself.
 
+	/// Whether a reject may come from a canister that no longer exists: only
+	/// then is the management canister asked, so a busy or older canister costs
+	/// no extra call.
+	func mayBeGone(message : Text) : Bool = Text.contains(message, #text "not found");
+
 	/// Call `on_config_update` on `id`: why it refused, or `null` if it took
-	/// it. Refused as unauthorized, the operator joins the canister's
-	/// controllers, as it does to write files (a subnet admin may, but the
-	/// canister counts only its controllers), and asks once more.
-	func sendConfig(id : Principal, arg : Blob) : async* ?Text {
-		let call = func() : async* ?Text {
+	/// it, and whether `id` no longer exists (`gone`, asked of the management
+	/// canister after a reject that says "not found"), which the caller hands
+	/// to `canisterGone`. Refused as unauthorized, the
+	/// operator joins the canister's controllers, as it does to write files (a
+	/// subnet admin may, but the canister counts only its controllers), and
+	/// asks once more.
+	func sendConfig(id : Principal, arg : Blob) : async* { refused : ?Text; gone : Bool } {
+		let call = func() : async* { refused : ?Text; gone : Bool } {
 			try {
 				let reply = await (with timeout = DomainFiles.CALL_TIMEOUT_SECONDS) Prim.call_raw(id, "on_config_update", arg);
-				Bundles.replyRefusal(reply);
-			} catch (e) { ?Error.message(e) };
+				{ refused = Bundles.replyRefusal(reply); gone = false };
+			} catch (e) {
+				let message = Error.message(e);
+				{
+					refused = ?message;
+					gone = mayBeGone(message) and (await* Management.presence(id)) == #gone;
+				};
+			};
 		};
 		let first = await* call();
-		switch (first) {
+		switch (first.refused) {
 			case (?message) if (DomainFiles.isUnauthorized(message)) {
 				let canister : DomainFiles.AssetCanister = actor (Principal.toText(id));
 				let joined = func() = logActivity(#controllerJoined, ?id, null, "to send it its config");
@@ -1519,9 +1546,13 @@ shared actor class EngineOperator(
 					let config = Bundles.leaverConfig(id, CanisterRegistry.domainNamesOf(canisterRegistry, id));
 					let arg = to_candid (config);
 					Set.add(bundleConfigLeaverInFlight, Principal.compare, id);
-					let refused = await* sendConfig(id, arg);
+					let { refused; gone } = await* sendConfig(id, arg);
 					logConfigSent(id, "left its suite: own", null, config, refused);
 					Set.remove(bundleConfigLeaverInFlight, Principal.compare, id);
+					if (gone) {
+						canisterGone<system>(id);
+						continue drain;
+					};
 					if (Bundles.of(bundles, id) != null) continue drain;
 					switch (refused) {
 						// Refused (a deploy under way, a timeout): the sweep tries
@@ -1562,9 +1593,13 @@ shared actor class EngineOperator(
 			for (c in b.canisters.vals()) {
 				let id = c.canister_id;
 				setConfigState(id, #pending, null);
-				let refused = await* sendConfig(id, arg);
+				let { refused; gone } = await* sendConfig(id, arg);
 				logConfigSent(id, "suite " # Option.get(suiteKeyOf(name), name), null, config, refused);
-				switch (refused) {
+				// It leaves its app, and so the bundle, whose config goes out again without it.
+				if (gone) {
+					canisterGone<system>(id);
+					allTook := false;
+				} else switch (refused) {
 					case null setConfigState(id, #applied, null);
 					case (?message) {
 						let status = Bundles.refusalStatus(message);
@@ -3208,7 +3243,7 @@ shared actor class EngineOperator(
 		};
 		if (signsItsAppIn) {
 			let config = appConfigOf(canisterId);
-			let refused = await* sendConfig(canisterId, to_candid (config));
+			let { refused } = await* sendConfig(canisterId, to_candid (config));
 			logConfigSent(canisterId, "app (asked by setSignInCanister)", ?caller, config, refused);
 			let takesConfig = switch (refused) {
 				case null true;
@@ -3691,6 +3726,22 @@ shared actor class EngineOperator(
 		};
 	};
 
+	/// A canister the subnet says no longer exists, found by a call to it: deleted without this operator, by a controller
+	/// say. The same bookkeeping as `doDelete` after a delete, so its app and suite let go of it and the backend can free its
+	/// names. A canister id is never given out again, so nothing that lives is touched.
+	func canisterGone<system>(id : Principal) {
+		ignore protectedApi.remove(protectedCanisters, id);
+		Map.remove(canisterCreators, Principal.compare, id);
+		switch (AppRecords.appOf(appRecords, id)) {
+			case (?key) logActivity(#appSet, ?id, null, "app " # key # ": the canister no longer exists and leaves it");
+			case null ();
+		};
+		AppRecords.release(appRecords, [id], creatorOf, selfId, nowNat64());
+		forgetCanister<system>(id);
+		settleIcons();
+		appRecordsChanged<system>();
+	};
+
 	/// Forget a canister that no longer exists. What signed in through it falls back to its own list, and reads its
 	/// `ii-derivation-origin` again at its next pass.
 	func forgetCanister<system>(id : Principal) {
@@ -3824,7 +3875,7 @@ shared actor class EngineOperator(
 				case _ ();
 			};
 			if (result.outcome == #gone) {
-				forgetCanister<system>(id);
+				canisterGone<system>(id);
 				continue drain;
 			};
 			// Joined a bundle while this pass was out: the bundle's config is

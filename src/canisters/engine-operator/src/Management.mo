@@ -18,6 +18,7 @@
 import Error "mo:core/Error";
 import List "mo:core/List";
 import Principal "mo:core/Principal";
+import Text "mo:core/Text";
 
 import Types "./Types";
 
@@ -341,6 +342,21 @@ module {
 			#ok(await management.canister_info({ canister_id = canisterId; num_requested_changes = ?changes }));
 		} catch (e) {
 			#err(#Internal(Error.message(e)));
+		};
+	};
+
+	/// Whether `canisterId` still exists, as the management canister answers
+	/// `canister_info`, which any canister may ask of any other. `#gone` only for
+	/// its "not found": a direct call to a deleted canister is rejected as
+	/// `canister_reject`, like a refusal, so its code cannot tell. Anything
+	/// else that fails is `#unknown`, which must never count as gone.
+	public func presence(canisterId : Principal) : async* { #exists; #gone; #unknown } {
+		try {
+			ignore await management.canister_info({ canister_id = canisterId; num_requested_changes = ?0 });
+			#exists;
+		} catch (e) {
+			let notFound = "Canister " # Principal.toText(canisterId) # " not found";
+			if (Error.code(e) == #destination_invalid or Text.contains(Error.message(e), #text notFound)) #gone else #unknown;
 		};
 	};
 
