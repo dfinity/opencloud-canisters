@@ -2,8 +2,9 @@
 /// is halted for non-payment once its balance runs out within that many
 /// days, and runs again once a payment takes the drain past them. Keyed by
 /// engine, not subscription, so the line follows the engine. An engine with
-/// no line is never halted, and one halted all the same — by an admin, or
-/// before the canister drew lines — runs again as soon as it is billed.
+/// no line is never halted for non-payment, and one halted all the same —
+/// parked by a drain, or halted before the canister drew lines — runs again
+/// as soon as it is billed.
 ///
 /// A halted engine is billed like a running one, its nodes held, so the line
 /// buys its owner nothing but notice: the drain date does not move.

@@ -1069,7 +1069,7 @@ type BilledNodeArgs = record {
 type FeatureFlags = record {
 	// The machine's own verdict - Drained, an unfunded check - parks the
 	// engine instead of deleting it: the cycle closes at the check it could
-	// not pay, the row is a plain Active again (alive, unmanaged, the billing
+	// not pay, the engine is halted (Frozen: alive, unmanaged, the billing
 	// hold on its nodes released - the engine record still holds them) and
 	// the drain is recorded (DeferredDeletion) for an admin to decide -
 	// adoptEngine brings it back under billing, executeDeferredDeletion ends
@@ -1081,7 +1081,7 @@ type FeatureFlags = record {
 
 // An engine the machine has parked: drained under deferred_delete (its
 // cycle closed at the check it could not pay, the row alive and unmanaged,
-// the subnet still up), or the build fence's orphan - a subnet built for an
+// the subnet halted), or the build fence's orphan - a subnet built for an
 // engine record that had gone, whose delete_engine was refused and is
 // retried. Dropped when the engine is adopted again or its subnet deleted.
 type DeferredDeletion = record {
@@ -1906,6 +1906,13 @@ service : (InitArgs) -> {
 	// refused delete_engine leaves everything as it was, for another call
 	// (platform admin).
 	executeDeferredDeletion : (SubscriptionId) -> (DeferredDeletionResult);
+	// Halt one engine a drain parked running, before drains halted the
+	// engines they park: Active -> Frozen, the subnet halted, its data kept.
+	// A Frozen row is answered as it is; NotFound when nothing is parked for
+	// the subscription; refused for a build fence's orphan. Adopted again,
+	// the engine runs from its next tick, or once its balance is past its
+	// halt line (platform admin).
+	freezeParkedEngine : (SubscriptionId) -> (SubscriptionResult);
 
 	// Billing reads. getFundingPosition answers off the billing account's
 	// last balance reading (snapshot_at): the tick pass reads every

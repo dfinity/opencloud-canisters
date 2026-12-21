@@ -549,9 +549,9 @@ shared ({ caller = installer }) actor class EngineCanister(
 	/// Called controller-first by the halt and resume of a billed engine
 	/// (its halt line, [holdHaltLine], and `reactivateSubscription`; persist
 	/// only on `#ok`); no-op when the engine has no subnet or is gone. The
-	/// only way this canister halts a subnet: a halt follows the halt line
-	/// the engine's owner drew, so no platform halt is left for that owner
-	/// to undo. Idempotent at the shell (`is_halted` is set-to-value).
+	/// one other halt is a drain's, of an engine nothing pays for
+	/// (`Lifecycle.freeze`), which adoption undoes. Idempotent at the shell
+	/// (`is_halted` is set-to-value).
 	private func haltSubnetForSubscription(sub : Types.Subscription, halted : Bool) : async* Types.Result<()> {
 		let subnetId = switch (engineService.get(sub.engine_id)) {
 			case (?{ subnet_id = ?sid }) sid;
@@ -1900,8 +1900,10 @@ shared ({ caller = installer }) actor class EngineCanister(
 	// managed teardowns); the machine moves a managed row between. The halt
 	// for non-payment is the tick's, not the machine's: it holds a billed
 	// engine to the halt line its owner drew ([holdHaltLine], `setHaltDays`).
-	// Nothing else halts one: a platform admin can only resume it by hand,
-	// and that refuses any row the canister does not bill.
+	// The one other halt is a drain's: an engine parked under
+	// `deferred_delete` is parked halted, or halted by `freezeParkedEngine`
+	// if a drain parked it running. A platform admin can resume a billed
+	// engine by hand, and that refuses any row the canister does not bill.
 
 	/// Resume an engine the canister bills once it is paid for again:
 	/// `{#Canceling, #Frozen} → #Active`. Unhalts the subnet only when
@@ -1909,8 +1911,8 @@ shared ({ caller = installer }) actor class EngineCanister(
 	/// `#Canceling` row, left by a delete from before the managed teardown,
 	/// never halted, so it skips the controller entirely. Refused with
 	/// `#InvalidTransition` on a row with no open cycle — a free engine, or
-	/// one a drain parked: nothing bills it. A halted engine a drain parked
-	/// keeps its `#Frozen` and stays halted until an admin decides —
+	/// one a drain parked: nothing bills it. An engine a drain parked is
+	/// `#Frozen` and stays halted until an admin decides —
 	/// `adoptEngine` brings it back under billing, after which its tick
 	/// resumes it once its balance is past its halt line, and
 	/// `executeDeferredDeletion` ends it. Platform-admin only.
@@ -4586,6 +4588,20 @@ shared ({ caller = installer }) actor class EngineCanister(
 		try { await* lifecycle.executeDeferredDeletion(id) } finally { writeClaims.release(id) };
 	};
 
+	/// Halt one engine a drain parked running, before drains halted the
+	/// engines they park: `#Active → #Frozen`, the subnet halted
+	/// controller-first, its data kept. Answers the row as it stands after;
+	/// a `#Frozen` row is answered as it is. `#NotFound` when nothing is
+	/// parked for the subscription; refused for a build fence's orphan. A
+	/// refused halt leaves everything as it was, for another call. Adopted
+	/// again (`adoptEngine`), the engine runs from its next tick, or once
+	/// its balance is past its halt line. Platform-admin only.
+	public shared ({ caller }) func freezeParkedEngine(id : Types.SubscriptionId) : async Types.Result<Types.Subscription> {
+		if (not authService.isPlatformAdmin(caller)) return #err(#Unauthorized);
+		if (not writeClaims.claim(id)) return #err(Claims.BUSY);
+		try { await* lifecycle.freezeParked(id, caller) } finally { writeClaims.release(id) };
+	};
+
 	// --- proxies ---
 	//
 	// The proxy canisters an engine's canisters make their cycle-bearing calls
@@ -5864,6 +5880,7 @@ shared ({ caller = installer }) actor class EngineCanister(
 			#getFeatureFlags : Any;
 			#listDeferredDeletions : Any;
 			#executeDeferredDeletion : Any;
+			#freezeParkedEngine : Any;
 			#createProxy : Any;
 			#deleteProxy : Any;
 			#listProxies : Any;
@@ -6057,6 +6074,7 @@ shared ({ caller = installer }) actor class EngineCanister(
 				#buyEngine _ or
 				#setFeatureFlags _ or
 				#executeDeferredDeletion _ or
+				#freezeParkedEngine _ or
 				#createProxy _ or
 				#deleteProxy _ or
 				#requestProxyTopUp _ or

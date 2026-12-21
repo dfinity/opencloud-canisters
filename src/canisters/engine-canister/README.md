@@ -367,10 +367,9 @@ when money lands, so the runway crosses it once on the way down. A payment
 processor ticks the engine as its cycles land, so a top-up runs a halted
 engine again within seconds. A failed controller call leaves the row where it
 was for the next tick. A drain under `deferred_delete` halts a running engine
-that has a line before it parks it (`haltAtDrain`), whatever drives the
-billing — a tick catching up on missed days, a proxy's request — so an engine
-with a line is never parked running; a refused halt leaves the drain to the
-next step. `FundingPosition.halt_days` / `halts_at` say where the line falls. The line is keyed by engine, so it follows the engine across
+before it parks it, line or not (`freeze`), whatever drives the billing — a
+tick catching up on missed days, a proxy's request — so no engine is parked
+running; a refused halt leaves the drain to the next step. `FundingPosition.halt_days` / `halts_at` say where the line falls. The line is keyed by engine, so it follows the engine across
 subscriptions, and goes with it on `hardDeleteEngine`. Halting buys the owner
 notice, not money: a halted engine bills like a running one, so the drain date
 does not move.
@@ -631,10 +630,12 @@ one consequence of it without changing a decision:
   An unfunded check is still the machine's verdict, but with the switch on
   it closes the cycle at that check — the days served are settled from what
   the account holds, the billing hold on the nodes released (the engine
-  record still holds them, as any live engine's does) — and leaves the row
-  in its state: a plain `#Active`, alive, unmanaged, exactly the shape of an
-  engine nothing bills, or a `#Frozen` whose subnet stays halted, since
-  `reactivateSubscription` resumes only a row the canister bills. Every
+  record still holds them, as any live engine's does) — and halts the
+  engine first if it runs: the row is `#Frozen`, alive, unmanaged, its
+  subnet halted and its data kept, and stays so, since
+  `reactivateSubscription` resumes only a row the canister bills. Engines a
+  drain parked running before drains halted are halted by hand with
+  `freezeParkedEngine` (platform admin). Every
   later pass leaves it alone, and so do `backfillEngine` and
   `hardDeleteEngine`, which refuse a parked row: its
   record is the only one naming the subnet it runs on. The drain is recorded
@@ -642,10 +643,11 @@ one consequence of it without changing a decision:
   `deferred_at`, the instant of the check) and `listDeferredDeletions` is the
   admin's review list. Two decisions close it: a deposit and `adoptEngine`
   take the engine back under billing with a fresh cycle (the record goes),
-  or `executeDeferredDeletion` deletes the subnet, soft-deletes the engine
+  and its next tick runs it again once its balance is past its halt line, at
+  once with none; or `executeDeferredDeletion` deletes the subnet, soft-deletes the engine
   and terminates the row `#Cancelled` with nothing left to pay. A mistaken
-  drain therefore costs the parked days and nothing else; while parked, the
-  nodes serve unpaid. Explicit teardowns are made whatever the switch says:
+  drain therefore costs the parked days of downtime and nothing else; while
+  parked, the nodes are held unpaid but serve nothing. Explicit teardowns are made whatever the switch says:
   the owner's delete (`deleteEngine`, the console's or a platform admin's) and
   the admin's force delete the subnet, pay the lump sums and terminate the
   row as in production — and end a parked engine too: the admin's force

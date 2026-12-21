@@ -1194,7 +1194,7 @@ module {
 	public type FeatureFlags = {
 		/// The machine's own verdict — `#Drained`, an unfunded check — parks
 		/// the engine instead of deleting it: the cycle closes at the check
-		/// it could not pay, the row is a plain `#Active` again (alive,
+		/// it could not pay, the engine is halted (`#Frozen`: alive,
 		/// unmanaged, the billing hold on its nodes released — the engine
 		/// record still holds them) and the drain is recorded
 		/// (`DeferredDeletion`) for an admin to decide — `adoptEngine` brings
@@ -1206,7 +1206,7 @@ module {
 
 	/// An engine the machine has parked: drained under
 	/// `FeatureFlags.deferred_delete` — its cycle closed at the check it could
-	/// not pay, the row alive and unmanaged, the subnet still up — or the
+	/// not pay, the row alive and unmanaged, the subnet halted — or the
 	/// build fence's orphan, a subnet built for an engine record that had
 	/// gone, whose `delete_engine` was refused and is retried. Dropped when
 	/// the engine is adopted again or its subnet deleted.

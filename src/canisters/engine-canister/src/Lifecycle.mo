@@ -6,8 +6,8 @@
 /// delete from before the managed teardown, which bill the same way) awaits
 /// at most one read, the billing balance, and only before it writes
 /// anything; then it decides and writes. The one exception is a drain under
-/// `deferred_delete` of a running engine with a halt line, which halts the
-/// subnet before it writes ([Service.haltAtDrain]). An **effect** state (`#ReadyToCreate`, `#Deleting`)
+/// `deferred_delete` of a running engine, which halts the subnet before it
+/// writes ([Service.freeze]). An **effect** state (`#ReadyToCreate`, `#Deleting`)
 /// awaits exactly one downstream controller call and records the outcome
 /// with a few writes; a failed call leaves the state where it is and the
 /// next pass retries it. No step calls another step. [Service.drive] runs
@@ -20,8 +20,8 @@
 ///
 /// Under `FeatureFlags.deferred_delete` the one deletion the machine decides
 /// on its own — an unfunded check's `#Drained` — is not made: the cycle
-/// closes at the check it could not pay, the row keeps its state — a plain
-/// `#Active`, or a `#Frozen` whose subnet stays halted — alive and unmanaged
+/// closes at the check it could not pay, the engine is halted (`#Frozen`)
+/// if it was not already, alive and unmanaged
 /// (the billing hold on its nodes released; the engine record still holds
 /// them, as any live engine's does), and the drain is recorded
 /// for an admin to decide — `adoptEngine` brings the engine back under
@@ -414,8 +414,8 @@ module {
 				// top-up goes out meanwhile, the check being due.
 				if (payments.topUpUnresolvedFor(sub.id, env.now())) return #ok(sub);
 				if (env.flags().deferred_delete) {
-					let halted = switch (sub.state, halts.get(sub.engine_id)) {
-						case (#Active, ?_) switch (await* haltAtDrain(sub)) {
+					let halted = switch (sub.state) {
+						case (#Active) switch (await* freeze(sub, env.self())) {
 							case (#err e) return #err(e);
 							case (#ok h) h;
 						};
@@ -428,14 +428,15 @@ module {
 			closeDay(sub, billing.chargeDay(cycle));
 		};
 
-		/// A running engine with a halt line, draining: its balance has run out,
-		/// so it is inside any line, and parked running it would serve on past
-		/// the notice its owner asked for. Halted first (`#Active → #Frozen`,
-		/// the subnet halted controller-first) whatever drives the billing — a
-		/// tick catching up on missed days, a proxy's request — so it is parked
-		/// halted. A refused halt leaves the drain to the next step that finds
-		/// the check due.
-		func haltAtDrain(sub : Types.Subscription) : async* Types.Result<Types.Subscription> {
+		/// A running engine, draining, or one an earlier drain parked running:
+		/// nothing pays for it, so it does not serve. Halted (`#Active →
+		/// #Frozen`, the subnet halted controller-first) whatever drives the
+		/// billing — a tick catching up on missed days, a proxy's request — so
+		/// it is parked halted, its data kept for the admin's decision. A
+		/// refused halt leaves the drain to the next step that finds the check
+		/// due. Adopted again, the engine's tick runs it once its balance is
+		/// past its halt line, or at once with none ([Halts.step]).
+		func freeze(sub : Types.Subscription, by : Principal) : async* Types.Result<Types.Subscription> {
 			switch (liveSubnet(sub)) {
 				case (?sid) {
 					switch (await* Controller.updateSubnet(env.controller(), sid, null, ?true)) {
@@ -445,17 +446,16 @@ module {
 				};
 				case null ();
 			};
-			subscriptions.move(sub, #Frozen, #RenewalFailed, env.self(), env.now());
+			subscriptions.move(sub, #Frozen, #RenewalFailed, by, env.now());
 		};
 
 		/// The drain under `deferred_delete`: the cycle closes at the check it
 		/// could not pay — the days served are settled from what the account
 		/// holds, the billing hold on the nodes released (the engine record
 		/// still holds them, as any live engine's does) — and the engine is
-		/// parked, running, for a decision. The row keeps its state, unmanaged,
-		/// so the pass leaves it alone: a plain `#Active`, or a `#Frozen` whose
-		/// subnet stays halted, since only a row the canister bills can be
-		/// resumed. The drain is recorded with its instant for the admin's
+		/// parked, halted ([freeze]), for a decision. The row stays `#Frozen`,
+		/// unmanaged, so the pass leaves it alone, since only a row the
+		/// canister bills can be resumed. The drain is recorded with its instant for the admin's
 		/// list. A deposit and `adoptEngine` bring it back under billing
 		/// (dropping the record), `executeDeferredDeletion` ends it. Nothing is
 		/// deleted, so a mistaken drain costs the parked days and nothing else.
@@ -648,6 +648,22 @@ module {
 				case null ();
 			};
 			settleAfterDeletion(sub, cause, env.now());
+		};
+
+		/// Halt an engine a drain parked running, before drains halted it
+		/// ([freeze]): `by` is the admin who decided. Answers the row as it
+		/// stands after; a `#Frozen` row is answered as it is. `#NotFound`
+		/// when nothing is parked for the subscription; refused for a build
+		/// fence's orphan, which has no engine left to halt. A refused halt
+		/// leaves everything as it was, for another call.
+		public func freezeParked(id : Types.SubscriptionId, by : Principal) : async* Types.Result<Types.Subscription> {
+			let ?deferred = deferrals.get(id) else return #err(#NotFound);
+			let ?sub = subscriptions.get(id) else return #err(#NotFound);
+			switch (deferred.cause, sub.state) {
+				case (#Drained, #Active) await* freeze(sub, by);
+				case (#Drained, #Frozen) #ok(sub);
+				case _ #err(#InvalidTransition("only an engine a drain parked is frozen"));
+			};
 		};
 
 		/// Name the subnet a parked engine still runs on — a drain's, or the
