@@ -5442,13 +5442,14 @@ shared actor class EngineOperator(
 	/// engine admin does not control ANY target, nothing is deleted and the
 	/// caller must use a `#DeleteCanisters` proposal. The operator refuses
 	/// to delete itself (rejected up front, mirroring `Actions.validate`).
+	/// A batch that touches an app holds all of it, or all of its suite.
 	public shared ({ caller }) func deleteCanisters(args : Types.ProtectCanistersArgs) : async Types.Result<()> {
 		let ids = switch (args.canister_ids) {
 			case (?ids) ids;
 			case null return #err(#BadRequest("canister_ids is required"));
 		};
 		if (ids.size() == 0) return #err(#BadRequest("canister_ids must not be empty"));
-		switch (directDeleteRefusal(caller, ids)) {
+		switch (await* settledDeleteRefusal(caller, ids)) {
 			case (?e) return #err(e);
 			case null ();
 		};
@@ -5502,9 +5503,45 @@ shared actor class EngineOperator(
 		await doDelete(ids);
 	};
 
+	/// `directDeleteRefusal`, after the records let go of each canister `ids`
+	/// leaves behind that no longer exists. One deleted without the operator is
+	/// in no canister list, so no caller would name it, and it would block the
+	/// delete of its app. One that cannot be read counts as existing.
+	func settledDeleteRefusal(caller : Principal, ids : [Principal]) : async* ?Types.Error {
+		switch (deleteRightRefusal(caller, ids)) {
+			case (?e) return ?e;
+			case null ();
+		};
+		let observed = Map.empty<Principal, AppRecords.Observation>();
+		await* observeCanisters(AppRecords.partialDelete(appRecords, ids), observed, List.empty());
+		for (o in Map.values(observed)) {
+			if (o.seen == #gone and (await* Management.presence(o.canister)) == #gone) canisterGone<system>(o.canister);
+		};
+		// The awaits above let the member list, the protected set and the apps change.
+		directDeleteRefusal(caller, ids);
+	};
+
 	/// Why `caller` may not delete `ids` directly, before any controller
-	/// check: the permission, a self-delete, or a protected target.
+	/// check: `deleteRightRefusal`, or part of an app or of a suite
+	/// (`AppRecords.partialDelete`).
 	func directDeleteRefusal(caller : Principal, ids : [Principal]) : ?Types.Error {
+		switch (deleteRightRefusal(caller, ids)) {
+			case (?e) return ?e;
+			case null ();
+		};
+		// A slip that names one canister of an app, or one app of a suite,
+		// must not break the rest. The super users get the same rule; the
+		// `#DeleteCanisters` proposal does not, so a broken group can still go.
+		let missing = AppRecords.partialDelete(appRecords, ids);
+		if (missing.size() > 0) {
+			return ?#BadRequest("OPR-APP-PARTIAL: delete the whole app, or the whole suite of the app, in one call; missing:" # joinPrincipals(missing));
+		};
+		null;
+	};
+
+	/// Why `caller` may not delete `ids` directly, whatever apps they are in:
+	/// the permission, a self-delete, or a protected target.
+	func deleteRightRefusal(caller : Principal, ids : [Principal]) : ?Types.Error {
 		if (not acl.hasPermission(members, caller, #DeleteCanisters)) return ?#Unauthorized;
 		// Refuse a self-delete up front (a client error), instead of letting
 		// `Management.deleteCanisters` surface it as an `#Internal` failure

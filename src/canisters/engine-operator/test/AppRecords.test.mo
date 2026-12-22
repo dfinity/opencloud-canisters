@@ -588,6 +588,28 @@ do {
 	assert state.apps.size() == 2;
 };
 
+// --- a delete takes a whole app, or a whole suite -------------------------------------------------------------------------
+
+do {
+	let state = AppRecords.empty();
+	assert AppRecords.setApp(state, "HR", noFields, [{ canister = frontend; name = null }, { canister = backend; name = null }], ?frontend, noCreator, alice, 1) == #ok(());
+	assert AppRecords.setApp(state, "CRM", noFields, [{ canister = solo; name = null }], ?solo, noCreator, alice, 1) == #ok(());
+	assert AppRecords.setApp(state, "Mail", noFields, [{ canister = draft; name = null }], ?draft, noCreator, alice, 1) == #ok(());
+
+	// A canister in no app, and a whole app, leave nothing behind; part of an app leaves the rest of it.
+	assert AppRecords.partialDelete(state, [stranger]) == [];
+	assert AppRecords.partialDelete(state, [backend, frontend, stranger]) == [];
+	assert AppRecords.partialDelete(state, [frontend, stranger]) == [backend];
+	assert AppRecords.partialDelete(state, [frontend, solo]) == [backend];
+
+	// An app of a suite goes only with every app of the suite; an app outside it is not asked for.
+	assert AppRecords.setSuite(state, "open-saas", null, ["HR", "CRM"], null, null, null, false, alice, 2) == #ok(());
+	assert AppRecords.partialDelete(state, [solo]) == [frontend, backend];
+	assert AppRecords.partialDelete(state, [frontend, backend]) == [solo];
+	assert AppRecords.partialDelete(state, [frontend, backend, solo]) == [];
+	assert AppRecords.partialDelete(state, [frontend, backend, solo, draft]) == [];
+};
+
 // --- icons ----------------------------------------------------------------------------------------------------------------
 
 do {

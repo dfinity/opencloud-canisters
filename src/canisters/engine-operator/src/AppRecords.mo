@@ -401,6 +401,35 @@ module {
 		};
 	};
 
+	/// The canisters that a delete of `ids` leaves behind in a group it touches, in principal order. An app is deleted whole, and an
+	/// app of a suite only with the whole suite, so the group of an id is every canister of its app, or of every app of its suite.
+	public func partialDelete(state : State, ids : [Principal]) : [Principal] {
+		let asked = Set.fromIter(ids.values(), Principal.compare);
+		let groups = Set.empty<Text>();
+		for (id in ids.values()) {
+			switch (appOf(state, id)) {
+				case (?key) {
+					let suite = switch (suiteOf(state, key)) {
+						case (?s) state.suites.get(s);
+						case null null;
+					};
+					switch (suite) {
+						case (?s) for (app in s.apps.values()) groups.add(app);
+						case null groups.add(key);
+					};
+				};
+				case null ();
+			};
+		};
+		let missing = Set.empty<Principal>();
+		for (key in groups.values()) {
+			for (c in membersOf(state, key).values()) {
+				if (not asked.contains(c)) missing.add(c);
+			};
+		};
+		missing.values().toArray();
+	};
+
 	// --- writing ------------------------------------------------------------------------------------------------------------
 
 	/// Take `canister` out of its app, keeping nothing of it. A `#direct` app loses its main canister if that was it, and goes when it

@@ -49,6 +49,7 @@ import Operator "./Operator";
 import Operators "./Operators";
 import OperatorUpgrades "./OperatorUpgrades";
 import Payments "./Payments";
+import ProviderLinks "./ProviderLinks";
 import Proxies "./Proxies";
 import Purchases "./Purchases";
 import Rates "./Rates";
@@ -244,6 +245,12 @@ shared ({ caller = installer }) actor class EngineCanister(
 	// public table.
 	var customerPrices : Marketplace.CustomerPrices;
 
+	// The console principals node providers linked to themselves
+	// (`linkProviderPrincipal`) — supplied by the
+	// `20261222_000000_ProviderLinks` migration, empty: until a provider
+	// links one, only its own principal acts for it.
+	var providerLinks : ProviderLinks.Store;
+
 	// What each `buyEngine` did with the cycles it took (`Purchases`) —
 	// supplied by the `20261111_000100_EnginePurchases` migration: none.
 	var purchases : Purchases.Store;
@@ -291,6 +298,7 @@ shared ({ caller = installer }) actor class EngineCanister(
 		vettedProviders,
 		func() : Types.NetworkFee = networkFee
 	);
+	transient let providerLinkService = ProviderLinks.Service(providerLinks);
 	transient let billingService = Billing.Service(billingCycles, openBillingCycles, engineQuotes);
 	transient let paymentService = Payments.Service(
 		paymentIntents,
@@ -2096,23 +2104,19 @@ shared ({ caller = installer }) actor class EngineCanister(
 		networkFee;
 	};
 
-	/// Set the calling provider's price. The caller must be a vetted
-	/// provider; the row is always keyed to the caller (`args.dc = null`
-	/// applies to any datacenter).
+	/// Set the calling provider's price. The caller is a vetted provider or
+	/// a principal linked to one (`actingProvider`); the row is always keyed
+	/// to that provider (`args.dc = null` applies to any datacenter).
 	public shared ({ caller }) func setPrice(args : Types.SetPriceArgs) : async Types.Result<Types.PriceEntry> {
-		if (not marketplaceService.isVetted(caller)) {
-			return #err(#NotVetted);
-		};
-		marketplaceService.setPrice(args.node_type, args.dc, ?caller, args.net_cycles, now());
+		let ?provider = actingProvider(caller) else return #err(#NotVetted);
+		marketplaceService.setPrice(args.node_type, args.dc, ?provider, args.net_cycles, now());
 	};
 
-	/// Remove the calling provider's price. The caller must be a vetted
-	/// provider; idempotent.
+	/// Remove the calling provider's price. The caller is a vetted provider
+	/// or a principal linked to one; idempotent.
 	public shared ({ caller }) func clearPrice(args : Types.ClearPriceArgs) : async Types.Result<()> {
-		if (not marketplaceService.isVetted(caller)) {
-			return #err(#NotVetted);
-		};
-		marketplaceService.clearPrice(args.node_type, args.dc, ?caller);
+		let ?provider = actingProvider(caller) else return #err(#NotVetted);
+		marketplaceService.clearPrice(args.node_type, args.dc, ?provider);
 		#ok(());
 	};
 
@@ -2161,22 +2165,19 @@ shared ({ caller = installer }) actor class EngineCanister(
 	// that public price's network fee on top: a provider gives away its own
 	// share, down to nothing, and the customer still pays the fee.
 
-	/// Set the calling provider's price for `args.customer`. The caller must
-	/// be a vetted provider; `args.net_cycles = 0` gives the nodes away.
+	/// Set the calling provider's price for `args.customer`. The caller is a
+	/// vetted provider or a principal linked to one; `args.net_cycles = 0`
+	/// gives the nodes away.
 	public shared ({ caller }) func setCustomerPrice(args : Types.SetCustomerPriceArgs) : async Types.Result<Types.CustomerPriceEntry> {
-		if (not marketplaceService.isVetted(caller)) {
-			return #err(#NotVetted);
-		};
-		marketplaceService.setCustomerPrice(args.customer, caller, args.node_type, args.dc, args.net_cycles, now());
+		let ?provider = actingProvider(caller) else return #err(#NotVetted);
+		marketplaceService.setCustomerPrice(args.customer, provider, args.node_type, args.dc, args.net_cycles, now());
 	};
 
 	/// Remove the calling provider's price for `args.customer`. The caller
-	/// must be a vetted provider; idempotent.
+	/// is a vetted provider or a principal linked to one; idempotent.
 	public shared ({ caller }) func clearCustomerPrice(args : Types.ClearCustomerPriceArgs) : async Types.Result<()> {
-		if (not marketplaceService.isVetted(caller)) {
-			return #err(#NotVetted);
-		};
-		marketplaceService.clearCustomerPrice(args.customer, caller, args.node_type, args.dc);
+		let ?provider = actingProvider(caller) else return #err(#NotVetted);
+		marketplaceService.clearCustomerPrice(args.customer, provider, args.node_type, args.dc);
 		#ok(());
 	};
 
@@ -2197,6 +2198,123 @@ shared ({ caller = installer }) actor class EngineCanister(
 	/// Every customer price. Public, like the marketplace.
 	public query func listCustomerPrices() : async [Types.CustomerPriceEntry] {
 		marketplaceService.listCustomerPrices();
+	};
+
+	// --- provider console ---
+	//
+	// A node provider's key can sign a command but not sign in to the
+	// console, so the provider links the Internet Identity principal it
+	// signs in with to itself (`ProviderLinks.mo`). A linked principal sets
+	// the provider's prices and reads its nodes, accruals and payments, but
+	// links no one: only the provider's own key does.
+
+	/// The provider `caller` acts for: itself when vetted, else the vetted
+	/// provider it is linked to. `null` for anyone else.
+	func actingProvider(caller : Principal) : ?Principal {
+		if (marketplaceService.isVetted(caller)) return ?caller;
+		let ?link = providerLinkService.get(caller) else return null;
+		if (marketplaceService.isVetted(link.provider)) ?link.provider else null;
+	};
+
+	/// Whether `caller` may read what `provider` earns and runs: the provider
+	/// itself, a principal acting for it, or a platform admin.
+	func readsProvider(caller : Principal, provider : Principal) : Bool {
+		if (Principal.equal(caller, provider) or authService.isPlatformAdmin(caller)) return true;
+		switch (actingProvider(caller)) {
+			case (?p) Principal.equal(p, provider);
+			case null false;
+		};
+	};
+
+	/// Link `principal` to the calling provider, so it acts for the provider
+	/// in the console. The caller must be a vetted provider, calling with its
+	/// own key; `principal` must not be a vetted provider, nor linked to
+	/// another (`#AlreadyExists`). Linking it again answers the link it has.
+	public shared ({ caller }) func linkProviderPrincipal(principal : Principal) : async Types.Result<Types.ProviderLink> {
+		if (not marketplaceService.isVetted(caller)) return #err(#NotVetted);
+		if (marketplaceService.isVetted(principal)) {
+			return #err(#BadRequest("a vetted provider can't act for another"));
+		};
+		providerLinkService.link(caller, principal, now());
+	};
+
+	/// Remove `principal`'s link. The provider it acts for, the principal
+	/// itself or a platform admin may; idempotent.
+	public shared ({ caller }) func unlinkProviderPrincipal(principal : Principal) : async Types.Result<()> {
+		let ?link = providerLinkService.get(principal) else return #ok(());
+		let allowed = Principal.equal(caller, link.provider) or Principal.equal(caller, principal) or authService.isPlatformAdmin(caller);
+		if (not allowed) return #err(#Unauthorized);
+		providerLinkService.unlink(principal);
+		#ok(());
+	};
+
+	/// The principals linked to `provider`. The provider, a principal acting
+	/// for it or a platform admin may read them.
+	public shared query ({ caller }) func listProviderLinks(provider : Principal) : async Types.Result<[Types.ProviderLink]> {
+		if (not readsProvider(caller, provider)) return #err(#Unauthorized);
+		#ok(providerLinkService.forProvider(provider));
+	};
+
+	/// The provider the caller acts for (`actingProvider`), and the link
+	/// that makes it so when the caller is not the provider itself. `null`
+	/// when the caller acts for none, though a link it has may wait on its
+	/// provider's vetting: `getProviderLink` reads it.
+	public shared query ({ caller }) func getMyProvider() : async ?Principal {
+		actingProvider(caller);
+	};
+
+	/// The link `principal` has, whether or not its provider is vetted.
+	/// Open to anyone: a link only says which provider a principal acts for.
+	public query func getProviderLink(principal : Principal) : async ?Types.ProviderLink {
+		providerLinkService.get(principal);
+	};
+
+	/// Every registry node of `provider`, and the engine each one is in.
+	/// The provider, a principal acting for it or a platform admin may read
+	/// them: unlike `getRegistryNodes`, this names each engine's owner, the
+	/// customer a provider prices with `setCustomerPrice`. `null` until the
+	/// copy has caught up. A query only (`QUERY_ONLY`).
+	public shared query ({ caller }) func listProviderNodes(provider : Principal) : async Types.Result<?Types.ProviderNodes> {
+		if (IC.isReplicated()) return #err(QUERY_ONLY);
+		if (not readsProvider(caller, provider)) return #err(#Unauthorized);
+		if (not registryMirror.caughtUp()) return #ok(null);
+		// One pass over the engines, not one a node: many nodes share a subnet.
+		let liveBySubnet = Map.empty<Principal, Types.Engine>();
+		for (e in engineService.all().vals()) {
+			switch (e.subnet_id, e.deleted_at) {
+				case (?subnetId, null) Map.add(liveBySubnet, Principal.compare, subnetId, e);
+				case _ ();
+			};
+		};
+		let out = List.empty<Types.ProviderNode>();
+		var start : ?Principal = null;
+		label pages loop {
+			let page = switch (registryMirror.nodesPage(start, ?RegistryMirror.MAX_NODES_PAGE)) {
+				case (#ok p) p;
+				case (#err reason) return #err(#Internal(reason));
+			};
+			for (node in page.nodes.vals()) {
+				if (node.provider == ?provider) {
+					let engine = switch (node.subnet) {
+						case null null;
+						case (?subnetId) switch (Map.get(liveBySubnet, Principal.compare, subnetId)) {
+							case (?e) ?{
+								engine_id = e.id;
+								owner = e.owner;
+								subscription_id = e.subscription_id;
+							};
+							case null null;
+						};
+					};
+					List.add(out, { node; engine });
+				};
+			};
+			switch (page.next) {
+				case null break pages;
+				case (?next) start := ?next;
+			};
+		};
+		#ok(?{ nodes = List.toArray(out); registry_version = registryMirror.version() });
 	};
 
 	// --- funding subaccounts (derived) ---
@@ -5260,7 +5378,7 @@ shared ({ caller = installer }) actor class EngineCanister(
 	public shared query ({ caller }) func listProviderAccruals(
 		provider : Principal
 	) : async Types.Result<[Types.ProviderAccrual]> {
-		if (not Principal.equal(caller, provider) and not authService.isPlatformAdmin(caller)) return #err(#Unauthorized);
+		if (not readsProvider(caller, provider)) return #err(#Unauthorized);
 		let out = List.empty<Types.ProviderAccrual>();
 		for (id in billingService.openCycleIds().vals()) {
 			switch (billingService.openCycle(id)) {
@@ -5305,7 +5423,7 @@ shared ({ caller = installer }) actor class EngineCanister(
 	public shared query ({ caller }) func listProviderPayments(
 		provider : Principal
 	) : async Types.Result<[Types.PaymentRecord]> {
-		if (not Principal.equal(caller, provider) and not authService.isPlatformAdmin(caller)) return #err(#Unauthorized);
+		if (not readsProvider(caller, provider)) return #err(#Unauthorized);
 		#ok(paymentService.recordsForProvider(provider));
 	};
 
@@ -5917,6 +6035,12 @@ shared ({ caller = installer }) actor class EngineCanister(
 			#listBillingCycles : Any;
 			#getBilledNode : Any;
 			#listProviderAccruals : Any;
+			#listProviderLinks : Any;
+			#getMyProvider : Any;
+			#getProviderLink : Any;
+			#listProviderNodes : Any;
+			#linkProviderPrincipal : Any;
+			#unlinkProviderPrincipal : Any;
 			#listProviderPayments : Any;
 			#listSubscriptionPayments : Any;
 			#listPayments : Any;
@@ -6010,6 +6134,10 @@ shared ({ caller = installer }) actor class EngineCanister(
 				#getBilledNode _ or
 				#listProviderAccruals _ or
 				#listProviderPayments _ or
+				#listProviderLinks _ or
+				#getMyProvider _ or
+				#getProviderLink _ or
+				#listProviderNodes _ or
 				#listSubscriptionPayments _ or
 				#listPayments _ or
 				#listBilledEngines _ or
@@ -6052,6 +6180,8 @@ shared ({ caller = installer }) actor class EngineCanister(
 				#clearCustomerPrice _ or
 				#adminSetCustomerPrice _ or
 				#adminClearCustomerPrice _ or
+				#linkProviderPrincipal _ or
+				#unlinkProviderPrincipal _ or
 				#quoteEngine _ or
 				#reserveEngine _ or
 				#reserveNodes _ or

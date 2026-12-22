@@ -1238,6 +1238,36 @@ type RateResult = variant { ok : Rate; err : EngineError };
 type PriceEntryResult = variant { ok : PriceEntry; err : EngineError };
 type CustomerPriceEntryResult = variant { ok : CustomerPriceEntry; err : EngineError };
 
+// A console principal a node provider linked to itself
+// (linkProviderPrincipal): it acts for the provider while the provider is
+// vetted.
+type ProviderLink = record {
+	"principal" : principal;
+	provider : principal;
+	linked_at : Timestamp;
+};
+type ProviderLinkResult = variant { ok : ProviderLink; err : EngineError };
+type ProviderLinkListResult = variant { ok : vec ProviderLink; err : EngineError };
+
+// The engine a provider's node is in.
+type ProviderNodeEngine = record {
+	engine_id : EngineId;
+	owner : principal;
+	subscription_id : opt SubscriptionId;
+};
+// One of a provider's registry nodes, and the engine it is in: null when it
+// is free or in a subnet this canister did not build.
+type ProviderNode = record {
+	node : RegistryNodeInfo;
+	engine : opt ProviderNodeEngine;
+};
+type ProviderNodes = record {
+	nodes : vec ProviderNode;
+	// The registry version the copy was at.
+	registry_version : nat64;
+};
+type ProviderNodesResult = variant { ok : opt ProviderNodes; err : EngineError };
+
 type SubscriptionResult = variant { ok : Subscription; err : EngineError };
 type SubscriptionListResult = variant { ok : vec Subscription; err : EngineError };
 type TransitionListResult = variant { ok : vec Transition; err : EngineError };
@@ -1640,8 +1670,9 @@ service : (InitArgs) -> {
 	getSubscriptionTransitions : (SubscriptionId, nat64, nat) -> (TransitionListResult) query;
 	checkSubscriptionLogConsistency : () -> (SubscriptionIdListResult) query;
 
-	// Node marketplace. A vetted provider self-serves setPrice/clearPrice
-	// (always keyed to the caller); a platform admin uses
+	// Node marketplace. A vetted provider, or a principal linked to one,
+	// self-serves setPrice/clearPrice (always keyed to the provider); a
+	// platform admin uses
 	// adminSetPrice/adminClearPrice to target any provider (or the global
 	// default) and bypass vetting. The network fee (net -> gross) is
 	// configurable by a platform admin. Prices are cycles per day; each
@@ -1665,14 +1696,30 @@ service : (InitArgs) -> {
 	listMarketplacePrices : () -> (vec MarketplaceEntry) query;
 
 	// Customer prices: a provider's price for one engine owner, vetted
-	// provider self-serve (keyed to the caller) or platform admin for any
-	// provider. Never for type4 or type4_5, which pay their provider nothing.
+	// provider (or a principal linked to one) self-serve, keyed to the
+	// provider, or platform admin for any provider. Never for type4 or type4_5, which pay their provider nothing.
 	// Public read.
 	setCustomerPrice : (SetCustomerPriceArgs) -> (CustomerPriceEntryResult);
 	clearCustomerPrice : (ClearCustomerPriceArgs) -> (UnitResult);
 	adminSetCustomerPrice : (AdminSetCustomerPriceArgs) -> (CustomerPriceEntryResult);
 	adminClearCustomerPrice : (AdminClearCustomerPriceArgs) -> (UnitResult);
 	listCustomerPrices : () -> (vec CustomerPriceEntry) query;
+
+	// Provider console. A provider's key signs commands but can't sign in, so
+	// the provider links the Internet Identity principal it signs in with
+	// (linkProviderPrincipal, called with the provider's own key; at most 16
+	// each). A linked principal sets the provider's prices and reads its
+	// nodes, accruals and payments, but links no one. unlinkProviderPrincipal:
+	// the provider, the linked principal or a platform admin. getMyProvider:
+	// the provider the caller acts for. listProviderNodes names each engine's
+	// owner, so only the provider, its linked principals and platform admins
+	// read it; a query only.
+	linkProviderPrincipal : (principal) -> (ProviderLinkResult);
+	unlinkProviderPrincipal : (principal) -> (UnitResult);
+	listProviderLinks : (principal) -> (ProviderLinkListResult) query;
+	getMyProvider : () -> (opt principal) query;
+	getProviderLink : (principal) -> (opt ProviderLink) query;
+	listProviderNodes : (principal) -> (ProviderNodesResult) query;
 
 	// Derived funding subaccounts
 	billingSubaccount : (SubscriptionId) -> (blob) query;
@@ -1993,7 +2040,8 @@ service : (InitArgs) -> {
 	// listFundingPositions.
 	listBilledEngines : (ListBilledEnginesArgs) -> (BilledEnginesPage) query;
 
-	// Provider reads: the caller themselves, or a platform admin.
+	// Provider reads: the provider, a principal linked to it, or a platform
+	// admin.
 	listProviderAccruals : (principal) -> (ProviderAccrualListResult) query;
 	listProviderPayments : (principal) -> (PaymentRecordListResult) query;
 

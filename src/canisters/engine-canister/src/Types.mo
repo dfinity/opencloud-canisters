@@ -469,6 +469,36 @@ module {
 		dc : ?DatacenterId;
 	};
 
+	/// A console principal a node provider linked to itself
+	/// (`linkProviderPrincipal`): it acts for the provider while the provider
+	/// is vetted.
+	public type ProviderLink = {
+		principal : Principal;
+		provider : Principal;
+		linked_at : Timestamp;
+	};
+
+	/// The engine a provider's node is in (`listProviderNodes`).
+	public type ProviderNodeEngine = {
+		engine_id : EngineId;
+		owner : Principal;
+		subscription_id : ?SubscriptionId;
+	};
+
+	/// One of a provider's registry nodes and the engine it is in, if any.
+	public type ProviderNode = {
+		node : RegistryNodeInfo;
+		/// `null` when the node is in no engine here: free, or in a subnet
+		/// this canister did not build.
+		engine : ?ProviderNodeEngine;
+	};
+
+	public type ProviderNodes = {
+		nodes : [ProviderNode];
+		/// The registry version the copy was at.
+		registry_version : Nat64;
+	};
+
 	// --- canister-managed billing ---
 
 	public type Account = {

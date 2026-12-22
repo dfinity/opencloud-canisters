@@ -4,6 +4,11 @@ Which canisters each OpenCloud release changed, newest first. A canister changed
 
 Each sync writes this file again from the history of this repository.
 
+## v1.3.0 (2026-12-22)
+
+- `engine-canister`: changed, sha256 `d99e6e7be867a1c7e0793ce600f93d9bc1668ca129afcc8f256284fbdda70329`
+- `engine-operator`: changed, sha256 `c94a9a20a7cf3b2697334f78f83a6330976ec0b066a3b30782bea43fd85a2c21`
+
 ## v1.2.0 (2026-12-21)
 
 - `engine-canister`: changed, sha256 `c5f57afe6fed4d694f19ecf2a8fb637a8aa699e14fda028de54ceb0f26ddf47d`

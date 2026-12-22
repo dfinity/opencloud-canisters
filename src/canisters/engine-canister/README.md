@@ -258,9 +258,30 @@ fallback. Prices are **cycles per day** (`Nat`), and every stored price keeps
   never raises its price for one customer. Refused for `type4` and
   `type4_5`: they pay their provider nothing (`Payments.paysProvider`), so
   their whole price is the burn. Locked at the quote like every price. A
-  vetted provider uses `setCustomerPrice` / `clearCustomerPrice` (keyed to
-  the caller); a platform admin `adminSetCustomerPrice` /
+  vetted provider, or a principal linked to one, uses `setCustomerPrice` /
+  `clearCustomerPrice` (keyed to the provider); a platform admin `adminSetCustomerPrice` /
   `adminClearCustomerPrice` for any provider.
+- **Linked console principals** (`ProviderLinks.mo`). A provider's key is
+  usually a hardware key: it signs a command but can't sign in to the
+  console. So the provider signs in with Internet Identity and links that
+  principal to itself, calling `linkProviderPrincipal(principal)` with its
+  own key. Only a vetted provider links, at most 16 principals
+  (`MAX_LINKS_PER_PROVIDER`), and each principal links to one provider:
+  never the anonymous one, the provider itself or another vetted provider.
+  A linked principal acts for the provider (`actingProvider` in `main.mo`):
+  `setPrice`, `clearPrice`, `setCustomerPrice` and `clearCustomerPrice`
+  write the provider's rows, and it reads `listProviderLinks`,
+  `listProviderNodes`, `listProviderAccruals` and `listProviderPayments`
+  for it. It links no one. `unlinkProviderPrincipal` is open to the
+  provider, the linked principal and platform admins. A link acts only
+  while its provider is vetted: unvetting leaves it in place, inert.
+  `getMyProvider` answers the provider the caller acts for;
+  `getProviderLink` answers any principal's link, public.
+  `listProviderNodes` is the provider's registry nodes with the engine each
+  is in and that engine's owner, the principal a customer price names, so
+  it answers only the provider, its linked principals and platform admins.
+  The console's node provider page (flag `nodeProviders`) is built on these
+  calls.
 - **Seeded only when asked, and only into an empty table.** Both must hold:
   `initArgs.initial_prices` (`opt vec AdminSetPriceArgs`) is present **and** the
   table has no rows. Omit it and nothing is written. The guard is
