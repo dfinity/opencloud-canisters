@@ -841,6 +841,22 @@ type AdoptEngineArgs = record {
 	engine_id : EngineId;
 };
 
+// What a parked engine's account must hold for a deposit to bring it back,
+// at today's prices.
+type ReviveQuote = record {
+	// What the engine's nodes cost a day.
+	daily_cost : CyclesAmount;
+	// The days the account must cover: 30 past the owner's halt line.
+	days : nat;
+	// daily_cost times days.
+	required : CyclesAmount;
+	// The account's free balance, as last read.
+	free : CyclesAmount;
+	// What is still to deposit: required plus what the account still owes,
+	// less its balance; 0 once covered.
+	shortfall : CyclesAmount;
+};
+
 type FundingPosition = record {
 	subscription_id : SubscriptionId;
 	// The engine the subscription bills, so a list of positions names its
@@ -1220,6 +1236,7 @@ type EngineProxyIdListResult = variant { ok : vec EngineProxyId; err : EngineErr
 
 type QuoteResult = variant { ok : Quote; err : EngineError };
 type BillingCycleResult = variant { ok : BillingCycle; err : EngineError };
+type ReviveQuoteResult = variant { ok : ReviveQuote; err : EngineError };
 type BillingCycleListResult = variant { ok : vec BillingCycle; err : EngineError };
 type BilledNodeResult = variant { ok : BilledNode; err : EngineError };
 type FundingPositionResult = variant { ok : FundingPosition; err : EngineError };
@@ -1858,6 +1875,15 @@ service : (InitArgs) -> {
 	// the account for the days it should run. Adopted nodes start past any
 	// guarantee. Idempotent on an engine already managed. Platform admin only.
 	adoptEngine : (AdoptEngineArgs) -> (BillingCycleResult);
+	// A deposit revives a parked engine: its tick (the pass's, or the one a
+	// payment processor makes after delivering) takes it back as adoptEngine
+	// does once its billing account's free balance covers 30 days past the
+	// owner's halt line at today's prices, then runs it. getReviveQuote says
+	// what that asks, off the registry copy and the account's last reading:
+	// for the owner or an admin of the engine, or a platform admin.
+	// BadRequest for an engine not parked or a balance not read yet; Internal
+	// while the registry copy catches up.
+	getReviveQuote : (EngineId) -> (ReviveQuoteResult) query;
 
 	// Manual triggers. runBillingPass is the tick pass its 5-minute timer
 	// runs: tickSubscription for every engine the canister bills or has

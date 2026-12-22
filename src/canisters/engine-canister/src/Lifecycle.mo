@@ -115,6 +115,13 @@ module {
 	/// delete); the rest is catch-up after downtime, a day per step.
 	public let MAX_STEPS : Nat = 8;
 
+	/// The days a parked engine's account must cover for a deposit to bring
+	/// it back ([Service.revive]): a month. A revival turns automatic top-up
+	/// on, which charges once the runway comes within its trigger (7 days by
+	/// default): a month ahead keeps the first charge weeks away, so a code
+	/// that paid the revival is not followed by a charge within minutes.
+	public let REVIVE_MIN_DAYS : Nat = 30;
+
 	let SHORT_OF_QUOTE = "insufficient funds: required ";
 
 	/// A reservation's tick while its account does not cover the quote
@@ -1172,6 +1179,47 @@ module {
 				case (#err e) return #err(e);
 				case (#ok _) ();
 			};
+			openAdopted(sub, engine, quoted);
+		};
+
+		/// [adopt] for a parked engine its owner paid for, off the balance the
+		/// caller just read: only once the account's free balance covers
+		/// [reviveDays] at the prices `quoted` locks, so the engine neither halts
+		/// again at once nor drains within the week. Short of that, refused.
+		public func revive(
+			sub : Types.Subscription,
+			engine : Types.Engine,
+			quoted : [Types.QuotedNode],
+			balance : Types.CyclesAmount
+		) : Types.Result<Types.BillingCycle> {
+			let required = reviveRequired(sub, quoted);
+			let free = position(sub, balance).free;
+			if (free < required) {
+				return #err(#BadRequest("the balance covers " # Nat.toText(free) # " cycles of the " # Nat.toText(required) # " a revival needs"));
+			};
+			openAdopted(sub, engine, quoted);
+		};
+
+		/// The days a revival's balance covers: [REVIVE_MIN_DAYS] past the
+		/// owner's halt line, which halts an engine with less ahead of it.
+		public func reviveDays(sub : Types.Subscription) : Nat {
+			REVIVE_MIN_DAYS + Option.get(halts.get(sub.engine_id), 0);
+		};
+
+		/// What a revival asks the account to hold: [reviveDays] of the
+		/// engine's nodes at the prices `quoted` gives them.
+		public func reviveRequired(sub : Types.Subscription, quoted : [Types.QuotedNode]) : Types.CyclesAmount {
+			var day = 0;
+			for (q in quoted.vals()) { day += q.price.gross_cycles };
+			day * reviveDays(sub);
+		};
+
+		/// [adopt]'s writes, once the nodes are priced and the account read.
+		func openAdopted(
+			sub : Types.Subscription,
+			engine : Types.Engine,
+			quoted : [Types.QuotedNode]
+		) : Types.Result<Types.BillingCycle> {
 			switch (billing.openCycle(sub.id)) {
 				case (?cycle) return #ok(cycle);
 				case null ();

@@ -352,6 +352,7 @@ module {
 
 	public func createSession(order : Types.OrderRecord, processor : Text, args : SessionArgs) : Request {
 		let meta = orderMetadata(order, processor);
+		if (args.free and args.save_card) return createSetupSession(order, meta, args);
 		var fields : [Form.Field] = [
 			("mode", "payment"),
 			("customer", args.customer),
@@ -392,14 +393,64 @@ module {
 		};
 	};
 
+	/// A free page that saves the card, for the automatic top-ups that follow
+	/// what the code paid: Checkout in setup mode, because a
+	/// payment-mode page with nothing to pay collects no card. It charges
+	/// nothing and takes no code, which setup mode does not apply: the order
+	/// holds the code, and the record invoice made after delivery applies it,
+	/// so Stripe counts the redemption (`createRecordInvoice`).
+	func createSetupSession(order : Types.OrderRecord, meta : [(Text, Text)], args : SessionArgs) : Request {
+		let fields : [Form.Field] = [
+			("mode", "setup"),
+			("currency", "usd"),
+			("customer", args.customer),
+			("success_url", args.success_url),
+			("cancel_url", args.cancel_url),
+			("client_reference_id", order.id),
+			("expires_at", Int.toText(args.expires_at)),
+			// The card is what automatic top-ups charge off-session; a wallet
+			// such as Apple Pay or Google Pay saves a card too.
+			("payment_method_types[0]", "card"),
+			("custom_text[submit][message]", setupMessage(args.name))
+		];
+		{
+			method = #post;
+			path = "/v1/checkout/sessions";
+			fields = fields.concat(metadataFields([], meta)).concat(metadataFields(["setup_intent_data"], meta));
+			idempotency_key = ?Orders.idempotencyKey(order, "session");
+			max_response_bytes = LARGE;
+			shape = #sessionCreated;
+		};
+	};
+
+	/// What a setup page tells the buyer above its button: Checkout shows no
+	/// line on it, so this says what the code pays and what the card is for.
+	/// The page saves the card whether or not the buyer turned automatic
+	/// top-up on (added funds save it either way), so it promises no charge.
+	public func setupMessage(name : Text) : Text = "Nothing is charged today: your code pays for " # name # ". Your card is saved for automatic top-up, which charges it only while top-up is on.";
+
+	/// Whether a session read is a setup page's (`createSetupSession`).
+	public func isSetupSession(session : Json.Value) : Bool = Json.text(session, ["mode"]) == ?"setup";
+
+	/// The card a setup page saved, off its setup intent's payment method.
+	public func setupCard(session : Json.Value) : CardDetails {
+		let path = ["setup_intent", "payment_method", "card"];
+		{
+			brand = Json.text(session, path.concat(["brand"]));
+			last4 = Json.text(session, path.concat(["last4"]));
+			country = Json.text(session, path.concat(["country"]));
+		};
+	};
+
 	/// With its payment intent expanded (the card it was paid with, whose
 	/// customer says whether it was saved, and its charge, whose receipt the
-	/// order shows), its discounts' promotion codes (where the coupon is on
+	/// order shows), a setup page's setup intent and the card it saved, its
+	/// discounts' promotion codes (where the coupon is on
 	/// `2026-04-22.dahlia`) and its invoice.
 	public func retrieveSession(id : Text) : Request = {
 		method = #get;
 		path = "/v1/checkout/sessions/" # id;
-		fields = [("expand[]", "payment_intent.payment_method"), ("expand[]", "payment_intent.latest_charge"), ("expand[]", "discounts.promotion_code"), ("expand[]", "invoice")];
+		fields = [("expand[]", "payment_intent.payment_method"), ("expand[]", "payment_intent.latest_charge"), ("expand[]", "setup_intent.payment_method"), ("expand[]", "discounts.promotion_code"), ("expand[]", "invoice")];
 		idempotency_key = null;
 		max_response_bytes = EXPANDED;
 		shape = #session;
@@ -420,7 +471,7 @@ module {
 	public func listPromotionCodes(code : Text) : Request = {
 		method = #get;
 		path = "/v1/promotion_codes";
-		fields = [("code", code), ("active", "true"), ("limit", "1"), ("expand[]", "data.promotion.coupon")];
+		fields = [("code", code), ("active", "true"), ("limit", "1"), ("expand[]", "data.promotion.coupon"), ("expand[]", "data.promotion.coupon.applies_to")];
 		idempotency_key = null;
 		max_response_bytes = SMALL;
 		shape = #promotionCodes;
@@ -432,7 +483,7 @@ module {
 	public func retrievePromotionCode(id : Text) : Request = {
 		method = #get;
 		path = "/v1/promotion_codes/" # id;
-		fields = [("expand[]", "promotion.coupon")];
+		fields = [("expand[]", "promotion.coupon"), ("expand[]", "promotion.coupon.applies_to")];
 		idempotency_key = null;
 		max_response_bytes = SMALL;
 		shape = #promotionCode;
@@ -473,7 +524,8 @@ module {
 			("promotion[coupon]", coupon),
 			("customer", customer),
 			("max_redemptions", "1"),
-			("expand[]", "promotion.coupon")
+			("expand[]", "promotion.coupon"),
+			("expand[]", "promotion.coupon.applies_to")
 		].concat(
 			switch (restrictions.minimum_amount) {
 				case (?(amount, currency)) [("restrictions[minimum_amount]", Nat.toText(amount)), ("restrictions[minimum_amount_currency]", currency)];
@@ -517,6 +569,21 @@ module {
 		/// not deleted).
 		coupon_valid : Bool;
 		minimum_amount_cents : ?Nat;
+		/// The one customer the code is restricted to, if any (`customer`).
+		customer : ?Text;
+		/// Only for a customer's first payment
+		/// (`restrictions.first_time_transaction`).
+		first_time_only : Bool;
+		/// The coupon applies to some products only (`applies_to.products`,
+		/// expanded): none of them is the processor's, which prices its lines
+		/// with no product.
+		product_restricted : Bool;
+		/// When the code stops being redeemable, Unix seconds: the earlier of
+		/// the code's `expires_at` and its coupon's `redeem_by`.
+		expires_at : ?Int;
+		/// The code itself was redeemed as often as it may be (`times_redeemed`
+		/// reached `max_redemptions`, as the response's transform judged it).
+		used_up : Bool;
 		/// The coupon's `metadata.allow_nano` is `true` (trimmed, any case):
 		/// the code opens nano nodes, which are in limited early access. The
 		/// same key the backend read on its own Stripe account.
@@ -529,7 +596,7 @@ module {
 	public func listPromotionCatalogue(startingAfter : ?Text) : Request = {
 		method = #get;
 		path = "/v1/promotion_codes";
-		fields = [("active", "true"), ("limit", Nat.toText(CATALOGUE_PAGE)), ("expand[]", "data.promotion.coupon")].concat(
+		fields = [("active", "true"), ("limit", Nat.toText(CATALOGUE_PAGE)), ("expand[]", "data.promotion.coupon"), ("expand[]", "data.promotion.coupon.applies_to")].concat(
 			switch (startingAfter) {
 				case (?id) [("starting_after", id)];
 				case null [];
@@ -596,6 +663,16 @@ module {
 			currency = Json.text(item, at.concat(["currency"]));
 			coupon_valid = not deleted and (switch (Json.bool(item, at.concat(["valid"]))) { case (?v) v; case null true });
 			minimum_amount_cents = Json.nat(item, ["restrictions", "minimum_amount"]);
+			customer = Json.idOrObjectId(item, ["customer"]);
+			first_time_only = Json.bool(item, ["restrictions", "first_time_transaction"]) == ?true;
+			product_restricted = Json.bool(item, at.concat(["applies_to", "restricted"])) == ?true;
+			used_up = Json.bool(item, ["used_up"]) == ?true;
+			expires_at = switch (Json.nat(item, ["expires_at"]), Json.nat(item, at.concat(["redeem_by"]))) {
+				case (?a, ?b) ?Nat.min(a, b);
+				case (?a, null) ?a;
+				case (null, ?b) ?b;
+				case (null, null) null;
+			};
 			allows_nano = switch (Json.text(item, at.concat(["metadata", "allow_nano"]))) {
 				case (?v) Text.toLower(Text.trim(v, #char ' ')) == "true";
 				case null false;
@@ -752,10 +829,12 @@ module {
 
 	/// A draft no one but these calls advances, charged automatically so
 	/// Stripe sends no payment request for it, with the order's metadata. It
-	/// takes none of the customer's discounts (`discounts` empty): it states
-	/// what the payment took, and a coupon meant for top-ups took nothing off
-	/// it.
-	public func createRecordInvoice(order : Types.OrderRecord, processor : Text, customer : Text, description : Text) : Request = {
+	/// takes none of the customer's discounts: it states what the payment
+	/// took, and a coupon meant for top-ups took nothing off it. A setup
+	/// page's record takes the page's own code (`code`, `promo_…`) instead,
+	/// which brings it to $0 and has Stripe count the redemption that
+	/// Checkout in setup mode did not.
+	public func createRecordInvoice(order : Types.OrderRecord, processor : Text, customer : Text, description : Text, code : ?Text) : Request = {
 		method = #post;
 		path = "/v1/invoices";
 		fields = [
@@ -764,7 +843,10 @@ module {
 			("collection_method", "charge_automatically"),
 			("pending_invoice_items_behavior", "exclude"),
 			("description", description),
-			("discounts", "")
+			switch (code) {
+				case (?promo) ("discounts[0][promotion_code]", promo);
+				case null ("discounts", "");
+			}
 		].concat(metadataFields([], orderMetadata(order, processor).concat([(META_RECORD, "true")])));
 		idempotency_key = ?Orders.idempotencyKey(order, "record");
 		max_response_bytes = LARGE;

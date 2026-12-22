@@ -531,9 +531,10 @@ nodes' day`. Passed → every node in the subnet since before the check is
    `delete_engine`, lump sums, `#Terminated` — or, under `deferred_delete`,
    the cycle closes and the engine is parked for the admin (see the switch
    below). The warning is `drains_at`, the check that fails; there is no
-   canister-side freeze or grace, and a deposit after the decision does not
-   revive the engine on its own: a parked one comes back through
-   `adoptEngine`.
+   canister-side freeze or grace, and a deposit after a deletion revives
+   nothing. A parked engine comes back through `adoptEngine`, or at its next
+   tick once a deposit leaves its account covering 30 days past its halt
+   line (see the switch below).
 4. **Cycles** — 30 checks at the prices the nodes joined at, adopted ones
    included (until migration 11 an adopted cycle 0 ran to the period end it
    was given; the migration ended every open cycle 30 days after its start,
@@ -666,7 +667,15 @@ one consequence of it without changing a decision:
   take the engine back under billing with a fresh cycle (the record goes),
   and its next tick runs it again once its balance is past its halt line, at
   once with none; or `executeDeferredDeletion` deletes the subnet, soft-deletes the engine
-  and terminates the row `#Cancelled` with nothing left to pay. A mistaken
+  and terminates the row `#Cancelled` with nothing left to pay. A deposit decides it
+  too: a parked engine's tick, which reads its balance as the pass reads
+  every parked one, revives it as `adoptEngine` would once the account's free
+  balance covers `REVIVE_MIN_DAYS` (30) past the owner's halt line at today's
+  prices, then holds the halt line, which runs it. The owner pays through a
+  payment processor's add-funds, which already funds a parked engine and
+  ticks it after delivery, so the engine runs within seconds of the payment.
+  `getReviveQuote` says what a revival asks, off the registry copy and the
+  account's last reading. A mistaken
   drain therefore costs the parked days of downtime and nothing else; while
   parked, the nodes are held unpaid but serve nothing. Explicit teardowns are made whatever the switch says:
   the owner's delete (`deleteEngine`, the console's or a platform admin's) and

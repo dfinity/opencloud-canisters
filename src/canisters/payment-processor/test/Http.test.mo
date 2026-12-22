@@ -197,6 +197,44 @@ do {
 	assert Json.get(s, ["payment_intent", "latest_charge", "outcome"]) == null;
 };
 
+// --- a setup page that saved a card -----------------------------------------------
+
+let setupA = "{" #
+"\"id\":\"cs_live_s1\",\"object\":\"checkout.session\",\"mode\":\"setup\",\"status\":\"complete\"," #
+"\"payment_status\":\"no_payment_required\",\"amount_subtotal\":null,\"amount_total\":null,\"currency\":\"usd\"," #
+"\"customer\":\"cus_1\",\"customer_details\":{\"email\":\"buyer@example.com\"},\"payment_intent\":null," #
+"\"setup_intent\":{\"id\":\"seti_1\",\"object\":\"setup_intent\",\"status\":\"succeeded\"," #
+"\"client_secret\":\"seti_1_secret_one\",\"created\":1760000000," #
+"\"payment_method\":{\"id\":\"pm_1\",\"object\":\"payment_method\",\"customer\":\"cus_1\"," #
+"\"card\":{\"brand\":\"visa\",\"last4\":\"4242\",\"country\":\"CH\",\"checks\":{\"cvc_check\":\"pass\"}}}}," #
+"\"metadata\":{\"order_id\":\"order-4\",\"processor\":\"dfinity\"}}";
+
+// The same read off another replica: the secret and the card's checks differ,
+// and the customer came back expanded.
+let setupB = "{" #
+"\"id\":\"cs_live_s1\",\"object\":\"checkout.session\",\"mode\":\"setup\",\"status\":\"complete\"," #
+"\"payment_status\":\"no_payment_required\",\"amount_subtotal\":null,\"amount_total\":null,\"currency\":\"usd\"," #
+"\"customer\":\"cus_1\",\"customer_details\":{\"email\":\"buyer@example.com\"},\"payment_intent\":null," #
+"\"setup_intent\":{\"id\":\"seti_1\",\"object\":\"setup_intent\",\"status\":\"succeeded\"," #
+"\"client_secret\":\"seti_1_secret_two\",\"created\":1760000000," #
+"\"payment_method\":{\"id\":\"pm_1\",\"customer\":{\"id\":\"cus_1\",\"object\":\"customer\"}," #
+"\"card\":{\"last4\":\"4242\",\"brand\":\"visa\",\"country\":\"CH\",\"checks\":null}}}," #
+"\"metadata\":{\"processor\":\"dfinity\",\"order_id\":\"order-4\"}}";
+
+assert agree(#session, setupA, setupB);
+
+do {
+	let s = agreed(#session, setupA);
+	assert Stripe.isSetupSession(s);
+	assert Json.text(s, ["setup_intent", "status"]) == ?"succeeded";
+	assert Json.idOrObjectId(s, ["setup_intent", "payment_method"]) == ?"pm_1";
+	assert Json.idOrObjectId(s, ["setup_intent", "payment_method", "customer"]) == ?"cus_1";
+	let card = Stripe.setupCard(s);
+	assert card.brand == ?"visa" and card.last4 == ?"4242" and card.country == ?"CH";
+	assert Json.get(s, ["setup_intent", "client_secret"]) == null;
+	assert not Stripe.isSetupSession(agreed(#session, cardA));
+};
+
 // A page whose async payment failed: the decline the order records.
 let asyncFailed = "{\"id\":\"cs_live_c3\",\"mode\":\"payment\",\"status\":\"open\",\"payment_status\":\"unpaid\"," #
 "\"payment_intent\":{\"id\":\"pi_2\",\"status\":\"requires_payment_method\",\"created\":1760000000," #

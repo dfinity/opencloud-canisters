@@ -968,6 +968,22 @@ module {
 		engine_id : EngineId;
 	};
 
+	/// What a parked engine's account must hold for a deposit to bring it
+	/// back, at today's prices.
+	public type ReviveQuote = {
+		/// What the engine's nodes cost a day.
+		daily_cost : CyclesAmount;
+		/// The days the account must cover: 30 past the owner's halt line.
+		days : Nat;
+		/// `daily_cost` times `days`.
+		required : CyclesAmount;
+		/// The account's free balance, as last read.
+		free : CyclesAmount;
+		/// What is still to deposit: `required` plus what the account still
+		/// owes, less its balance; 0 once covered.
+		shortfall : CyclesAmount;
+	};
+
 	/// A what-if on a canister-managed engine: nodes added, nodes removed, a
 	/// deposit, or any mix of the three. A deposit alone may also be
 	/// previewed on a quote waiting on its funding.

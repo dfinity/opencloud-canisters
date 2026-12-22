@@ -650,6 +650,12 @@ shared actor class PaymentProcessor(initArgs : ?Types.InitArgs) = self {
 	/// The code as Stripe lists it on this processor's account, from the cache
 	/// or one GET counted against `spender`'s share of the minute's lookups;
 	/// `#ok null` for a code Stripe does not list as active.
+	/// [lookupPromotionCode] past the cache: what Stripe says of the code now.
+	func freshPromotion(code : Text, spender : LookupBudget.Spender) : async* Types.Result<?Stripe.PromotionCode> {
+		Map.remove(promotionCache, Text.compare, code);
+		await* lookupPromotionCode(code, spender);
+	};
+
 	func lookupPromotionCode(code : Text, spender : LookupBudget.Spender) : async* Types.Result<?Stripe.PromotionCode> {
 		switch (Map.get(promotionCache, Text.compare, code)) {
 			case (?(at, found)) if (Int64.toInt(now()) - Int64.toInt(at) <= PROMOTION_CACHE_NANOS) return #ok(found);
@@ -669,6 +675,65 @@ shared actor class PaymentProcessor(initArgs : ?Types.InitArgs) = self {
 		};
 	};
 
+	/// What Stripe checks of a code on its own page and cannot on a setup page,
+	/// which never shows it the code (`Stripe.createSetupSession`): the one
+	/// customer the code is restricted to, a first payment, and the products
+	/// its coupon applies to. Checked here
+	/// for every page a code makes free, so none delivers on a code Stripe
+	/// would refuse; a paying page is Stripe's to judge. A first payment is
+	/// one the payer has none before here, delivered or imported from the
+	/// backend: the payments of the account the processor's customers pay on.
+	func freeCodeProblem(promo : Stripe.PromotionCode, payer : Principal, customer : Text) : ?Text {
+		switch (promo.customer) {
+			case (?only) if (only != customer) return ?"the code is for another customer";
+			case null {};
+		};
+		if (promo.first_time_only and hasPaid(payer)) return ?"the code is for a first payment only";
+		if (promo.product_restricted) return ?"the code is for other products";
+		null;
+	};
+
+	/// An order past its payment: delivering it, delivered, or settling what
+	/// it could not deliver. A first-payment code is judged before, not after.
+	func delivering(state : Types.OrderState) : Bool {
+		switch (state) {
+			case (#paid or #funded or #undeliverable or #refunded or #needsReview) true;
+			case _ false;
+		};
+	};
+
+	/// Whether the order's page applied a code.
+	func hasCode(order : Types.OrderRecord) : Bool {
+		let #page args = order.request else return false;
+		trimmedCode(args.promotion_code) != null;
+	};
+
+	/// Whether the order's page used a first-payment code its payer has since
+	/// paid past: an order of theirs funded after the page opened. Read off
+	/// the codes the processor last listed; a code it no longer lists is not
+	/// judged again.
+	func firstPaymentTaken(order : Types.OrderRecord) : Bool {
+		let ?id = order.promotion_code_id else return false;
+		// By the promotion's id, not its text: Stripe lets promotions for
+		// different customers share a code's text.
+		for (promo in Map.values(catalogue)) {
+			if (promo.id == id) return promo.first_time_only and hasPaid(order.payer);
+		};
+		false;
+	};
+
+	/// Whether the payer has a payment here: an order of theirs funded, or one
+	/// the backend took before the processor, imported.
+	func hasPaid(payer : Principal) : Bool {
+		for (order in orderService.all()) {
+			if (order.payer == payer and order.funded_at != null) return true;
+		};
+		for (imported in Map.values(importedPayments)) {
+			if (imported.payer == payer) return true;
+		};
+		false;
+	};
+
 	/// Whether a listed code applies to a subtotal, and what it takes off:
 	/// Stripe's own verdict on the coupon, its currency and minimum, read
 	/// ahead of the payment. Coupons are Stripe's to grant, per processor.
@@ -677,6 +742,7 @@ shared actor class PaymentProcessor(initArgs : ?Types.InitArgs) = self {
 		#refused : Text;
 	} {
 		if (not promo.coupon_valid) return #refused("the code is no longer valid");
+		if (promo.used_up) return #refused("the code has been used up");
 		switch (promo.minimum_amount_cents) {
 			case (?minimum) if (subtotalCents < minimum) return #refused("the code needs a purchase of at least " # Pricing.dollars(minimum));
 			case null {};
@@ -912,6 +978,14 @@ shared actor class PaymentProcessor(initArgs : ?Types.InitArgs) = self {
 				case (#err f) #err(#Stripe(Stripe.failureText(f)));
 			};
 		} finally release(key);
+	};
+
+	/// Whether the order's page is a setup page: free, and saving the card
+	/// (`Stripe.createSetupSession`). A page made before setup pages, free and
+	/// saving, has the invoice Checkout made for it, which callers check.
+	func setupPage(order : Types.OrderRecord) : Bool = switch (order.request) {
+		case (#page args) args.save_card and order.total_cents == 0;
+		case (#charge _) false;
 	};
 
 	/// The order with its page: the one made already, or asked of Stripe now
@@ -1640,6 +1714,35 @@ shared actor class PaymentProcessor(initArgs : ?Types.InitArgs) = self {
 				case (#ok c) c;
 				case (#err e) return #err(Api.refusalOf(e));
 			};
+			// A page a code makes free never shows Stripe the code, so the code
+			// is read again now rather than off a cached read: one another
+			// page used up a moment ago is refused here, not after delivery.
+			switch (promo) {
+				case (?p) if (q.total_cents == 0) {
+					let fresh = switch (await* freshPromotion(p.code, { caller = payer; engine_id = args.engine_id })) {
+						case (#err e) return #err(Api.refusalOf(e));
+						case (#ok found) found;
+					};
+					switch (fresh) {
+						case (?f) if (f.id != p.id or not f.coupon_valid or f.used_up) return #err(#invalid("the code is no longer valid"));
+						case null return #err(#invalid("the code is no longer valid"));
+					};
+					switch (freeCodeProblem(p, payer, customer)) {
+						case (?reason) return #err(#invalid(reason));
+						case null {};
+					};
+				};
+				case null {};
+			};
+			// A page a code makes free closes when the code does: Stripe, which
+			// never sees the code there, could not refuse it once it lapsed.
+			let pageEnd : Int = switch (promo) {
+				case (?{ expires_at = ?codeEnd }) if (q.total_cents == 0) {
+					if (codeEnd < nowSeconds() + Pricing.MIN_EXPIRY_SECONDS) return #err(#invalid("the code expires too soon to use"));
+					Int.min(pageExpiry, codeEnd);
+				} else pageExpiry;
+				case _ pageExpiry;
+			};
 			// A payer with no card to charge pays on the page instead.
 			let saved : ?(Types.SavedMethod, Text) = switch (cardRead) {
 				case null null;
@@ -1696,7 +1799,7 @@ shared actor class PaymentProcessor(initArgs : ?Types.InitArgs) = self {
 				card = null;
 				coupon = switch (promo) { case (?p) ?p.coupon; case null null };
 				promotion_code_id = switch (promo) { case (?p) ?p.id; case null null };
-				page_expires_at = ?Int.toInt64(pageExpiry * Dates.NANOS_PER_SECOND);
+				page_expires_at = ?Int.toInt64(pageEnd * Dates.NANOS_PER_SECOND);
 			});
 			// The order made the engine's funding in progress, as this call's
 			// own; this call then holds its claim.
@@ -3443,9 +3546,12 @@ shared actor class PaymentProcessor(initArgs : ?Types.InitArgs) = self {
 	func readSession(json : Json.Value) : Payment {
 		let status = switch (Json.text(json, ["payment_status"])) { case (?s) s; case null "unknown" };
 		let authorized = Json.text(json, ["payment_intent", "status"]) == ?"requires_capture";
+		// A setup page took no payment: it is done once its card is saved.
+		let setup = Stripe.isSetupSession(json);
+		let setupDone = setup and Json.text(json, ["status"]) == ?"complete" and Json.text(json, ["setup_intent", "status"]) == ?"succeeded";
 		{
 			object_id = switch (Json.text(json, ["id"])) { case (?id) id; case null "" };
-			paid = Json.text(json, ["mode"]) == ?"payment" and (status == "paid" or status == "no_payment_required") and not authorized;
+			paid = setupDone or (Json.text(json, ["mode"]) == ?"payment" and (status == "paid" or status == "no_payment_required") and not authorized);
 			authorized;
 			refunded_cents = 0;
 			status;
@@ -3458,8 +3564,8 @@ shared actor class PaymentProcessor(initArgs : ?Types.InitArgs) = self {
 			currency = switch (Json.text(json, ["currency"])) { case (?c) c; case null "usd" };
 			customer = Json.idOrObjectId(json, ["customer"]);
 			payment_intent = Json.idOrObjectId(json, ["payment_intent"]);
-			payment_method = Json.idOrObjectId(json, ["payment_intent", "payment_method"]);
-			method_customer = Json.idOrObjectId(json, ["payment_intent", "payment_method", "customer"]);
+			payment_method = Json.idOrObjectId(json, [if (setup) "setup_intent" else "payment_intent", "payment_method"]);
+			method_customer = Json.idOrObjectId(json, [if (setup) "setup_intent" else "payment_intent", "payment_method", "customer"]);
 			coupon = Stripe.couponOf(json);
 			// A page's code is its own, never the customer's discount.
 			discounts = [];
@@ -3467,7 +3573,7 @@ shared actor class PaymentProcessor(initArgs : ?Types.InitArgs) = self {
 			invoice_url = Json.text(json, ["invoice", "hosted_invoice_url"]);
 			receipt_url = Json.text(json, ["payment_intent", "latest_charge", "receipt_url"]);
 			payer_email = Stripe.sessionEmail(json);
-			card = Stripe.sessionCard(json);
+			card = if (setup) Stripe.setupCard(json) else Stripe.sessionCard(json);
 		};
 	};
 
@@ -3516,7 +3622,16 @@ shared actor class PaymentProcessor(initArgs : ?Types.InitArgs) = self {
 	/// holds the order's claim.
 	func applySessionClaimed(orderId : Types.OrderId, json : Json.Value, asyncFailed : Bool) : async* () {
 		let ?order = ownedOrder(orderId, json) else return;
-		let p = readSession(json);
+		let read = readSession(json);
+		// A setup page states no amounts. It is made only for an order its code
+		// makes free, so it took the whole subtotal off; any other order keeps
+		// the read's zeros, which the checks refuse.
+		let subtotal = order.price_cents + order.fee_cents;
+		let p = if (Stripe.isSetupSession(json) and order.total_cents == 0) ({
+			read with gross_cents = subtotal;
+			discount_cents = subtotal;
+			total_cents = 0;
+		}) else read;
 		if (order.stripe.session != null and order.stripe.session != ?p.object_id) {
 			log(#mismatch, orderId # ": session " # p.object_id # " is not the order's; ignored");
 			return;
@@ -3526,6 +3641,20 @@ shared actor class PaymentProcessor(initArgs : ?Types.InitArgs) = self {
 		// session only repeats the total the page asked for.
 		if (order.state == #authorized) return;
 		if (p.authorized) return await* authorizeClaimed(order, p);
+		// A setup page's code was judged when the page opened, and Stripe never
+		// sees it: a first-payment code whose payer has paid since, for another
+		// engine or on another page, delivers nothing, however often the page
+		// is read again, cancelled first by the confirmation pass included.
+		// Until the codes are listed after an upgrade, its eligibility is not
+		// known: the page waits for the pass that lists them.
+		if (p.paid and Stripe.isSetupSession(json) and not delivering(order.state)) {
+			if (hasCode(order) and catalogueReadAt == null) return;
+			if (firstPaymentTaken(order)) {
+				if (Orders.isOpen(order.state)) ignore transition(order, #cancelled);
+				log(#order, orderId # ": its code is for a first payment, and the payer paid since the page opened; nothing delivered");
+				return;
+			};
+		};
 		if (p.paid) {
 			// A free purchase takes no payment, but is bought before it is
 			// delivered, as an authorized one is; one refused stays refused,
@@ -4138,7 +4267,7 @@ shared actor class PaymentProcessor(initArgs : ?Types.InitArgs) = self {
 		// Stripe makes no invoice for a payment it did not take at once: the
 		// processor makes it now that it took it, as a record.
 		let taken = switch (p) { case (?_) true; case null false };
-		if (taken and paid.stripe.invoice == null and Map.get(records, Text.compare, orderId) == null) {
+		if ((taken or setupPage(paid)) and paid.stripe.invoice == null and Map.get(records, Text.compare, orderId) == null) {
 			Map.add(records, Text.compare, orderId, { invoice = null; stage = #due; attempts = 0; updated_at = now() });
 		};
 		await* fundOrDefer(paid);
@@ -4765,7 +4894,10 @@ shared actor class PaymentProcessor(initArgs : ?Types.InitArgs) = self {
 			case (#charge _) if (funded.stripe.invoice == null and Map.get(records, Text.compare, order_id) == null) {
 				Map.add(records, Text.compare, order_id, { invoice = null; stage = #due; attempts = 0; updated_at = now() });
 			};
-			case (#page _) {};
+			// A setup page made no invoice: its record applies its code.
+			case (#page _) if (setupPage(funded) and funded.stripe.invoice == null and Map.get(records, Text.compare, order_id) == null) {
+				Map.add(records, Text.compare, order_id, { invoice = null; stage = #due; attempts = 0; updated_at = now() });
+			};
 		};
 		?funded.target.subscription_id;
 	};
@@ -4863,14 +4995,17 @@ shared actor class PaymentProcessor(initArgs : ?Types.InitArgs) = self {
 		// A page's code: what it took off is a line of its own, so the record
 		// comes to what the payment took.
 		let subtotal = order.price_cents + order.fee_cents;
-		let discount : Nat = if (subtotal > order.total_cents) subtotal - order.total_cents else 0;
+		// A setup page's record applies the code itself instead, so that
+		// Stripe counts its redemption; Checkout in setup mode applied none.
+		let setupCode = if (setupPage(order)) order.promotion_code_id else null;
+		let discount : Nat = if (setupCode != null) 0 else if (subtotal > order.total_cents) subtotal - order.total_cents else 0;
 		let ?customer = order.stripe.customer else return leaveRecord(orderId, "the order has no customer");
 		if (not claim(orderId)) return;
 		try {
 			label steps loop {
 				let ?r = Map.get(records, Text.compare, orderId) else return;
 				let request = switch (r.stage, r.invoice) {
-					case (#due, _) Stripe.createRecordInvoice(order, processor, customer, description);
+					case (#due, _) Stripe.createRecordInvoice(order, processor, customer, description, setupCode);
 					case (#created, ?invoice) Stripe.createRecordLine(order, processor, invoice, customer, description);
 					case (#lined, ?invoice) Stripe.payRecordOutOfBand(order, invoice);
 					case ((#paid or #failed _), _) return;
@@ -4937,8 +5072,13 @@ shared actor class PaymentProcessor(initArgs : ?Types.InitArgs) = self {
 	/// single-use. Queued for `replacementsPass`, which reads the code and,
 	/// used up, issues the payer one of their own; the code they typed then
 	/// stands for it (`replacementFor`). A page that never completed redeemed
-	/// nothing and never comes here.
+	/// nothing and never comes here, nor does a setup page.
 	func codeSpent(order : Types.OrderRecord) {
+		// A setup page redeems its code only on the record its delivery makes,
+		// and a free order is never refunded: one that delivered nothing used
+		// nothing up. A free page made before setup pages was a payment page
+		// that redeemed its code at Checkout, and has Checkout's invoice.
+		if (setupPage(order) and order.stripe.invoice == null) return;
 		let ?replaced = order.promotion_code_id else return;
 		let #page args = order.request else return;
 		let ?typed = trimmedCode(args.promotion_code) else return;

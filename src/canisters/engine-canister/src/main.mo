@@ -3918,6 +3918,95 @@ shared ({ caller = installer }) actor class EngineCanister(
 		};
 	};
 
+	/// The parked engine `engineId` names, as a deposit brings it back: the
+	/// deferral a drain wrote, on a row still alive, with a subnet and enough
+	/// nodes to bill. `null` for any other engine.
+	private func parkedEngine(engineId : Types.EngineId) : ?(Types.Subscription, Types.Engine) {
+		let ?engine = engineService.get(engineId) else return null;
+		if (Option.isSome(engine.deleted_at) or Option.isNull(engine.subnet_id) or engine.node_ids.size() < Billing.MIN_NODES) return null;
+		let ?sub = subscriptionService.forEngine(engine.id) else return null;
+		switch (deferralService.get(sub.id)) {
+			case (?{ cause = #Drained }) ();
+			case _ return null;
+		};
+		if (not Lifecycle.billsDaily(sub.state)) return null;
+		?(sub, engine);
+	};
+
+	/// A parked engine's tick, off the balance it just read: revived, as
+	/// `adoptEngine` takes it back, once the account's free balance covers
+	/// [Lifecycle.REVIVE_MIN_DAYS] past the owner's halt line at today's
+	/// prices (`getReviveQuote`); the tick then holds it to its halt line,
+	/// which runs it. Its owner pays through a payment processor's add-funds,
+	/// whose tick after delivery revives it at once; the pass revives one paid
+	/// any other way. Short of that it stays parked. The caller holds the
+	/// row's write claim.
+	private func reviveIfCovered(id : Types.SubscriptionId, balance : Types.CyclesAmount) : async* () {
+		let ?sub = subscriptionService.get(id) else return;
+		let ?(_, engine) = parkedEngine(sub.engine_id) else return;
+		let quoted = switch (await* priceQuote(engine.node_ids, engine.owner)) {
+			case (#err e) {
+				telemetry.log(#tick, "engine-canister: revival of subscription " # Nat.toText(id) # " not priced: " # debug_show (e));
+				return;
+			};
+			case (#ok q) q;
+		};
+		switch (lifecycle.revive(sub, engine, quoted, balance)) {
+			case (#ok _) telemetry.log(#tick, "engine-canister: subscription " # Nat.toText(id) # " revived by its balance");
+			case (#err _) ();
+		};
+	};
+
+	/// What a parked engine's account must hold for a deposit to revive it
+	/// ([reviveIfCovered]), off the registry copy and the account's last
+	/// reading: a query can call neither the registry nor the ledger. For the
+	/// engine's owner or an admin of it, or a platform admin. `#BadRequest`
+	/// for an engine not parked, and while no balance has been read
+	/// (`refreshFundingPosition` reads it); `#Internal` while the copy catches
+	/// up or lacks one of the engine's nodes.
+	public shared query ({ caller }) func getReviveQuote(engineId : Types.EngineId) : async Types.Result<Types.ReviveQuote> {
+		switch (authService.roleFor(caller, engineId)) {
+			case null return #err(#Unauthorized);
+			case _ ();
+		};
+		let ?(sub, engine) = parkedEngine(engineId) else return #err(#BadRequest("engine is not parked"));
+		if (not registryMirror.caughtUp()) return #err(#Internal("the canister's registry copy is still catching up"));
+		let priced = lifecycle.priceRecords(
+			engine.node_ids,
+			engine.owner,
+			func(nodeId) {
+				switch (registryMirror.registryNode(nodeId)) {
+					case (#ok node) ?node;
+					case (#err _) null;
+				};
+			}
+		);
+		let quoted = switch (priced) {
+			case (?#ok q) q;
+			case (?#err e) return #err(e);
+			case null return #err(#Internal("the canister's registry copy lacks one of the engine's nodes"));
+		};
+		let days = lifecycle.reviveDays(sub);
+		let required = lifecycle.reviveRequired(sub, quoted);
+		// No reading is an unknown balance, not an empty one: a quote off
+		// it would ask a funded account for the whole week again.
+		let position = switch (lifecycle.snapshotPosition(sub)) {
+			case (?p) p;
+			case null return #err(#BadRequest("no balance has been read for this subscription yet; refreshFundingPosition reads it"));
+		};
+		// What the account still owes is paid out of a deposit first, so the
+		// shortfall counts it: off the free balance, which stops at zero, an
+		// account owing more than it holds would be asked too little.
+		let needed = required + position.pending;
+		#ok({
+			daily_cost = required / days;
+			days;
+			required;
+			free = position.free;
+			shortfall = if (position.engine_balance >= needed) 0 else needed - position.engine_balance;
+		});
+	};
+
 	public shared ({ caller }) func runBillingPass() : async Types.Result<Nat> {
 		if (not authService.isPlatformAdmin(caller)) return #err(#Unauthorized);
 		#ok(await tickAll());
@@ -3988,7 +4077,11 @@ shared ({ caller = installer }) actor class EngineCanister(
 					telemetry.log(#balance_read, "engine-canister: balance of subscription " # Nat.toText(id) # " not read: " # debug_show (e));
 					false;
 				};
-				case (#ok _) true;
+				case (#ok balance) {
+					// A parked engine paid for comes back here, then runs below.
+					if (lifecycle.isParked(id)) await* reviveIfCovered(id, balance);
+					true;
+				};
 			};
 			// Read again: the reads awaited.
 			switch (subscriptionService.get(id)) {
@@ -5977,6 +6070,7 @@ shared ({ caller = installer }) actor class EngineCanister(
 			#changeEngineNodes : Any;
 			#previewFunding : Any;
 			#adoptEngine : Any;
+			#getReviveQuote : Any;
 			#runBillingPass : Any;
 			#tickSubscription : Any;
 			#runSettlementPass : Any;
@@ -6129,6 +6223,7 @@ shared ({ caller = installer }) actor class EngineCanister(
 				#engineOfSubscription _ or
 				#getEngineFunding _ or
 				#getEngineQuote _ or
+				#getReviveQuote _ or
 				#getBillingCycle _ or
 				#listBillingCycles _ or
 				#getBilledNode _ or

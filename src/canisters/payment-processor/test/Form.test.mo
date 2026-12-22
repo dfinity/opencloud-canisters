@@ -182,12 +182,12 @@ do {
 	assert field(req.fields, "line_items[0][price_data][product_data][description]") == null;
 };
 
-// A page the code makes free: the line and the code as any page's, but no
-// payment intent to stamp, no card to save and nothing to authorize, as
+// A page the code makes free that saves no card: the line and the code as
+// any page's, but no payment intent to stamp and nothing to authorize, as
 // Stripe makes none of them. Stripe makes its invoice, as nothing is taken
 // later.
 do {
-	let req = Stripe.createSession(order, "dfinity", { args with promotion_code = ?"promo_100"; free = true });
+	let req = Stripe.createSession(order, "dfinity", { args with promotion_code = ?"promo_100"; free = true; save_card = false });
 	assert field(req.fields, "payment_intent_data[capture_method]") == null;
 	assert field(req.fields, "line_items[0][price_data][unit_amount]") == ?"12345";
 	assert field(req.fields, "discounts[0][promotion_code]") == ?"promo_100";
@@ -197,25 +197,49 @@ do {
 	assert field(req.fields, "invoice_creation[invoice_data][metadata][order_id]") == ?orderId;
 };
 
-// The session is read back with the card, its charge, the code's coupon and
-// the invoice expanded.
+// A page the code makes free that saves the card: Checkout in setup mode,
+// which charges nothing, shows no line and takes no code (the record applies
+// it), with the order's metadata on the session and its setup intent.
+do {
+	let req = Stripe.createSession(order, "dfinity", { args with promotion_code = ?"promo_100"; free = true });
+	assert req.path == "/v1/checkout/sessions";
+	assert req.idempotency_key == ?(orderId # ":session");
+	assert field(req.fields, "mode") == ?"setup";
+	assert field(req.fields, "currency") == ?"usd";
+	assert field(req.fields, "customer") == ?"cus_123";
+	assert field(req.fields, "client_reference_id") == ?orderId;
+	assert field(req.fields, "expires_at") == ?"1700000000";
+	assert field(req.fields, "payment_method_types[0]") == ?"card";
+	assert field(req.fields, "custom_text[submit][message]") == ?Stripe.setupMessage("OpenCloud engine engine-1");
+	assert field(req.fields, "line_items[0][price_data][unit_amount]") == null;
+	assert field(req.fields, "discounts[0][promotion_code]") == null;
+	assert field(req.fields, "invoice_creation[enabled]") == null;
+	assert field(req.fields, "payment_intent_data[setup_future_usage]") == null;
+	assert field(req.fields, "metadata[order_id]") == ?orderId;
+	assert field(req.fields, "setup_intent_data[metadata][order_id]") == ?orderId;
+	assert field(req.fields, "setup_intent_data[metadata][processor]") == ?"dfinity";
+	assert field(req.fields, "setup_intent_data[metadata][memo]") == ?Hex.encode(order.memo);
+};
+
+// The session is read back with the card, its charge, a setup page's setup
+// intent and card, the code's coupon and the invoice expanded.
 do {
 	let get = Stripe.retrieveSession("cs_1");
 	assert get.method == #get;
 	assert get.path == "/v1/checkout/sessions/cs_1";
 	assert get.idempotency_key == null;
-	assert Form.encode(get.fields) == "expand%5B%5D=payment_intent.payment_method&expand%5B%5D=payment_intent.latest_charge&expand%5B%5D=discounts.promotion_code&expand%5B%5D=invoice";
+	assert Form.encode(get.fields) == "expand%5B%5D=payment_intent.payment_method&expand%5B%5D=payment_intent.latest_charge&expand%5B%5D=setup_intent.payment_method&expand%5B%5D=discounts.promotion_code&expand%5B%5D=invoice";
 	assert Stripe.expireSession(order, "cs_1").path == "/v1/checkout/sessions/cs_1/expire";
 	assert Stripe.expireSession(order, "cs_1").idempotency_key == ?(orderId # ":expire");
 };
 
 // A code is looked up by what the buyer typed, active ones only, one, with
-// its coupon expanded.
+// its coupon and the products the coupon applies to expanded.
 do {
 	let get = Stripe.listPromotionCodes("LAUNCH20");
 	assert get.method == #get;
 	assert get.path == "/v1/promotion_codes";
-	assert Form.encode(get.fields) == "code=LAUNCH20&active=true&limit=1&expand%5B%5D=data.promotion.coupon";
+	assert Form.encode(get.fields) == "code=LAUNCH20&active=true&limit=1&expand%5B%5D=data.promotion.coupon&expand%5B%5D=data.promotion.coupon.applies_to";
 };
 
 // A charge goes through its invoice: a draft no one but our calls advances,
@@ -263,7 +287,7 @@ do {
 // below it; paid out of band from the draft. Each key the order's own.
 do {
 	let charge = { order with kind = #addFunds };
-	let invoice = Stripe.createRecordInvoice(charge, "dfinity", "cus_123", "funds");
+	let invoice = Stripe.createRecordInvoice(charge, "dfinity", "cus_123", "funds", null);
 	assert invoice.path == "/v1/invoices";
 	assert invoice.idempotency_key == ?(orderId # ":record");
 	assert field(invoice.fields, "customer") == ?"cus_123";
@@ -285,6 +309,10 @@ do {
 	assert field(discount.fields, "invoice") == ?"in_1";
 	assert field(discount.fields, "amount") == ?"-2345";
 	assert field(discount.fields, "metadata[order_id]") == ?orderId;
+	// A setup page's record takes its code, not an empty discount list.
+	let coded = Stripe.createRecordInvoice(charge, "dfinity", "cus_123", "funds", ?"promo_100");
+	assert field(coded.fields, "discounts[0][promotion_code]") == ?"promo_100";
+	assert field(coded.fields, "discounts") == null;
 	let paid = Stripe.payRecordOutOfBand(charge, "in_1");
 	assert paid.path == "/v1/invoices/in_1/pay";
 	assert paid.idempotency_key == ?(orderId # ":record-paid");

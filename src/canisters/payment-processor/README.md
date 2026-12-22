@@ -70,7 +70,22 @@ before it was dropped.)
 - Every page is made with `payment_intent_data[capture_method]=manual`, so
   Stripe only **authorizes** the card, and an open or authorized page holds
   nothing of the float (it is still kept from a withdrawal). A page a code
-  makes free has no card to authorize.
+  makes free has no card to authorize. One that saves the card (a purchase or
+  added funds that turn automatic top-up on) is a
+  Checkout page in **setup mode** instead: Stripe collects no card on a
+  payment-mode page with nothing to pay. It shows no line and takes no code,
+  which setup mode does not apply; `custom_text` tells the buyer nothing is
+  charged today and when the card is used. Read back, its setup intent's
+  card is the order's, saved on the payer's customer, and its amounts are
+  the order's (the whole subtotal off). Its record invoice (below) applies
+  the code itself (`discounts[0][promotion_code]`, no discount line), so
+  Stripe counts the redemption and the invoice comes to $0. Since Stripe
+  never sees the code on such a page, `fund` checks what it would for any
+  page a code makes free: a code restricted to another customer is refused,
+  and so is a first-payment code once the payer has a payment here (funded
+  or imported from the backend), and a coupon for some products only (the
+  processor's lines name none). The page closes when the code does: one
+  that lapses before Stripe's shortest page (31 minutes) is refused.
 - Such a page asks Stripe for no invoice: Stripe refuses
   `invoice_creation` on a payment it does not take at once. The processor
   makes the invoice itself once it took the payment, as a record (see _The
@@ -127,7 +142,9 @@ false }` when the account cannot pay the cycles, `failed { canceled }` when the
   captured after a refusal.
 - An order that applied a promotion code and delivered nothing (refused
   here, or refunded after it was paid) used the code up if it was
-  single-use: Stripe redeems a code when the page completes. A pass on the
+  single-use: Stripe redeems a code when the page completes. A setup page
+  redeems its code only on the record its delivery makes, so one that
+  delivered nothing never comes here. A pass on the
   worker tick (`replacementsPass`) reads the code
   (`GET /v1/promotion_codes/{id}`); still `active`, nothing is done; used
   up, it issues the payer a code of their own for the same coupon

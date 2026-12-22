@@ -309,8 +309,12 @@ module {
 	/// failed with.
 	func sessionIntent(v : Json.Value) : [Field] = scalars(v, ["id", "status"]).concat(lastPaymentError(v)).concat(idOrSub(v, "payment_method", func pm = scalars(pm, ["id"]).concat(idOf(pm, "customer")))).concat(idOrSub(v, "latest_charge", func ch = scalars(ch, ["id", "receipt_url"]).concat(sub(ch, "payment_method_details", func d = sub(d, "card", func c = scalars(c, ["brand", "country", "last4"]))))));
 
+	/// A setup intent as a setup page's session expands it: its status, and
+	/// the card it saved with the customer the card sits on.
+	func sessionSetupIntent(v : Json.Value) : [Field] = scalars(v, ["id", "status"]).concat(idOrSub(v, "payment_method", func pm = scalars(pm, ["id"]).concat(idOf(pm, "customer")).concat(sub(pm, "card", func c = scalars(c, ["brand", "country", "last4"])))));
+
 	/// A Checkout session as `readSession` reads it.
-	func session(v : Json.Value) : [Field] = scalars(v, ["amount_subtotal", "amount_total", "currency", "id", "mode", "payment_status", "status"]).concat(sub(v, "total_details", func t = scalars(t, ["amount_discount"]))).concat(idOf(v, "customer")).concat(sub(v, "customer_details", func d = scalars(d, ["email"]))).concat(idOrSub(v, "invoice", func i = scalars(i, ["hosted_invoice_url", "id"]))).concat(idOrSub(v, "payment_intent", sessionIntent)).concat(discounts(v)).concat(metadata(v));
+	func session(v : Json.Value) : [Field] = scalars(v, ["amount_subtotal", "amount_total", "currency", "id", "mode", "payment_status", "status"]).concat(sub(v, "total_details", func t = scalars(t, ["amount_discount"]))).concat(idOf(v, "customer")).concat(sub(v, "customer_details", func d = scalars(d, ["email"]))).concat(idOrSub(v, "invoice", func i = scalars(i, ["hosted_invoice_url", "id"]))).concat(idOrSub(v, "payment_intent", sessionIntent)).concat(idOrSub(v, "setup_intent", sessionSetupIntent)).concat(discounts(v)).concat(metadata(v));
 
 	/// An invoice as `readInvoice` reads it. Its payments carry the payment
 	/// intent the charge is collected through, its card and the decline it
@@ -346,9 +350,31 @@ module {
 	/// A coupon's terms, as `Stripe.promotionCodeOf` reads them. Its
 	/// `times_redeemed` is not among them: it moves while other buyers use the
 	/// same code.
-	func coupon(v : Json.Value) : [Field] = scalars(v, ["amount_off", "currency", "deleted", "id", "percent_off", "valid"]).concat(metadata(v));
+	func coupon(v : Json.Value) : [Field] = scalars(v, ["amount_off", "currency", "deleted", "id", "percent_off", "redeem_by", "valid"]).concat(appliesTo(v)).concat(metadata(v));
 
-	func promotionCode(v : Json.Value) : [Field] = scalars(v, ["code", "expires_at", "id"]).concat(idOrSub(v, "coupon", coupon)).concat(sub(v, "promotion", func p = idOrSub(p, "coupon", coupon))).concat(sub(v, "restrictions", func r = scalars(r, ["first_time_transaction", "minimum_amount", "minimum_amount_currency"])));
+	/// A promotion code's `times_redeemed` against its `max_redemptions`, as
+	/// whether it is used up: the count moves between the replicas' reads of
+	/// the same code, which must agree, where the verdict moves only at the
+	/// redemption that uses the code up.
+	func usedUp(v : Json.Value) : [Field] {
+		switch (Json.nat(v, ["max_redemptions"]), Json.nat(v, ["times_redeemed"])) {
+			case (?max, ?times) [("used_up", #bool(times >= max))];
+			case _ [];
+		};
+	};
+
+	/// A coupon's `applies_to`, expanded, as whether it names any product: the
+	/// processor's lines carry none, so a coupon that names one is never its.
+	func appliesTo(v : Json.Value) : [Field] {
+		let ?found = Json.get(v, ["applies_to"]) else return [];
+		let restricted = switch (Json.get(found, ["products"])) {
+			case (?#arr items) items.size() > 0;
+			case _ false;
+		};
+		[("applies_to", #obj([("restricted", #bool restricted)]))];
+	};
+
+	func promotionCode(v : Json.Value) : [Field] = scalars(v, ["code", "expires_at", "id"]).concat(usedUp(v)).concat(idOf(v, "customer")).concat(idOrSub(v, "coupon", coupon)).concat(sub(v, "promotion", func p = idOrSub(p, "coupon", coupon))).concat(sub(v, "restrictions", func r = scalars(r, ["first_time_transaction", "minimum_amount", "minimum_amount_currency"])));
 
 	/// A payment intent as a charge or a dispute expands it: the order it is
 	/// stamped with, which is how a refund or a dispute finds one.
