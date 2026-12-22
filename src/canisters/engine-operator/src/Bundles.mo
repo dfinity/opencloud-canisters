@@ -39,18 +39,19 @@ module {
 	};
 
 	/// One canister's entry in `on_config_update`, as certified-assets takes
-	/// it from 1.1.0-beta.5 (`CanisterConfig` in its `certified-assets.did`).
-	/// That release writes only what the payload lists, so `domains` ends
-	/// with the canister's own address (`<id>.icp.net`), after the domains a
-	/// reader such as a backend takes the first of, and
-	/// `derivation_origin` is the hostname the canister's pages derive their
-	/// Internet Identity principals for: the address of the canister the
-	/// group signs in through, else its own. The canister that serves that
-	/// hostname lists the domains of every canister that names it. Earlier
-	/// releases read the field as another type or not at all, and take every
-	/// canister as its own origin. `display_name` and `icon` are for a
-	/// canister that shows its siblings, such as a launcher; certified-assets
-	/// does not declare them, so Candid drops them.
+	/// it from 1.1.0, as 1.1.0-beta.5 did (`CanisterConfig` in its
+	/// `certified-assets.did`). Those releases write only what the payload
+	/// lists, so `domains` ends with the canister's own address
+	/// (`<id>.icp.net`), after the domains a reader such as a backend takes
+	/// the first of, and `derivation_origin` is the hostname the canister's
+	/// pages derive their Internet Identity principals for: the address of
+	/// the canister the group signs in through, else its own. The canister
+	/// that serves that hostname lists the domains of every canister that
+	/// names it. Releases before 1.1.0-beta.5 read the field as another type
+	/// or not at all, and take every canister as its own origin.
+	/// `display_name` and `icon` are for a canister that shows its siblings,
+	/// such as a launcher; certified-assets does not declare them, so Candid
+	/// drops them.
 	public type CanisterConfig = {
 		canister_id : Principal;
 		domains : [Text];

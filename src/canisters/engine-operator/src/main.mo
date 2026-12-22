@@ -36,6 +36,7 @@ import Bundles "./Bundles";
 import ApiDoc "./ApiDoc";
 import Actions "./Actions";
 import ActivityLog "./ActivityLog";
+import AuditLog "./AuditLog";
 import Caffeine "./Caffeine";
 import CanisterRegistry "./CanisterRegistry";
 import DnsApi "./DnsApi";
@@ -56,6 +57,7 @@ import Oql "./Oql";
 import Protected "./Protected";
 import Proxy "./Proxy";
 import Registry "./Registry";
+import Ring "./Ring";
 import Types "./Types";
 
 // State is initialized by the enhanced-migration chain in
@@ -139,6 +141,10 @@ shared actor class EngineOperator(
 	// The invites that let a person join with their own principal, from the
 	// `AddMemberInvites` migration (see `MemberInvites.mo`).
 	let memberInvites : MemberInvites.State;
+
+	// The changes made without a proposal, from the `AddAuditLog` migration
+	// (see `AuditLog.mo`).
+	let auditLog : AuditLog.Log;
 
 	// Which canisters form an app and how the console shows it, from the
 	// `AddAppRecords` migration (see `AppRecords.mo`). Only the operator
@@ -503,7 +509,10 @@ shared actor class EngineOperator(
 				};
 				let result = afterRosterChange<system>(manageToResult(acl.addMember(members, caller, target, role)));
 				switch (result) {
-					case (#ok(())) nameAddedMember(target, name, caller);
+					case (#ok(())) {
+						nameAddedMember(target, name, caller);
+						logMemberAdded(caller, target, role, null);
+					};
 					case (#err(_)) ();
 				};
 				result;
@@ -551,9 +560,48 @@ shared actor class EngineOperator(
 			case null ();
 		};
 		switch (args.principal_id) {
-			case (?target) revokeMember<system>(caller, target);
+			case (?target) {
+				let role = acl.roleOf(members, target);
+				let result = revokeMember<system>(caller, target);
+				if (result == #ok(())) {
+					logAudit({
+						kind = AuditLog.MEMBER_REMOVED;
+						actor_id = ?caller;
+						subject = ?target;
+						canister_ids = [];
+						role;
+						detail = null;
+					});
+				};
+				result;
+			};
 			case null #err(#BadRequest("principal_id is required"));
 		};
+	};
+
+	func logAudit(event : AuditLog.Event) = AuditLog.record(auditLog, Time.now(), event);
+
+	/// `via` is how the member came in when it was not an `addMember` call.
+	func logMemberAdded(by : Principal, target : Principal, role : Types.Role, via : ?Text) {
+		logAudit({
+			kind = AuditLog.MEMBER_ADDED;
+			actor_id = ?by;
+			subject = ?target;
+			canister_ids = [];
+			role = ?role;
+			detail = via;
+		});
+	};
+
+	func logInvite(kind : Text, by : Principal, role : Types.Role, id : Nat) {
+		logAudit({
+			kind;
+			actor_id = ?by;
+			subject = null;
+			canister_ids = [];
+			role = ?role;
+			detail = ?Nat.toText(id);
+		});
 	};
 
 	/// Revoke `target`'s role, authorized by `authority`, and cancel their
@@ -591,7 +639,9 @@ shared actor class EngineOperator(
 		// another engine of the same owner grants what that owner could grant anyway.
 		if (acl.roleOf(members, owner) != ?#EngineOwner) return #err(#BadRequest("owner mismatch"));
 		if (Option.isSome(acl.roleOf(members, target))) return #ok(());
-		afterRosterChange<system>(manageToResult(acl.addMember(members, owner, target, #EngineDeveloper)));
+		let result = afterRosterChange<system>(manageToResult(acl.addMember(members, owner, target, #EngineDeveloper)));
+		if (result == #ok(())) logMemberAdded(owner, target, #EngineDeveloper, ?AuditLog.VIA_ENGINE_CANISTER);
+		result;
 	};
 
 	public query func getEngineOwner() : async Types.GetEngineOwnerResult {
@@ -725,6 +775,7 @@ shared actor class EngineOperator(
 			return #err(#BadRequest("the engine has too many invites waiting for a vote"));
 		};
 		let id = MemberInvites.add(memberInvites, token, name, role, engineName, caller, now);
+		logInvite(AuditLog.INVITE_CREATED, caller, role, id);
 		#ok({
 			invite_id = ?id;
 			token = ?token;
@@ -767,6 +818,7 @@ shared actor class EngineOperator(
 		if (not MemberInvites.isOpen(invite, now)) return #err(#NotFound);
 		if (not canInvite(callerRole, invite.role)) return #err(#Unauthorized);
 		MemberInvites.remove(memberInvites, id);
+		logInvite(AuditLog.INVITE_REVOKED, caller, invite.role, id);
 		#ok(());
 	};
 
@@ -873,6 +925,7 @@ shared actor class EngineOperator(
 				case (#ok(())) ();
 			};
 			ignore Names.set(principalNames, caller, ?invite.name, invite.createdBy, Nat64.fromIntWrap(now));
+			logMemberAdded(invite.createdBy, caller, invite.role, ?AuditLog.VIA_INVITE);
 			MemberInvites.setRedeemed(memberInvites, id, ?{ by = caller; at = now; proposalId = null }, now);
 			armMembersReport<system>();
 			return #ok({ state = ?#joined });
@@ -1837,6 +1890,31 @@ shared actor class EngineOperator(
 					detail = ?e.detail;
 				}
 			);
+		});
+	};
+
+	/// The changes made without a proposal, newest first: the most recent
+	/// `AuditLog.CAPACITY`, across upgrades. What a proposal did is in
+	/// `listProposals` only. `oldest_seq` is the oldest entry still held, so a
+	/// value above zero means older ones are gone. Members.
+	public shared query ({ caller }) func listAuditEvents(args : Types.ListAuditEventsArgs) : async Types.Result<Types.ListAuditEventsResult> {
+		if (not acl.isMember(members, caller)) return #err(#Unauthorized);
+		#ok({
+			events = ?Array.map<AuditLog.Entry, Types.AuditEvent>(
+				AuditLog.page(auditLog, args.before_seq, args.limit),
+				func(e) = {
+					seq = ?e.seq;
+					at = ?e.at;
+					kind = ?e.kind;
+					actor_id = e.actor_id;
+					subject = e.subject;
+					canister_ids = ?e.canister_ids;
+					role = e.role;
+					detail = e.detail;
+					count = ?e.count;
+				}
+			);
+			oldest_seq = ?Ring.oldest(auditLog);
 		});
 	};
 

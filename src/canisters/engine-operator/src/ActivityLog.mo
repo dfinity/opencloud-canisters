@@ -9,10 +9,10 @@
 /// It is a ring: a new entry takes the place of the oldest.
 
 import Iter "mo:core/Iter";
-import List "mo:core/List";
 import Nat "mo:core/Nat";
 import Text "mo:core/Text";
-import VarArray "mo:core/VarArray";
+
+import Ring "./Ring";
 
 module {
 
@@ -66,56 +66,35 @@ module {
 		detail : Text;
 	};
 
-	public type Log = {
-		slots : [var ?Entry];
-		var next : Nat;
-	};
+	public type Log = Ring.Ring<Entry>;
 
 	public func empty() : Log = emptyOf(CAPACITY);
 
 	/// A log of another size, for the tests.
-	public func emptyOf(capacity : Nat) : Log = {
-		slots = VarArray.repeat<?Entry>(null, capacity);
-		var next = 0;
-	};
+	public func emptyOf(capacity : Nat) : Log = Ring.empty(capacity);
 
 	public func record(log : Log, at : Int, kind : Kind, canister_id : ?Principal, caller : ?Principal, detail : Text) {
-		let capacity = log.slots.size();
-		if (capacity == 0) return;
-		log.slots[log.next % capacity] := ?{
-			id = log.next;
-			at;
-			kind;
-			canister_id;
-			caller;
-			detail = clip(detail);
-		};
-		log.next += 1;
+		Ring.add<Entry>(
+			log,
+			func(id) = {
+				id;
+				at;
+				kind;
+				canister_id;
+				caller;
+				detail = clip(detail);
+			}
+		);
 	};
 
 	/// Newest first: at most `limit` entries (`DEFAULT_LIMIT` when null or
 	/// zero, never more than the log holds), older than `before_id` when given.
 	public func page(log : Log, before_id : ?Nat, limit : ?Nat) : [Entry] {
-		let capacity = log.slots.size();
 		let wanted = switch (limit) {
-			case (?n) if (n == 0) DEFAULT_LIMIT else Nat.min(n, capacity);
+			case (?n) if (n == 0) DEFAULT_LIMIT else Nat.min(n, log.slots.size());
 			case null DEFAULT_LIMIT;
 		};
-		let end = switch (before_id) {
-			case (?b) Nat.min(b, log.next);
-			case null log.next;
-		};
-		let oldest : Nat = if (log.next > capacity) log.next - capacity else 0;
-		let out = List.empty<Entry>();
-		var id = end;
-		while (id > oldest and List.size(out) < wanted) {
-			id -= 1;
-			switch (log.slots[id % capacity]) {
-				case (?e) List.add(out, e);
-				case null ();
-			};
-		};
-		List.toArray(out);
+		Ring.page(log, before_id, wanted);
 	};
 
 	public func clip(text : Text) : Text = clipTo(text, MAX_DETAIL_CHARS);

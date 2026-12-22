@@ -81,7 +81,7 @@ them in `engine-operator.did` as needs appear.
 
 ## Canister registry and domain files
 
-A canister that takes `on_config_update` (certified assets 1.1.0-beta.5 and
+A canister that takes `on_config_update` (certified assets 1.1.0 and
 later) writes its own files from the config the operator sends it: its
 suite's when its app is in a suite that signs in together (see "Suites that
 sign in together"), or its app's otherwise. The operator writes the files
@@ -285,6 +285,7 @@ says which apps sign in together. It is the first step of
   entry holds a canister id, the caller and one line of at most 300
   characters, never a payload. It is a ring of the most recent 500 entries
   (`ActivityLog.mo`), kept in memory only: an upgrade empties it.
+- `listAuditEvents` is the other log, of what people did: see "Audit log".
 - `suiteMember` answers the calling canister whether another principal is in
   its suite, `suitePeers` gives it its suite (names, ids, domains, and the id
   of the sign-in canister), and `resolve` gives any caller, anonymous
@@ -313,7 +314,7 @@ every app of the suite. Internet Identity accepts a sign-in from an app only
 when that canister's `/.well-known/ii-alternative-origins` lists the app's
 origin. The operator writes neither file for a canister of such a suite: it
 sends every canister the suite's config (`on_config_update`), and each
-canister writes its own. Certified assets v1.1.0-beta.5 or later does, from
+canister writes its own. Certified assets v1.1.0 or later does, from
 what the config lists: every canister writes `ii-derivation-origin`
 (`https://<sign-in canister id>.icp.net`), and the sign-in canister writes
 `ii-alternative-origins` with every canister's address and every domain of
@@ -1109,6 +1110,29 @@ lives there. The operator mints its own `cic_`.
   is no longer stored changes nothing. It is transient, so it is `false` after
   an upgrade, until the next inference call.
 
+## Audit log
+
+`listAuditEvents` (any member) lists the changes made without a proposal,
+newest first (`AuditLog.mo`). The proposal record already says who asked for a
+governed change, who voted and how it ended, so this log leaves those changes
+out. A client that wants the whole history reads both.
+
+- `member.added`: an `addMember` call, a person who joined with an owner's
+  invite link (`detail` is `invite`), or an enrolment the engine canister
+  relayed (`engine-canister`). `actor_id` is the member whose authority it
+  used. A redeemed admin's invite is a proposal, so it is not here.
+- `member.removed`: a `removeMember` call, with the role the member had.
+- `invite.created` and `invite.revoked`: `detail` is the invite's id. Its name
+  stays out, because every member reads the log and only the owner and the
+  admins may list invites.
+
+Only a change that went through is recorded, in the same message as the
+change. The log is a ring of the most recent 2,000 entries (`Ring.mo`), stable
+since the `AddAuditLog` migration. `seq` goes on across upgrades, and
+`oldest_seq` above zero says older entries are gone. To add a kind, add a
+constant to `AuditLog.mo` and record it: `kind` is a `Text`, so it needs no
+migration. Never change the string of a kind already stored.
+
 ## API convention: wrap scalar args & payloads in nullable records
 
 In **this** canister, a public method's non-empty argument and its
@@ -1210,7 +1234,9 @@ enhanced-migration chain in `src/migrations/` (built with
   `20261118_120000_AddDomainFileRecords` (adds `domainFileRecords`,
   `loginClaims` and `signInCanisters`, see "Canister registry and domain
   files") → `20261119_074920_AddPrincipalNames` (adds `principalNames`, see
-  "Principal names"; its type is spelled out in the migration).
+  "Principal names"; its type is spelled out in the migration) → … →
+  `20261222_120000_AddAuditLog` (adds `auditLog`, see "Audit log"; its type
+  is spelled out in the migration).
 - The migration chain only mints/evolves stable fields. Governance's
   heap⇄stored conversion additionally uses a `system func preupgrade`
   (serialize heap → stored) plus an actor-body rebuild (stored → heap);

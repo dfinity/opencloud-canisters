@@ -374,6 +374,33 @@ type ListActivityArgs = record { before_id : opt nat; limit : opt nat };
 type ListActivityResult = record { entries : opt vec ActivityEntry };
 type ListActivityResponse = variant { ok : ListActivityResult; err : Error };
 
+// One change made without a proposal. kind is a string such as member.added,
+// member.removed, invite.created or invite.revoked, and grows: show one you do
+// not know as it is. at is in nanoseconds, actor_id is on whose authority the
+// change was made, count how many times in a row the entry stands for. seq
+// grows by one per entry and goes on across upgrades.
+type AuditEvent = record {
+	seq : opt nat;
+	at : opt int;
+	kind : opt text;
+	actor_id : opt principal;
+	subject : opt principal;
+	canister_ids : opt vec principal;
+	role : opt Role;
+	detail : opt text;
+	count : opt nat;
+};
+
+// Newest first, at most limit entries (100 when null, and never more), older
+// than before_seq when given.
+type ListAuditEventsArgs = record { before_seq : opt nat; limit : opt nat };
+// oldest_seq is the oldest entry still held: above zero, older ones are gone.
+type ListAuditEventsResult = record {
+	events : opt vec AuditEvent;
+	oldest_seq : opt nat;
+};
+type ListAuditEventsResponse = variant { ok : ListAuditEventsResult; err : Error };
+
 type SuiteMemberArgs = record { canister_id : opt principal };
 
 type SuiteMemberResult = record { member : opt bool };
@@ -1447,6 +1474,9 @@ service : (opt InitArgs) -> {
 	// changes behind them. The most recent 500 since the last upgrade. Any
 	// member.
 	listActivity : (ListActivityArgs) -> (ListActivityResponse) query;
+	// The changes made without a proposal, the most recent 2,000. What a
+	// proposal did is in listProposals only. Any member.
+	listAuditEvents : (ListAuditEventsArgs) -> (ListAuditEventsResponse) query;
 	canisterOfDomain : (CanisterOfDomainArgs) -> (CanisterOfDomainResult) query;
 	signInOf : (SignInOfArgs) -> (SignInOfResult) query;
 	domainsOfCanister : (DomainsOfCanisterArgs) -> (DomainsOfCanisterResult) query;

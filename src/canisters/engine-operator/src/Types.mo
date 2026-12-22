@@ -669,6 +669,31 @@ module {
 
 	public type ListActivityResult = { entries : ?[ActivityEntry] };
 
+	/// One change made without a proposal. `kind` is a string of `AuditLog.mo`
+	/// (`member.added`), and a client shows one it does not know as it is.
+	/// `at` is in nanoseconds, `actor_id` is on whose authority the change was
+	/// made, `count` how many times in a row the entry stands for.
+	public type AuditEvent = {
+		seq : ?Nat;
+		at : ?Int;
+		kind : ?Text;
+		actor_id : ?Principal;
+		subject : ?Principal;
+		canister_ids : ?[Principal];
+		role : ?Role;
+		detail : ?Text;
+		count : ?Nat;
+	};
+
+	/// `listAuditEvents` argument: newest first, at most `limit` entries (100
+	/// when null, and never more), older than `before_seq` when given.
+	public type ListAuditEventsArgs = { before_seq : ?Nat; limit : ?Nat };
+
+	public type ListAuditEventsResult = {
+		events : ?[AuditEvent];
+		oldest_seq : ?Nat;
+	};
+
 	public type SuiteMemberArgs = { canister_id : ?Principal };
 
 	public type SuiteMemberResult = { member : ?Bool };
