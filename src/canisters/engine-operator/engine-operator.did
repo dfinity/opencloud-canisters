@@ -374,9 +374,9 @@ type ListActivityArgs = record { before_id : opt nat; limit : opt nat };
 type ListActivityResult = record { entries : opt vec ActivityEntry };
 type ListActivityResponse = variant { ok : ListActivityResult; err : Error };
 
-// One change made without a proposal. kind is a string such as member.added,
-// member.removed, invite.created or invite.revoked, and grows: show one you do
-// not know as it is. at is in nanoseconds, actor_id is on whose authority the
+// One change made without a proposal, or a member's call the operator refused.
+// kind is a string such as member.added, canister.deleted, policy.changed or
+// call.refused, and grows: show one you do not know as it is. at is in nanoseconds, actor_id is on whose authority the
 // change was made, count how many times in a row the entry stands for. seq
 // grows by one per entry and goes on across upgrades.
 type AuditEvent = record {
@@ -1474,8 +1474,9 @@ service : (opt InitArgs) -> {
 	// changes behind them. The most recent 500 since the last upgrade. Any
 	// member.
 	listActivity : (ListActivityArgs) -> (ListActivityResponse) query;
-	// The changes made without a proposal, the most recent 2,000. What a
-	// proposal did is in listProposals only. Any member.
+	// The changes made without a proposal and the calls of members the operator
+	// refused, the most recent 2,000. What a proposal did is in listProposals
+	// only. Any member.
 	listAuditEvents : (ListAuditEventsArgs) -> (ListAuditEventsResponse) query;
 	canisterOfDomain : (CanisterOfDomainArgs) -> (CanisterOfDomainResult) query;
 	signInOf : (SignInOfArgs) -> (SignInOfResult) query;

@@ -27,6 +27,29 @@ module {
 		ring.next += 1;
 	};
 
+	/// The newest entry that `test` accepts, looking back no further than the
+	/// first entry that `within` refuses.
+	public func findRecent<T>(ring : Ring<T>, within : T -> Bool, test : T -> Bool) : ?T {
+		let first = oldest(ring);
+		var n = ring.next;
+		while (n > first) {
+			n -= 1;
+			switch (ring.slots[n % ring.slots.size()]) {
+				case (?e) {
+					if (not within(e)) return null;
+					if (test(e)) return ?e;
+				};
+				case null ();
+			};
+		};
+		null;
+	};
+
+	/// Put `entry` in place of the entry numbered `n`, while it is still held.
+	public func replace<T>(ring : Ring<T>, n : Nat, entry : T) {
+		if (n < ring.next and n >= oldest(ring)) ring.slots[n % ring.slots.size()] := ?entry;
+	};
+
 	/// The number of the oldest entry still held; `next` when there is none.
 	public func oldest<T>(ring : Ring<T>) : Nat {
 		let capacity = ring.slots.size();

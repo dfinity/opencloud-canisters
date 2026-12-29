@@ -493,14 +493,14 @@ shared actor class EngineOperator(
 	/// keep the direct bypass.
 	public shared ({ caller }) func addMember(args : Types.AddMemberArgs) : async Types.Result<()> {
 		switch (requireDirectAccess(caller, Actions.KIND_ADD_MEMBER)) {
-			case (?err) return err;
-			case null ();
+			case (?#err(e)) return #err(refused(caller, "addMember", [], e));
+			case _ ();
 		};
 		switch (args.principal_id, args.role) {
 			case (?target, ?role) {
 				// Only a super user adds directly; the name check reads names a
 				// non-member may not see.
-				if (args.name != null and not isSuperUser(caller)) return #err(#Unauthorized);
+				if (args.name != null and not isSuperUser(caller)) return #err(refused(caller, "addMember", [], #Unauthorized));
 				// The add's own refusal comes before any refusal of its name.
 				if (args.name != null and acl.isMember(members, target)) return #err(#BadRequest("principal already has a role"));
 				let name = switch (checkAddName(caller, target, args.name)) {
@@ -513,6 +513,7 @@ shared actor class EngineOperator(
 						nameAddedMember(target, name, caller);
 						logMemberAdded(caller, target, role, null);
 					};
+					case (#err(#Unauthorized)) ignore refused(caller, "addMember", [], #Unauthorized);
 					case (#err(_)) ();
 				};
 				result;
@@ -556,8 +557,8 @@ shared actor class EngineOperator(
 	/// direct bypass.
 	public shared ({ caller }) func removeMember(args : Types.RemoveMemberArgs) : async Types.Result<()> {
 		switch (requireDirectAccess(caller, Actions.KIND_REMOVE_MEMBER)) {
-			case (?err) return err;
-			case null ();
+			case (?#err(e)) return #err(refused(caller, "removeMember", [], e));
+			case _ ();
 		};
 		switch (args.principal_id) {
 			case (?target) {
@@ -573,6 +574,7 @@ shared actor class EngineOperator(
 						detail = null;
 					});
 				};
+				if (result == #err(#Unauthorized)) ignore refused(caller, "removeMember", [], #Unauthorized);
 				result;
 			};
 			case null #err(#BadRequest("principal_id is required"));
@@ -580,6 +582,33 @@ shared actor class EngineOperator(
 	};
 
 	func logAudit(event : AuditLog.Event) = AuditLog.record(auditLog, Time.now(), event);
+
+	func logCanisters(kind : Text, by : Principal, canister_ids : [Principal], detail : ?Text) {
+		if (canister_ids.size() == 0) return;
+		logAudit({
+			kind;
+			actor_id = ?by;
+			subject = null;
+			canister_ids;
+			role = null;
+			detail;
+		});
+	};
+
+	func idList(id : ?Principal) : [Principal] = switch (id) {
+		case (?id) [id];
+		case null [];
+	};
+
+	/// Record that `caller` was refused `call`, and hand `e` back. Members
+	/// only: anybody can call the operator, and a stranger could otherwise
+	/// write to the log.
+	func refused(caller : Principal, call : Text, canisterIds : [Principal], e : Types.Error) : Types.Error {
+		if (acl.isMember(members, caller)) {
+			AuditLog.recordRefusal(auditLog, Time.now(), caller, call, canisterIds, Types.errorText(e));
+		};
+		e;
+	};
 
 	/// `via` is how the member came in when it was not an `addMember` call.
 	func logMemberAdded(by : Principal, target : Principal, role : Types.Role, via : ?Text) {
@@ -746,7 +775,7 @@ shared actor class EngineOperator(
 	/// members and the invites that hold one of its slots reach its cap.
 	public shared ({ caller }) func createMemberInvite(args : Types.CreateMemberInviteArgs) : async Types.Result<Types.CreateMemberInviteResult> {
 		let ?role = args.role else return #err(#BadRequest("role is required"));
-		if (not canInvite(acl.roleOf(members, caller), role)) return #err(#Unauthorized);
+		if (not canInvite(acl.roleOf(members, caller), role)) return #err(refused(caller, "createMemberInvite", [], #Unauthorized));
 		let engineName = switch (MemberInvites.engineNameOf(args.engine_name)) {
 			case (#ok(n)) n;
 			case (#badRequest(reason)) return #err(#BadRequest(reason));
@@ -757,7 +786,7 @@ shared actor class EngineOperator(
 		};
 		let ?token = MemberInvites.tokenFromEntropy(entropy) else return #err(#Internal("raw_rand returned too few bytes"));
 		// Other calls ran during the await: check everything on the state as it is now.
-		if (not canInvite(acl.roleOf(members, caller), role)) return #err(#Unauthorized);
+		if (not canInvite(acl.roleOf(members, caller), role)) return #err(refused(caller, "createMemberInvite", [], #Unauthorized));
 		let now = Time.now();
 		settleInvites(now);
 		let name = switch (inviteName(args.name, now)) {
@@ -811,12 +840,12 @@ shared actor class EngineOperator(
 		let callerRole = acl.roleOf(members, caller);
 		switch (callerRole) {
 			case (?#EngineOwner or ?#EngineAdmin) ();
-			case _ return #err(#Unauthorized);
+			case _ return #err(refused(caller, "revokeMemberInvite", [], #Unauthorized));
 		};
 		let now = Time.now();
 		let ?invite = MemberInvites.get(memberInvites, id) else return #err(#NotFound);
 		if (not MemberInvites.isOpen(invite, now)) return #err(#NotFound);
-		if (not canInvite(callerRole, invite.role)) return #err(#Unauthorized);
+		if (not canInvite(callerRole, invite.role)) return #err(refused(caller, "revokeMemberInvite", [], #Unauthorized));
 		MemberInvites.remove(memberInvites, id);
 		logInvite(AuditLog.INVITE_REVOKED, caller, invite.role, id);
 		#ok(());
@@ -2851,6 +2880,7 @@ shared actor class EngineOperator(
 		try {
 			let reply = await Caffeine.management.create_canister({ settings = ?settings });
 			Map.add(canisterCreators, Principal.compare, reply.canister_id, caller);
+			logCanisters(AuditLog.CANISTER_CREATED, caller, [reply.canister_id], null);
 			#Ok({ block_id = 0; canister_id = reply.canister_id });
 		} catch (e) {
 			#Err(#FailedToCreate({ fee_block = null; refund_block = null; error = Error.message(e) }));
@@ -2910,6 +2940,7 @@ shared actor class EngineOperator(
 					sender_canister_version = null;
 				});
 				Map.add(canisterCreators, Principal.compare, reply.canister_id, caller);
+				logCanisters(AuditLog.CANISTER_CREATED, caller, [reply.canister_id], null);
 				return #Ok({ result = to_candid (reply) });
 			} catch (e) {
 				return #Err(#CallFailed({ reason = Error.message(e) }));
@@ -2921,14 +2952,17 @@ shared actor class EngineOperator(
 			case (#err(reason)) return #Err(#CallFailed({ reason }));
 		};
 		switch (proxyRefusal(targets)) {
-			case (?reason) return #Err(#CallFailed({ reason }));
+			case (?reason) {
+				ignore refused(caller, args.method, targets, #BadRequest(reason));
+				return #Err(#CallFailed({ reason }));
+			};
 			case null ();
 		};
 		// Checked before the hold as well, so a caller who does not control
 		// a canister can never hold it against those who do. `relayHeld`
 		// checks again under the hold, where no relayed controller change
 		// can slip in between the check and the call.
-		switch (await* controlRefusal(caller, targets)) {
+		switch (await* controlRefusal(caller, args.method, targets)) {
 			case (?refused) return refused;
 			case null ();
 		};
@@ -2943,7 +2977,7 @@ shared actor class EngineOperator(
 
 	/// Why `caller` may not act on `targets` through the proxy, if it may
 	/// not: it must be a controller of each.
-	func controlRefusal(caller : Principal, targets : [Principal]) : async* ?Proxy.ProxyResult {
+	func controlRefusal(caller : Principal, method : Text, targets : [Principal]) : async* ?Proxy.ProxyResult {
 		for (t in targets.vals()) {
 			let controllers = switch (await Management.controllersOf(t)) {
 				case (#ok(cs)) cs;
@@ -2951,7 +2985,9 @@ shared actor class EngineOperator(
 				case (#err(_)) return ?#Err(#CallFailed({ reason = "cannot read the controllers of " # Principal.toText(t) }));
 			};
 			if (not contains(controllers, caller)) {
-				return ?#Err(#CallFailed({ reason = "caller is not a controller of " # Principal.toText(t) }));
+				let reason = "caller is not a controller of " # Principal.toText(t);
+				ignore refused(caller, method, [t], #BadRequest(reason));
+				return ?#Err(#CallFailed({ reason }));
 			};
 		};
 		null;
@@ -2960,7 +2996,7 @@ shared actor class EngineOperator(
 	/// The rest of a relayed call, its `targets` held: check the caller
 	/// controls each, then relay.
 	func relayHeld(caller : Principal, args : Proxy.ProxyArgs, targets : [Principal], managementId : Principal) : async* Proxy.ProxyResult {
-		switch (await* controlRefusal(caller, targets)) {
+		switch (await* controlRefusal(caller, args.method, targets)) {
 			case (?refused) return refused;
 			case null ();
 		};
@@ -2971,7 +3007,13 @@ shared actor class EngineOperator(
 			case null ();
 		};
 		try {
-			#Ok({ result = await InternetComputer.call(managementId, args.method, args.args) });
+			let result = await InternetComputer.call(managementId, args.method, args.args);
+			switch (AuditLog.relayedKind(args.method)) {
+				// The first target is the canister; a second is its chunk store.
+				case (?kind) logCanisters(kind, caller, [targets[0]], null);
+				case null ();
+			};
+			#Ok({ result });
 		} catch (e) {
 			#Err(#CallFailed({ reason = Error.message(e) }));
 		};
@@ -2984,15 +3026,29 @@ shared actor class EngineOperator(
 	// verifiable at the boundary node. Platform admin / engine owner
 	// only; adds and removes are idempotent.
 
+	func logDomain(kind : Text, by : Principal, canisterId : ?Principal, domain : Text) {
+		logAudit({
+			kind;
+			actor_id = ?by;
+			subject = null;
+			canister_ids = switch (canisterId) {
+				case (?id) [id];
+				case null [];
+			};
+			role = null;
+			detail = ?domain;
+		});
+	};
+
 	/// Add a custom domain the engine claims. Idempotent.
 	public shared ({ caller }) func addDomain(args : Types.DomainArgs) : async Types.Result<()> {
 		if (not acl.isPlatformAdminOrEngineOwner(members, caller)) {
-			return #err(#Unauthorized);
+			return #err(refused(caller, "addDomain", [], #Unauthorized));
 		};
 		switch (args.domain) {
 			case (?domain) {
 				if (domain == "") return #err(#BadRequest("domain must not be empty"));
-				ignore domainsApi.add(domains, domain);
+				if (domainsApi.add(domains, domain)) logDomain(AuditLog.DOMAIN_ADDED, caller, null, domain);
 				certifyHttp();
 				#ok(());
 			};
@@ -3003,12 +3059,12 @@ shared actor class EngineOperator(
 	/// Remove a custom domain the engine claims. Idempotent.
 	public shared ({ caller }) func removeDomain(args : Types.DomainArgs) : async Types.Result<()> {
 		if (not acl.isPlatformAdminOrEngineOwner(members, caller)) {
-			return #err(#Unauthorized);
+			return #err(refused(caller, "removeDomain", [], #Unauthorized));
 		};
 		switch (args.domain) {
 			case (?domain) {
 				if (domain == "") return #err(#BadRequest("domain must not be empty"));
-				ignore domainsApi.remove(domains, domain);
+				if (domainsApi.remove(domains, domain)) logDomain(AuditLog.DOMAIN_REMOVED, caller, null, domain);
 				certifyHttp();
 				#ok(());
 			};
@@ -3121,12 +3177,14 @@ shared actor class EngineOperator(
 		};
 	};
 
-	func protectedRefusal() : Types.Result<()> = #err(#BadRequest("a protected canister changes only through proposals"));
+	func protectedRefusal() : Types.Error = #BadRequest("a protected canister changes only through proposals");
 
 	/// Why `caller` may not add `domain` to `canisterId` as things stand.
 	func ownerDomainRefusal(caller : Principal, canisterId : Principal, domain : Text) : ?Types.Result<()> {
-		if (not canManageCanisterDomains(caller)) return ?#err(#Unauthorized);
-		if (protectedApi.contains(protectedCanisters, canisterId)) return ?protectedRefusal();
+		if (not canManageCanisterDomains(caller)) return ?#err(refused(caller, "addCanisterDomain", [canisterId], #Unauthorized));
+		if (protectedApi.contains(protectedCanisters, canisterId)) {
+			return ?#err(refused(caller, "addCanisterDomain", [canisterId], protectedRefusal()));
+		};
 		if (CanisterRegistry.isPlatformName(domain, domainsApi.list(domains))) {
 			return ?#err(#BadRequest(domain # " is the platform's to assign; map a subdomain to the canister instead"));
 		};
@@ -3135,7 +3193,7 @@ shared actor class EngineOperator(
 
 	/// Serve the canister at a domain of the tenant's own. Idempotent.
 	public shared ({ caller }) func addCanisterDomain(args : Types.CanisterDomainArgs) : async Types.Result<()> {
-		if (not canManageCanisterDomains(caller)) return #err(#Unauthorized);
+		if (not canManageCanisterDomains(caller)) return #err(refused(caller, "addCanisterDomain", idList(args.canister_id), #Unauthorized));
 		let ?canisterId = args.canister_id else return #err(#BadRequest("canister_id is required"));
 		let ?raw = args.domain else return #err(#BadRequest("domain is required"));
 		let domain = switch (CanisterRegistry.normalizeDomain(raw)) {
@@ -3167,6 +3225,7 @@ shared actor class EngineOperator(
 			case (#ok(changed)) {
 				if (changed) {
 					logActivity(#domainAdded, ?canisterId, ?caller, domain);
+					logDomain(AuditLog.DOMAIN_ADDED, caller, ?canisterId, domain);
 					queueDomainFiles<system>(withLogins([canisterId]));
 				};
 				#ok(());
@@ -3177,18 +3236,22 @@ shared actor class EngineOperator(
 
 	/// Stop serving the canister at a tenant domain; a platform subdomain is refused. Idempotent.
 	public shared ({ caller }) func removeCanisterDomain(args : Types.CanisterDomainArgs) : async Types.Result<()> {
-		if (not canManageCanisterDomains(caller)) return #err(#Unauthorized);
+		if (not canManageCanisterDomains(caller)) return #err(refused(caller, "removeCanisterDomain", idList(args.canister_id), #Unauthorized));
 		let ?canisterId = args.canister_id else return #err(#BadRequest("canister_id is required"));
 		let ?raw = args.domain else return #err(#BadRequest("domain is required"));
 		// The files of a protected canister stay as they are, so its registry must too.
-		if (protectedApi.contains(protectedCanisters, canisterId)) return protectedRefusal();
+		if (protectedApi.contains(protectedCanisters, canisterId)) {
+			return #err(refused(caller, "removeCanisterDomain", [canisterId], protectedRefusal()));
+		};
 		if (heldByProtectedLogin(canisterId, Text.toLower(raw))) {
-			return #err(#BadRequest(raw # " is in the list of a protected canister the app signs in through, which changes only through proposals"));
+			let e = #BadRequest(raw # " is in the list of a protected canister the app signs in through, which changes only through proposals");
+			return #err(refused(caller, "removeCanisterDomain", [canisterId], e));
 		};
 		switch (CanisterRegistry.removeOwnerDomain(canisterRegistry, canisterId, Text.toLower(raw))) {
 			case (#ok(changed)) {
 				if (changed) {
 					logActivity(#domainRemoved, ?canisterId, ?caller, Text.toLower(raw));
+					logDomain(AuditLog.DOMAIN_REMOVED, caller, ?canisterId, Text.toLower(raw));
 					queueDomainFiles<system>(withLogins([canisterId]));
 				};
 				#ok(());
@@ -3274,7 +3337,7 @@ shared actor class EngineOperator(
 		};
 		if (protectedApi.contains(protectedCanisters, canisterId)) {
 			leftUnmarked("a protected canister changes only through proposals");
-			return protectedRefusal();
+			return #err(protectedRefusal());
 		};
 		if (not CanisterRegistry.contains(canisterRegistry, canisterId)) {
 			switch (await EngineCallers.verify(engineCallers, canisterId, Prim.canisterSubnet())) {
@@ -3292,7 +3355,7 @@ shared actor class EngineOperator(
 			if (not canManageCanisterDomains(caller)) return #err(#Unauthorized);
 			if (protectedApi.contains(protectedCanisters, canisterId)) {
 				leftUnmarked("a protected canister changes only through proposals");
-				return protectedRefusal();
+				return #err(protectedRefusal());
 			};
 			switch (CanisterRegistry.ensure(canisterRegistry, canisterId)) {
 				case (#ok(_)) ();
@@ -3331,7 +3394,7 @@ shared actor class EngineOperator(
 			if (not canManageCanisterDomains(caller)) return #err(#Unauthorized);
 			if (protectedApi.contains(protectedCanisters, canisterId)) {
 				leftUnmarked("a protected canister changes only through proposals");
-				return protectedRefusal();
+				return #err(protectedRefusal());
 			};
 			// The app may have changed while the call was out, and this send
 			// went outside the queue: what the queue remembers having sent is
@@ -5169,8 +5232,9 @@ shared actor class EngineOperator(
 	/// controllers still to remove. Refuses the operator's own canister.
 	/// Shared by the direct endpoint (requester = caller) and the governance
 	/// executor (requester = proposer); the caller has already authorized
-	/// and structurally validated `ids`.
-	func doProtect(ids : [Principal], requester : Principal) : async Types.ProtectCanistersResponse {
+	/// and structurally validated `ids`. `by` is who called the direct
+	/// endpoint, for the audit log; the proposal is the record of the other.
+	func doProtect(ids : [Principal], requester : Principal, by : ?Principal) : async Types.ProtectCanistersResponse {
 		let selfId = Principal.fromActor(self);
 		for (id in ids.vals()) {
 			if (Principal.equal(id, selfId)) {
@@ -5181,7 +5245,7 @@ shared actor class EngineOperator(
 			case (?busy) return #err(#BadRequest("another call on " # Principal.toText(busy) # " is in flight; retry shortly"));
 			case null ();
 		};
-		try { await* protectHeld(ids, requester, selfId) } finally {
+		try { await* protectHeld(ids, requester, by, selfId) } finally {
 			proxyLocks.release(ids);
 		};
 	};
@@ -5199,7 +5263,7 @@ shared actor class EngineOperator(
 	func domainFilesBusy(id : Principal) : Types.Error = #BadRequest("domain files are being written to " # Principal.toText(id) # "; retry shortly");
 
 	/// The rest of `doProtect`, the batch held.
-	func protectHeld(ids : [Principal], requester : Principal, selfId : Principal) : async* Types.ProtectCanistersResponse {
+	func protectHeld(ids : [Principal], requester : Principal, by : ?Principal, selfId : Principal) : async* Types.ProtectCanistersResponse {
 		let passesBefore = domainFilePassesEnded;
 		let pending = List.empty<{ canisterId : Principal; controllers : [Principal]; extra : [Principal] }>();
 		for (id in ids.vals()) {
@@ -5241,8 +5305,10 @@ shared actor class EngineOperator(
 				case null return #failed({ failures = ?List.toArray(failures) });
 			};
 		};
-		for (id in ids.vals()) {
-			ignore protectedApi.add(protectedCanisters, id);
+		let added = ids.filter(func(id) = protectedApi.add(protectedCanisters, id));
+		switch (by) {
+			case (?p) logCanisters(AuditLog.CANISTER_PROTECTED, p, added, null);
+			case null ();
 		};
 		// The record says governed from the set; the pass tells the apps that sign in through them.
 		queueDomainFiles<system>(ids);
@@ -5254,8 +5320,9 @@ shared actor class EngineOperator(
 	/// operator too) and drop it from the set. Unknown ids are skipped. A
 	/// management reject fails the whole call; canisters already handed back
 	/// are not rolled back. Shared by the direct endpoint (beneficiary =
-	/// caller) and the governance executor (beneficiary = proposer).
-	func doUnprotect(ids : [Principal], beneficiary : Principal) : async Types.Result<Types.UnprotectCanistersResult> {
+	/// caller) and the governance executor (beneficiary = proposer). `by` is
+	/// as in `doProtect`.
+	func doUnprotect(ids : [Principal], beneficiary : Principal, by : ?Principal) : async Types.Result<Types.UnprotectCanistersResult> {
 		let selfId = Principal.fromActor(self);
 		let unprotected = List.empty<Principal>();
 		for (id in ids.vals()) {
@@ -5275,7 +5342,11 @@ shared actor class EngineOperator(
 				switch (await* Management.setControllers(id, withSelf)) {
 					case (#err(e)) return #err(e);
 					case (#ok(())) {
-						ignore protectedApi.remove(protectedCanisters, id);
+						// Recorded before the next await: another call may protect it again while the rest of the batch runs.
+						switch (protectedApi.remove(protectedCanisters, id), by) {
+							case (true, ?p) logCanisters(AuditLog.CANISTER_UNPROTECTED, p, [id], null);
+							case _ ();
+						};
 						List.add(unprotected, id);
 						// Owed a write now, not at the next sweep: a read meanwhile finds it pending, not governed.
 						switch (Map.get(domainFileSyncs, Principal.compare, id)) {
@@ -5294,30 +5365,34 @@ shared actor class EngineOperator(
 
 	public shared ({ caller }) func protectCanisters(args : Types.ProtectCanistersArgs) : async Types.ProtectCanistersResponse {
 		switch (requireDirectAccess(caller, Actions.KIND_PROTECT_CANISTERS)) {
-			case (?#err(e)) return #err(e);
+			case (?#err(e)) return #err(refused(caller, "protectCanisters", Option.get(args.canister_ids, []), e));
 			case _ ();
 		};
-		if (not acl.hasPermission(members, caller, #ManageProtectedCanisters)) return #err(#Unauthorized);
+		if (not acl.hasPermission(members, caller, #ManageProtectedCanisters)) {
+			return #err(refused(caller, "protectCanisters", Option.get(args.canister_ids, []), #Unauthorized));
+		};
 		let ids = switch (args.canister_ids) {
 			case (?ids) ids;
 			case null return #err(#BadRequest("canister_ids is required"));
 		};
 		if (ids.size() == 0) return #err(#BadRequest("canister_ids must not be empty"));
-		await doProtect(ids, caller);
+		await doProtect(ids, caller, ?caller);
 	};
 
 	public shared ({ caller }) func unprotectCanisters(args : Types.ProtectCanistersArgs) : async Types.Result<Types.UnprotectCanistersResult> {
 		switch (requireDirectAccess(caller, Actions.KIND_UNPROTECT_CANISTERS)) {
-			case (?_) return #err(#BadRequest("this action requires a proposal — use submitProposal"));
+			case (?_) return #err(refused(caller, "unprotectCanisters", Option.get(args.canister_ids, []), #BadRequest("this action requires a proposal — use submitProposal")));
 			case null ();
 		};
-		if (not acl.hasPermission(members, caller, #ManageProtectedCanisters)) return #err(#Unauthorized);
+		if (not acl.hasPermission(members, caller, #ManageProtectedCanisters)) {
+			return #err(refused(caller, "unprotectCanisters", Option.get(args.canister_ids, []), #Unauthorized));
+		};
 		let ids = switch (args.canister_ids) {
 			case (?ids) ids;
 			case null return #err(#BadRequest("canister_ids is required"));
 		};
 		if (ids.size() == 0) return #err(#BadRequest("canister_ids must not be empty"));
-		await doUnprotect(ids, caller);
+		await doUnprotect(ids, caller, ?caller);
 	};
 
 	// --- deleting canisters ---------------------------------------------
@@ -5335,9 +5410,14 @@ shared actor class EngineOperator(
 	/// Stop + delete each id, then drop any that were protected from the set
 	/// (a deleted canister can no longer be controlled), and its creator. Only
 	/// the ids actually deleted are pruned. Shared by the direct endpoint and
-	/// the governance executor.
-	func doDelete(ids : [Principal]) : async Types.Result<()> {
+	/// the governance executor. `by` is who called the direct endpoint, for the
+	/// audit log; the proposal is the record of the other.
+	func doDelete(ids : [Principal], by : ?Principal) : async Types.Result<()> {
 		let outcome = await Management.deleteCanisters(ids, Principal.fromActor(self));
+		switch (by) {
+			case (?p) logCanisters(AuditLog.CANISTER_DELETED, p, outcome.deleted, null);
+			case null ();
+		};
 		for (id in outcome.deleted.vals()) {
 			ignore protectedApi.remove(protectedCanisters, id);
 			Map.remove(canisterCreators, Principal.compare, id);
@@ -5447,7 +5527,9 @@ shared actor class EngineOperator(
 	/// canisters (the operator's sole-controlled ones) may be snapshotted;
 	/// the operator refuses to snapshot itself. Direct call — no proposal.
 	public shared ({ caller }) func takeCanisterSnapshot(args : Types.SnapshotCanisterArgs) : async Types.Result<Types.TakeCanisterSnapshotResult> {
-		if (not acl.hasPermission(members, caller, #ManageProtectedCanisters)) return #err(#Unauthorized);
+		if (not acl.hasPermission(members, caller, #ManageProtectedCanisters)) {
+			return #err(refused(caller, "takeCanisterSnapshot", idList(args.canister_id), #Unauthorized));
+		};
 		let canisterId = switch (args.canister_id) {
 			case (?c) c;
 			case null return #err(#BadRequest("canister_id is required"));
@@ -5460,7 +5542,10 @@ shared actor class EngineOperator(
 		};
 		switch (await Management.takeSnapshot(canisterId)) {
 			case (#err(e)) #err(e);
-			case (#ok(s)) #ok({ snapshot = ?snapshotView(s) });
+			case (#ok(s)) {
+				logCanisters(AuditLog.SNAPSHOT_TAKEN, caller, [canisterId], null);
+				#ok({ snapshot = ?snapshotView(s) });
+			};
 		};
 	};
 
@@ -5528,13 +5613,13 @@ shared actor class EngineOperator(
 		};
 		if (ids.size() == 0) return #err(#BadRequest("canister_ids must not be empty"));
 		switch (await* settledDeleteRefusal(caller, ids)) {
-			case (?e) return #err(e);
+			case (?e) return #err(refusedDelete(caller, ids, e));
 			case null ();
 		};
 		// The operator is a subnet admin, so it can delete canisters it does
 		// not control. Only a super user may use that reach; anyone else must
 		// already control every target.
-		if (isSuperUser(caller)) return await doDelete(ids);
+		if (isSuperUser(caller)) return await doDelete(ids, ?caller);
 		// Checked before the hold as well, so a caller who does not control a
 		// canister can never hold it. `deleteHeld` checks again under the
 		// hold, where no relayed `update_settings` can remove the caller.
@@ -5551,6 +5636,12 @@ shared actor class EngineOperator(
 		};
 	};
 
+	/// Hand `e` back, recorded unless the only fault is a batch that holds
+	/// part of an app or of a suite: that is a slip, not a lack of the right.
+	func refusedDelete(caller : Principal, ids : [Principal], e : Types.Error) : Types.Error {
+		if (deleteRightRefusal(caller, ids) == null) e else refused(caller, "deleteCanisters", ids, e);
+	};
+
 	/// Why `caller` may not delete `ids` directly, if a controller read fails
 	/// or `caller` does not control one of them.
 	func deleteControlRefusal(caller : Principal, ids : [Principal]) : async* ?Types.Error {
@@ -5560,7 +5651,7 @@ shared actor class EngineOperator(
 				case (#err(e)) return ?#Internal("cannot read the controllers of " # Principal.toText(id) # ", so nothing was deleted; retry, or use a delete proposal: " # Types.errorText(e));
 			};
 			if (not contains(controllers, caller)) {
-				return ?#BadRequest("caller is not a controller of " # Principal.toText(id) # "; use a delete proposal");
+				return ?refused(caller, "deleteCanisters", [id], #BadRequest("caller is not a controller of " # Principal.toText(id) # "; use a delete proposal"));
 			};
 		};
 		null;
@@ -5575,10 +5666,10 @@ shared actor class EngineOperator(
 		};
 		// The awaits above let the member list and the protected set change.
 		switch (directDeleteRefusal(caller, ids)) {
-			case (?e) return #err(e);
+			case (?e) return #err(refusedDelete(caller, ids, e));
 			case null ();
 		};
-		await doDelete(ids);
+		await doDelete(ids, ?caller);
 	};
 
 	/// `directDeleteRefusal`, after the records let go of each canister `ids`
@@ -5783,7 +5874,7 @@ shared actor class EngineOperator(
 					// canisters; `doDelete` prunes any deleted ids from the
 					// protected set. (The direct `deleteCanisters` endpoint is
 					// the one that refuses protected targets.)
-					case (?ids) await doDelete(ids);
+					case (?ids) await doDelete(ids, null);
 					case null #err(#BadRequest("canister_ids is required"));
 				};
 			};
@@ -5793,7 +5884,7 @@ shared actor class EngineOperator(
 						// A proposal executor reports only ok/err, so the rich
 						// `#failed` report collapses to a `#BadRequest` listing the
 						// canisters whose controllers the operator could not replace.
-						switch (await doProtect(ids, proposer)) {
+						switch (await doProtect(ids, proposer, null)) {
 							case (#ok(_)) #ok(());
 							case (#err(e)) #err(e);
 							case (#failed(f)) #err(#BadRequest(protectFailureText(f.failures)));
@@ -5806,7 +5897,7 @@ shared actor class EngineOperator(
 				switch (args.canister_ids) {
 					// Hand control back to the proposer, not the operator.
 					case (?ids) {
-						switch (await doUnprotect(ids, proposer)) {
+						switch (await doUnprotect(ids, proposer, null)) {
 							case (#ok(_)) #ok(());
 							case (#err(e)) #err(e);
 						};
@@ -5859,7 +5950,7 @@ shared actor class EngineOperator(
 	/// description they like, capped at `MAX_SUMMARY_BYTES`. A missing
 	/// `summary` is treated as the empty string.
 	public shared ({ caller }) func submitProposal(args : Types.SubmitProposalArgs) : async Types.Result<Types.SubmitProposalResult> {
-		if (not canPropose(caller)) return #err(#Unauthorized);
+		if (not canPropose(caller)) return #err(refused(caller, "submitProposal", [], #Unauthorized));
 		let proposed = switch (args.action) {
 			case (?a) a;
 			case null return #err(#BadRequest("action is required"));
@@ -5943,7 +6034,7 @@ shared actor class EngineOperator(
 			return #err(#BadRequest("the proposer may not vote on their own proposal"));
 		};
 		if (acl.roleOf(members, caller) != ?#EngineAdmin) {
-			return #err(#Unauthorized);
+			return #err(refused(caller, "vote", [], #Unauthorized));
 		};
 		if (governance.hasVoted(p, caller)) {
 			return #err(#BadRequest("already voted"));
@@ -6102,14 +6193,24 @@ shared actor class EngineOperator(
 	/// Set (or clear, with a `null` policy) the per-engine override for an
 	/// action kind. Super users only. Unknown kinds are rejected.
 	public shared ({ caller }) func setActionPolicy(args : Types.SetActionPolicyArgs) : async Types.Result<()> {
-		if (not isSuperUser(caller)) return #err(#Unauthorized);
+		if (not isSuperUser(caller)) return #err(refused(caller, "setActionPolicy", [], #Unauthorized));
 		let kind = switch (args.kind) {
 			case (?k) k;
 			case null return #err(#BadRequest("kind is required"));
 		};
-		// Returns the `Result` from `setActionPolicy` (e.g. `#err` for an
-		// unknown action kind) — the block's value, propagated to the caller.
-		return governance.setActionPolicy(govState, kind, args.policy);
+		let before = governance.policyOverride(govState, kind);
+		let result = governance.setActionPolicy(govState, kind, args.policy);
+		if (result == #ok(()) and before != args.policy) {
+			logAudit({
+				kind = AuditLog.POLICY_CHANGED;
+				actor_id = ?caller;
+				subject = null;
+				canister_ids = [];
+				role = null;
+				detail = ?(kind # ": " # AuditLog.policyText(args.policy));
+			});
+		};
+		result;
 	};
 
 	// --- subnet-membership tracking -------------------------------------

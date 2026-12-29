@@ -1126,9 +1126,32 @@ out. A client that wants the whole history reads both.
   stays out, because every member reads the log and only the owner and the
   admins may list invites.
 
-Only a change that went through is recorded, in the same message as the
-change. The log is a ring of the most recent 2,000 entries (`Ring.mo`), stable
-since the `AddAuditLog` migration. `seq` goes on across upgrades, and
+- `canister.created` (`create_canister` and `proxy`), `canister.installed` and
+  `canister.settings_changed` (`proxy`), `canister.protected`,
+  `canister.unprotected` and `canister.deleted` (the direct calls), and
+  `snapshot.taken`: `canister_ids` are the canisters it changed, at most 20 an
+  entry, so a larger batch is several entries. `canister.unprotected` names
+  one canister an entry, since a batch hands them back one by one.
+- `domain.added` and `domain.removed`: `detail` is the domain. The platform's
+  own subdomains (`setPlatformDomains`) stay out.
+- `policy.changed`: `detail` is `<action kind>: <policy>`.
+- `call.refused`: a member's call the operator refused because of their role,
+  because the action needs a proposal, or because they do not control the
+  canister. `detail` is `<call>: <reason>`. Refusals of one call by one member
+  within an hour are one entry with a `count`, so a script that keeps trying
+  cannot push the changes out. A stranger's refused call is never recorded: it
+  would let anybody write here. Only the calls above, `submitProposal` and
+  `vote` record refusals: a call whose change is not in the log records none.
+
+The operator sees only what goes through it. A controller who installs code,
+restores a snapshot or changes settings straight on the management canister
+leaves a trace in that canister's own change history, not here.
+
+A change is recorded once it went through, in the same message as the
+change. A batch of deletes is recorded when the batch ends, which a canister
+that is slow to stop can hold up until `stop_canister` times out. The log is a
+ring of the most recent 2,000 entries (`Ring.mo`), stable since the
+`AddAuditLog` migration. `seq` goes on across upgrades, and
 `oldest_seq` above zero says older entries are gone. To add a kind, add a
 constant to `AuditLog.mo` and record it: `kind` is a `Text`, so it needs no
 migration. Never change the string of a kind already stored.

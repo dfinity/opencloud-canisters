@@ -669,7 +669,7 @@ module {
 
 	public type ListActivityResult = { entries : ?[ActivityEntry] };
 
-	/// One change made without a proposal. `kind` is a string of `AuditLog.mo`
+	/// One change made without a proposal, or a refused call. `kind` is a string of `AuditLog.mo`
 	/// (`member.added`), and a client shows one it does not know as it is.
 	/// `at` is in nanoseconds, `actor_id` is on whose authority the change was
 	/// made, `count` how many times in a row the entry stands for.

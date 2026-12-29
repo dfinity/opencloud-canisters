@@ -11,7 +11,11 @@
 /// `kind` is a `Text`, so a new kind needs no migration and an older client
 /// shows it as it is. A kind already stored must never change its string.
 
+import Array "mo:core/Array";
+import List "mo:core/List";
 import Nat "mo:core/Nat";
+import Principal "mo:core/Principal";
+import Text "mo:core/Text";
 
 import ActivityLog "./ActivityLog";
 import Ring "./Ring";
@@ -34,6 +38,32 @@ module {
 	// list invites.
 	public let INVITE_CREATED : Text = "invite.created";
 	public let INVITE_REVOKED : Text = "invite.revoked";
+
+	// `canister_ids` are the canisters it changed.
+	public let CANISTER_CREATED : Text = "canister.created";
+	public let CANISTER_INSTALLED : Text = "canister.installed";
+	public let CANISTER_SETTINGS_CHANGED : Text = "canister.settings_changed";
+	public let CANISTER_PROTECTED : Text = "canister.protected";
+	public let CANISTER_UNPROTECTED : Text = "canister.unprotected";
+	public let CANISTER_DELETED : Text = "canister.deleted";
+	public let SNAPSHOT_TAKEN : Text = "snapshot.taken";
+	// `detail` is the domain, and `canister_ids` the canister it leads to: none
+	// for a domain of the engine itself.
+	public let DOMAIN_ADDED : Text = "domain.added";
+	public let DOMAIN_REMOVED : Text = "domain.removed";
+	// `detail` is `<action kind>: <policy>`, as `policyText` writes it.
+	public let POLICY_CHANGED : Text = "policy.changed";
+	// A member's call the operator refused because of who called or because the
+	// canister is protected. `detail` is `<call>: <reason>`.
+	public let CALL_REFUSED : Text = "call.refused";
+
+	/// The most canisters one entry holds. A larger batch is recorded as
+	/// several entries, so no canister is left out.
+	public let MAX_CANISTERS : Nat = 20;
+
+	/// A member's refused calls to one method within an hour are one entry, so
+	/// a script that keeps trying cannot push the changes out of the log.
+	public let REFUSAL_WINDOW_NS : Int = 3_600_000_000_000;
 
 	// How a member came in, the `detail` of a `MEMBER_ADDED` that was not an
 	// `addMember` call.
@@ -72,7 +102,80 @@ module {
 			case (?d) ?ActivityLog.clip(d);
 			case null null;
 		};
-		Ring.add<Entry>(log, func(seq) = { event with seq; at; detail; count = 1 });
+		let total = event.canister_ids.size();
+		var from = 0;
+		loop {
+			let canister_ids = Array.sliceToArray(event.canister_ids, from, Nat.min(from + MAX_CANISTERS, total));
+			Ring.add<Entry>(log, func(seq) = { event with seq; at; canister_ids; detail; count = 1 });
+			from += MAX_CANISTERS;
+		} while (from < total);
+	};
+
+	/// The first `MAX_CANISTERS` different ids: a caller may repeat one.
+	func firstDistinct(ids : [Principal]) : [Principal] {
+		let out = List.empty<Principal>();
+		for (id in ids.values()) {
+			if (List.size(out) == MAX_CANISTERS) return List.toArray(out);
+			if (List.find<Principal>(out, func(c) = c == id) == null) List.add(out, id);
+		};
+		List.toArray(out);
+	};
+
+	/// Record that `caller`'s `call` on `canister_ids` was refused, or count it
+	/// on the entry of the last hour. That entry keeps its time, its place and
+	/// its first reason, and gains the canisters it did not name, up to
+	/// `MAX_CANISTERS`.
+	public func recordRefusal(log : Log, at : Int, caller : Principal, call : Text, canister_ids : [Principal], reason : Text) {
+		let prefix = call # ": ";
+		let earlier = Ring.findRecent<Entry>(
+			log,
+			func(e) = at - e.at < REFUSAL_WINDOW_NS,
+			func(e) = e.kind == CALL_REFUSED and e.actor_id == ?caller and (
+				switch (e.detail) {
+					case (?d) Text.startsWith(d, #text prefix);
+					case null false;
+				}
+			)
+		);
+		switch (earlier) {
+			case (?e) {
+				Ring.replace(log, e.seq, { e with canister_ids = firstDistinct(e.canister_ids.concat(canister_ids)); count = e.count + 1 });
+			};
+			case null record(
+				log,
+				at,
+				{
+					kind = CALL_REFUSED;
+					actor_id = ?caller;
+					subject = null;
+					canister_ids = firstDistinct(canister_ids);
+					role = null;
+					detail = ?(prefix # reason);
+				}
+			);
+		};
+	};
+
+	/// The kind of a management call `proxy` relayed, `null` for one that
+	/// changes nothing worth an entry: a read, a chunk upload, or the stop and
+	/// start around an install.
+	public func relayedKind(method : Text) : ?Text {
+		switch (method) {
+			case ("install_code" or "install_chunked_code") ?CANISTER_INSTALLED;
+			case ("update_settings") ?CANISTER_SETTINGS_CHANGED;
+			case _ null;
+		};
+	};
+
+	/// `null` is the engine's default for the action.
+	public func policyText(policy : ?Types.Policy) : Text {
+		switch (policy) {
+			case null "default";
+			case (?#None) "none";
+			case (?#Approvals({ count })) "approvals " # Nat.toText(switch (count) { case (?n) n; case null 1 });
+			case (?#Majority({ percent })) "majority " # (switch (percent) { case (?n) Nat.toText(n) # "%"; case null "default" });
+			case (?#Unanimous) "unanimous";
+		};
 	};
 
 	/// Newest first: at most `limit` entries (`MAX_LIMIT` when null or zero,
